@@ -13,18 +13,31 @@ const execFileAsync = promisify(execFile);
 const ROOT = process.env.ENGINE_ROOT ?? process.cwd();
 
 const BUILD_SCRIPT = process.env.ENGINE_BUILD_SCRIPT;
+const buildDirectories = ["out/build/editor", "out/build/mingw-debug", "out/build/vs"]
+  .map((directory) => path.join(ROOT, directory));
 const BUILD_DIR =
-  process.env.ENGINE_BUILD_DIR ?? path.join(ROOT, "out/build/editor");
-
-const EDITOR_EXE =
-  process.env.ENGINE_EDITOR_EXE ??
-  path.join(ROOT, "Bin", "Editor.exe");
+  process.env.ENGINE_BUILD_DIR ??
+  buildDirectories.find((directory) => existsSync(path.join(directory, "CMakeCache.txt"))) ??
+  buildDirectories[0];
 
 const LOG_FILE =
   process.env.ENGINE_EDITOR_LOG ??
   path.join(ROOT, "Saved", "Logs", "Engine.log");
 
 let editorProcess: ChildProcess | null = null;
+let editorConfig = "Debug";
+
+function editorExecutable() {
+  if (process.env.ENGINE_EDITOR_EXE) return process.env.ENGINE_EDITOR_EXE;
+  const executable = process.platform === "win32" ? "shinkou_editor.exe" : "shinkou_editor";
+  const candidates = [
+    path.join(BUILD_DIR, editorConfig, executable),
+    path.join(BUILD_DIR, executable),
+    path.join(BUILD_DIR, "Release", executable),
+    path.join(ROOT, "Bin", "Editor.exe"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+}
 
 function createServer(): McpServer {
   const server = new McpServer(
@@ -56,7 +69,7 @@ Do not claim runtime behavior was verified unless the corresponding tool was act
       inputSchema: z.object({
         config: z
           .enum(["Debug", "Development", "Release"])
-          .default("Development"),
+          .default("Debug"),
       }),
     },
     async ({ config }) => {
@@ -75,25 +88,17 @@ Do not claim runtime behavior was verified unless the corresponding tool was act
               maxBuffer: 32 * 1024 * 1024,
             });
           }
-        } else if (process.platform === "win32") {
-          result = await execFileAsync(
-            "cmake",
-            ["--build", BUILD_DIR, "--config", config, "--target", "shinkou_engine"],
-            {
-              cwd: ROOT,
-              maxBuffer: 32 * 1024 * 1024,
-            },
-          );
         } else {
           result = await execFileAsync(
             "cmake",
-            ["--build", BUILD_DIR, "--config", config, "--target", "shinkou_engine"],
+            ["--build", BUILD_DIR, "--config", config, "--target", "shinkou_editor"],
             {
               cwd: ROOT,
               maxBuffer: 32 * 1024 * 1024,
             },
           );
         }
+        editorConfig = config;
 
         return {
           content: [
@@ -137,34 +142,41 @@ Do not claim runtime behavior was verified unless the corresponding tool was act
       }),
     },
     async ({ args }) => {
-      if (editorProcess && !editorProcess.killed) {
+      if (editorProcess) {
         return {
           content: [
             {
               type: "text",
-              text: `Editor is already running, pid=${editorProcess.pid}`,
+              text: editorProcess.pid === undefined ? "Editor is starting." :
+                editorProcess.killed ? "Editor is stopping." :
+                  `Editor is already running, pid=${editorProcess.pid}`,
             },
           ],
         };
       }
 
-      editorProcess = spawn(
-        EDITOR_EXE,
-        args,
-        {
-          cwd: ROOT,
-          stdio: "ignore",
-        },
-      );
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Editor launched, pid=${editorProcess.pid}`,
-          },
-        ],
-      };
+      try {
+        const child = spawn(editorExecutable(), args, { cwd: ROOT, stdio: "ignore" });
+        editorProcess = child;
+        child.once("close", () => {
+          if (editorProcess === child) editorProcess = null;
+        });
+        await new Promise<void>((resolve, reject) => {
+          const launchError = (error: Error) => {
+            if (editorProcess === child) editorProcess = null;
+            reject(error);
+          };
+          child.once("error", launchError);
+          child.once("spawn", () => {
+            child.off("error", launchError);
+            child.on("error", (error) => console.error(error.message));
+            resolve();
+          });
+        });
+        return { content: [{ type: "text", text: `Editor launched, pid=${child.pid}` }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: "text", text: `Editor launch failed: ${error}` }] };
+      }
     },
   );
 
@@ -316,17 +328,10 @@ Do not claim runtime behavior was verified unless the corresponding tool was act
         };
       }
 
-      editorProcess.kill();
-      editorProcess = null;
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Editor stopped.",
-          },
-        ],
-      };
+      if (!editorProcess.killed && !editorProcess.kill()) {
+        return { isError: true, content: [{ type: "text", text: "Editor could not be signalled." }] };
+      }
+      return { content: [{ type: "text", text: "Editor stop requested." }] };
     },
   );
 

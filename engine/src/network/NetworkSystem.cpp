@@ -764,9 +764,10 @@ bool NetworkSystem::initialize() {
                 const auto received =
                     ::recvfrom(impl_->udpSocket, buffer.data(), static_cast<int>(buffer.size()), 0,
                                reinterpret_cast<sockaddr *>(&peer), &size);
-                if (received <= 0) {
-                    if (!impl_->stop.load())
-                        impl_->lastError = socket_error();
+                if (impl_->stop.load())
+                    break;
+                if (received < 0) {
+                    impl_->lastError = socket_error();
                     break;
                 }
                 impl_->bytesReceived.fetch_add(static_cast<std::uint64_t>(received));
@@ -801,6 +802,11 @@ void NetworkSystem::shutdown() noexcept {
     close_socket(impl_->httpListener);
     close_socket(impl_->tcpListener);
     close_socket(impl_->udpSocket);
+    // Quiesce the accept loops before taking the list of connections to wake.
+    if (impl_->httpThread.joinable() && impl_->httpThread.get_id() != std::this_thread::get_id())
+        impl_->httpThread.join();
+    if (impl_->tcpThread.joinable() && impl_->tcpThread.get_id() != std::this_thread::get_id())
+        impl_->tcpThread.join();
     {
         std::lock_guard lock(impl_->socketMutex);
         for (const auto socket : impl_->clients)
@@ -814,10 +820,6 @@ void NetworkSystem::shutdown() noexcept {
             shutdown_socket(socket);
         }
     }
-    if (impl_->httpThread.joinable() && impl_->httpThread.get_id() != std::this_thread::get_id())
-        impl_->httpThread.join();
-    if (impl_->tcpThread.joinable() && impl_->tcpThread.get_id() != std::this_thread::get_id())
-        impl_->tcpThread.join();
     if (impl_->udpThread.joinable() && impl_->udpThread.get_id() != std::this_thread::get_id())
         impl_->udpThread.join();
     {
