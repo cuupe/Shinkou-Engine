@@ -48,6 +48,7 @@ if(SHINKOU_ENABLE_SDL3_INPUT)
     add_subdirectory("${SHINKOU_ENGINE_ROOT}/input" "${CMAKE_CURRENT_BINARY_DIR}/shinkou_input" EXCLUDE_FROM_ALL)
 endif()
 
+option(SHINKOU_PROFILE_REALTIME "Optimize live animation, rig solving, render submission and DXR hot loops in GNU/Clang Debug builds" OFF)
 add_subdirectory("${SHINKOU_ENGINE_ROOT}/physics" "${CMAKE_CURRENT_BINARY_DIR}/shinkou_physics")
 
 # PhysX is a shared runtime on the supported native builds. Keep executable
@@ -76,6 +77,7 @@ file(GLOB_RECURSE SHINKOU_ENGINE_SOURCES CONFIGURE_DEPENDS
 list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/physics/")
 list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/coroutines/")
 list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/log/")
+list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/assets/(AssetPack|AssetUpdater)\\.cpp$")
 # The unified platform/system layer builds as its own small library so it can be
 # tested (and reused) without the renderer, editor or window system.
 list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/platform/system/")
@@ -85,6 +87,33 @@ list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "/engine/src/platform/system/")
 list(FILTER SHINKOU_ENGINE_SOURCES EXCLUDE REGEX "FileHistory\\.cpp$")
 
 add_library(shinkou_engine STATIC ${SHINKOU_ENGINE_SOURCES})
+if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Keep debug symbols and assertions, but include the CPU side of frame
+    # construction and command playback in the real-time profiling configuration.
+    set_property(SOURCE engine/src/mmd/Motion.cpp engine/src/jobs/JobSystem.cpp
+        engine/src/render/Renderer.cpp engine/src/render/RenderCommandList.cpp
+        engine/src/render/RenderScene.cpp engine/src/render/RenderGraph.cpp
+        engine/src/render/RenderGraphScheduler.cpp engine/src/render/RenderFeatureGraphBuilder.cpp
+        engine/src/render/StandardRenderPipeline.cpp engine/src/render/BuiltinRenderFeatures.cpp
+        engine/src/render/PbrRenderPipeline.cpp engine/src/render/LightingPipeline.cpp
+        engine/src/render/backends/DirectX11Backend.cpp engine/src/render/backends/DxrLighting.cpp
+        engine/examples/mmd/Main.cpp engine/examples/mmd/MmdMesh.cpp engine/examples/mmd/Stage.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
+if(NOT WIN32)
+    find_package(Iconv QUIET)
+    if(Iconv_FOUND)
+        target_link_libraries(shinkou_engine PRIVATE Iconv::Iconv)
+        set_property(SOURCE engine/src/mmd/Motion.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS SHINKOU_VMD_ICONV=1)
+    else()
+        message(STATUS "VMD name matching limited to ASCII without iconv")
+    endif()
+endif()
+if(MSVC)
+    set_source_files_properties(engine/src/mmd/Pmx.cpp engine/src/mmd/Motion.cpp
+        PROPERTIES COMPILE_OPTIONS "/utf-8")
+endif()
 add_library(shinkou_logging STATIC "${SHINKOU_ENGINE_ROOT}/src/log/Log.cpp")
 target_include_directories(shinkou_logging PUBLIC "${SHINKOU_ENGINE_ROOT}/include")
 target_compile_features(shinkou_logging PUBLIC cxx_std_17)
@@ -109,6 +138,26 @@ add_library(ShinkouEngine::PlatformSystem ALIAS shinkou_platform_system)
 target_include_directories(shinkou_platform_system PUBLIC "${SHINKOU_ENGINE_ROOT}/include")
 target_compile_features(shinkou_platform_system PUBLIC cxx_std_17)
 target_link_libraries(shinkou_platform_system PUBLIC Threads::Threads ShinkouEngine::Core)
+if(WIN32)
+    shinkou_fetch_dependency(lz4 lz4_SOURCE_DIR)
+    add_library(shinkou_lz4 STATIC "${lz4_SOURCE_DIR}/lib/lz4.c")
+    target_include_directories(shinkou_lz4 SYSTEM PUBLIC "${lz4_SOURCE_DIR}/lib")
+    shinkou_install_dependency_licenses(lz4 "${lz4_SOURCE_DIR}")
+    target_link_libraries(shinkou_platform_system PRIVATE bcrypt crypt32 shinkou_asset_readers shinkou_lz4)
+    add_library(shinkou_asset_pack STATIC
+        "${SHINKOU_ENGINE_ROOT}/src/assets/AssetPack.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/assets/AssetUpdater.cpp")
+    add_library(ShinkouEngine::AssetPack ALIAS shinkou_asset_pack)
+    target_compile_features(shinkou_asset_pack PUBLIC cxx_std_17)
+    target_link_libraries(shinkou_asset_pack PUBLIC ShinkouEngine::PlatformSystem ShinkouEngine::Assets
+        PRIVATE bcrypt winhttp)
+    target_link_libraries(shinkou_engine PUBLIC ShinkouEngine::AssetPack)
+    add_executable(shinkou_asset_pack_tool "${CMAKE_CURRENT_SOURCE_DIR}/Tools/AssetPack/Main.cpp")
+    target_link_libraries(shinkou_asset_pack_tool PRIVATE ShinkouEngine::AssetPack)
+    if(MINGW)
+        target_link_options(shinkou_asset_pack_tool PRIVATE -municode)
+    endif()
+endif()
 if(UNIX AND NOT ANDROID AND NOT EMSCRIPTEN)
     # The POSIX backend uses dlopen and the portable fallback uses it when no
     # native backend exists.
@@ -151,6 +200,9 @@ add_library(ShinkouEngine::Coroutines ALIAS shinkou_coroutines)
 target_compile_features(shinkou_coroutines INTERFACE cxx_std_20)
 target_link_libraries(shinkou_coroutines INTERFACE shinkou_engine)
 include(ShinkouBuiltinShaders)
+if(SHINKOU_REQUIRE_VULKAN_RUNTIME AND (NOT SHINKOU_WITH_VULKAN OR NOT SHINKOU_BUILTIN_GLSLC))
+    message(FATAL_ERROR "The Vulkan runtime preset requires Vulkan headers, loader and glslc")
+endif()
 # The parallel physics worktree temporarily filters this editor data unit from
 # the source glob; keep the engine target link-complete in that configuration.
 target_sources(shinkou_engine PRIVATE
@@ -391,9 +443,64 @@ if(WIN32)
     endif()
 endif()
 
+option(SHINKOU_BUILD_ANIME_PIPELINE "Build the optional custom anime forward pipeline" OFF)
+if(SHINKOU_BUILD_ANIME_PIPELINE OR (WIN32 AND SHINKOU_BUILD_SAMPLE))
+    add_subdirectory(engine/extensions/anime)
+endif()
+
 if(SHINKOU_BUILD_SAMPLE)
+    if(WIN32)
+        add_executable(shinkou_mmd_live WIN32
+            engine/examples/mmd/Main.cpp
+            engine/examples/mmd/ControlPanel.cpp
+            engine/examples/mmd/Stage.cpp
+            engine/examples/mmd/MmdMesh.cpp)
+        target_link_libraries(shinkou_mmd_live PRIVATE shinkou_anime_pipeline ole32 windowscodecs winmm avrt)
+        if(SHINKOU_WITH_IMGUI)
+            target_include_directories(shinkou_mmd_live PRIVATE "${IMGUI_INCLUDE_DIR}")
+            target_compile_definitions(shinkou_mmd_live PRIVATE SHINKOU_MMD_IMGUI=1)
+            if(TARGET shinkou_imgui)
+                target_link_libraries(shinkou_mmd_live PRIVATE shinkou_imgui)
+            elseif(IMGUI_LIBRARY)
+                target_link_libraries(shinkou_mmd_live PRIVATE "${IMGUI_LIBRARY}")
+            endif()
+        endif()
+        enable_language(RC)
+        add_executable(shinkou_stage_bundle WIN32 EXCLUDE_FROM_ALL
+            engine/examples/mmd/Portable.cpp engine/examples/mmd/Portable.rc)
+        # MSVC embeds a default manifest at link time. Use our own asInvoker manifest.
+        if(MSVC)
+            target_link_options(shinkou_stage_bundle PRIVATE /MANIFEST:NO)
+        endif()
+        target_compile_features(shinkou_stage_bundle PRIVATE cxx_std_17)
+        target_compile_definitions(shinkou_stage_bundle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(shinkou_stage_bundle PRIVATE shinkou_asset_readers ole32 shell32)
+        target_include_directories(shinkou_stage_bundle PRIVATE "${miniz_SOURCE_DIR}" "${SHINKOU_MINIZ_INCLUDE_DIR}")
+        if(MINGW)
+            target_link_options(shinkou_stage_bundle PRIVATE -static -Wl,--strip-debug)
+        elseif(MSVC)
+            target_compile_options(shinkou_stage_bundle PRIVATE /utf-8)
+        endif()
+        file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_solo.cmd"
+            CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --solo %*\r\n")
+        foreach(res IN ITEMS 1080p 1440p)
+            file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_${res}.cmd"
+                CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --${res} --uncapped %*\r\n")
+        endforeach()
+        file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_1440p_performance.cmd"
+            CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --1440p --uncapped --rt-samples 1 --msaa 2 %*\r\n")
+        target_compile_definitions(shinkou_mmd_live PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        if(MSVC)
+            target_compile_options(shinkou_mmd_live PRIVATE /utf-8)
+        elseif(MINGW)
+            target_link_options(shinkou_mmd_live PRIVATE -static -Wl,--strip-debug)
+        endif()
+    endif()
     find_program(SHINKOU_DXC_EXECUTABLE NAMES dxc dxc.exe)
     find_program(SHINKOU_GLSLC_EXECUTABLE NAMES glslc glslc.exe)
+    if(NOT SHINKOU_GLSLC_EXECUTABLE AND SHINKOU_BUILTIN_GLSLC)
+        set(SHINKOU_GLSLC_EXECUTABLE "${SHINKOU_BUILTIN_GLSLC}")
+    endif()
     set(SHINKOU_SAMPLE_SHADER_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shinkou_sample_shaders")
     set(SHINKOU_SAMPLE_SHADER_OUTPUTS)
     if(SHINKOU_DXC_EXECUTABLE)
@@ -641,6 +748,17 @@ if(SHINKOU_BUILD_TESTS)
         target_link_libraries(shinkou_render_graph_tests PRIVATE shinkou_engine)
         add_test(NAME shinkou_render_graph_tests COMMAND shinkou_render_graph_tests)
 
+        add_executable(shinkou_dynamic_resolution_tests "${SHINKOU_TEST_ROOT}/DynamicResolutionTests.cpp")
+        target_compile_features(shinkou_dynamic_resolution_tests PRIVATE cxx_std_17)
+        target_include_directories(shinkou_dynamic_resolution_tests PRIVATE "${SHINKOU_ENGINE_ROOT}/include")
+        add_test(NAME shinkou_dynamic_resolution_tests COMMAND shinkou_dynamic_resolution_tests)
+
+        add_executable(shinkou_skin_deformation_tests "${SHINKOU_TEST_ROOT}/SkinDeformationTests.cpp")
+        target_compile_features(shinkou_skin_deformation_tests PRIVATE cxx_std_17)
+        target_include_directories(shinkou_skin_deformation_tests PRIVATE
+            "${SHINKOU_ENGINE_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/core/include")
+        add_test(NAME shinkou_skin_deformation_tests COMMAND shinkou_skin_deformation_tests)
+
         add_executable(shinkou_render_geometry_tests "${SHINKOU_TEST_ROOT}/RenderGeometryTests.cpp")
         target_link_libraries(shinkou_render_geometry_tests PRIVATE shinkou_engine)
         add_test(NAME shinkou_render_geometry_tests COMMAND shinkou_render_geometry_tests)
@@ -656,6 +774,10 @@ if(SHINKOU_BUILD_TESTS)
         add_executable(shinkou_texture_backend_mapping_tests "${SHINKOU_TEST_ROOT}/TextureBackendMappingTests.cpp")
         target_link_libraries(shinkou_texture_backend_mapping_tests PRIVATE shinkou_engine)
         add_test(NAME shinkou_texture_backend_mapping_tests COMMAND shinkou_texture_backend_mapping_tests)
+
+        add_executable(shinkou_mmd_cloth_tests "${SHINKOU_TEST_ROOT}/MmdClothTests.cpp")
+        target_link_libraries(shinkou_mmd_cloth_tests PRIVATE shinkou_engine)
+        add_test(NAME shinkou_mmd_cloth_tests COMMAND shinkou_mmd_cloth_tests)
 
         add_executable(shinkou_pbr_render_pipeline_tests "${SHINKOU_TEST_ROOT}/PbrRenderPipelineTests.cpp")
         target_link_libraries(shinkou_pbr_render_pipeline_tests PRIVATE shinkou_engine)
@@ -685,6 +807,14 @@ if(SHINKOU_BUILD_TESTS)
         target_link_libraries(shinkou_render_pipeline_customization_tests PRIVATE shinkou_engine)
         add_test(NAME shinkou_render_pipeline_customization_tests COMMAND shinkou_render_pipeline_customization_tests)
 
+        add_executable(shinkou_gpu_features_tests "${SHINKOU_TEST_ROOT}/GpuFeaturesTests.cpp")
+        target_link_libraries(shinkou_gpu_features_tests PRIVATE shinkou_engine)
+        foreach(api IN ITEMS dx11 dx12 vulkan)
+            add_test(NAME shinkou_gpu_features_${api}_tests COMMAND shinkou_gpu_features_tests ${api})
+            set_tests_properties(shinkou_gpu_features_${api}_tests PROPERTIES SKIP_RETURN_CODE 77
+                FAIL_REGULAR_EXPRESSION "Vulkan error:" TIMEOUT 90)
+        endforeach()
+
         add_executable(shinkou_render_pipeline_execution_tests "${SHINKOU_TEST_ROOT}/RenderPipelineExecutionTests.cpp")
         target_link_libraries(shinkou_render_pipeline_execution_tests PRIVATE shinkou_engine)
         target_compile_definitions(shinkou_render_pipeline_execution_tests PRIVATE
@@ -706,12 +836,37 @@ if(SHINKOU_BUILD_TESTS)
         add_test(NAME shinkou_render_pipeline_vulkan_tests COMMAND shinkou_render_pipeline_execution_tests vulkan)
         set_tests_properties(shinkou_render_pipeline_dx12_tests shinkou_render_pipeline_vulkan_tests PROPERTIES SKIP_RETURN_CODE 77)
 
+        option(SHINKOU_TEST_UPSCALERS "Check installed FSR and XeSS runtimes on DX12" OFF)
+        if(WIN32 AND SHINKOU_TEST_UPSCALERS)
+            foreach(provider IN ITEMS fsr xess)
+                add_test(NAME shinkou_${provider}_dx12_tests
+                    COMMAND shinkou_render_pipeline_execution_tests dx12 --${provider})
+                set_tests_properties(shinkou_${provider}_dx12_tests PROPERTIES
+                    SKIP_RETURN_CODE 77 TIMEOUT 90 RUN_SERIAL TRUE)
+            endforeach()
+        endif()
+        option(SHINKOU_TEST_DLSS "Exercise installed NGX runtime on a supported GPU" OFF)
+        if(SHINKOU_TEST_DLSS)
+            foreach(render_api IN ITEMS dx11 dx12 vulkan)
+                add_test(NAME shinkou_dlss_${render_api}_tests
+                    COMMAND shinkou_render_pipeline_execution_tests ${render_api} --dlss)
+                set_tests_properties(shinkou_dlss_${render_api}_tests PROPERTIES
+                    SKIP_RETURN_CODE 77 TIMEOUT 45 RUN_SERIAL TRUE)
+            endforeach()
+        endif()
+
         add_executable(shinkou_environment_exposure_tests "${SHINKOU_TEST_ROOT}/EnvironmentExposureTests.cpp")
         target_link_libraries(shinkou_environment_exposure_tests PRIVATE shinkou_engine)
         foreach(render_api IN ITEMS dx11 dx12 vulkan)
             add_test(NAME shinkou_environment_exposure_${render_api}_tests COMMAND shinkou_environment_exposure_tests ${render_api})
             set_tests_properties(shinkou_environment_exposure_${render_api}_tests PROPERTIES SKIP_RETURN_CODE 77)
         endforeach()
+
+        set_tests_properties(shinkou_render_pipeline_vulkan_tests shinkou_environment_exposure_vulkan_tests
+            PROPERTIES FAIL_REGULAR_EXPRESSION "Vulkan error:")
+        if(SHINKOU_TEST_DLSS)
+            set_tests_properties(shinkou_dlss_vulkan_tests PROPERTIES FAIL_REGULAR_EXPRESSION "Vulkan error:")
+        endif()
 
         add_executable(shinkou_renderer_diagnostics_service_tests "${SHINKOU_TEST_ROOT}/RendererDiagnosticsServiceTests.cpp")
         target_link_libraries(shinkou_renderer_diagnostics_service_tests PRIVATE shinkou_engine)
@@ -796,6 +951,21 @@ if(SHINKOU_BUILD_TESTS)
         target_link_libraries(shinkou_platform_system_tests PRIVATE shinkou_platform_system)
         add_test(NAME shinkou_platform_system_tests COMMAND shinkou_platform_system_tests)
         set_tests_properties(shinkou_platform_system_tests PROPERTIES TIMEOUT 120)
+        if(WIN32)
+            add_executable(shinkou_vfs_tests "${SHINKOU_TEST_ROOT}/VirtualFileSystemTests.cpp")
+            target_link_libraries(shinkou_vfs_tests PRIVATE shinkou_platform_system)
+            add_test(NAME shinkou_vfs_tests COMMAND shinkou_vfs_tests)
+            add_test(NAME shinkou_vfs_dpapi_tests COMMAND shinkou_vfs_tests --dpapi)
+            set_tests_properties(shinkou_vfs_tests shinkou_vfs_dpapi_tests PROPERTIES TIMEOUT 60)
+            add_executable(shinkou_asset_pack_tests "${SHINKOU_TEST_ROOT}/AssetPackTests.cpp")
+            target_link_libraries(shinkou_asset_pack_tests PRIVATE ShinkouEngine::AssetPack)
+            add_test(NAME shinkou_asset_pack_tests COMMAND shinkou_asset_pack_tests)
+            set_tests_properties(shinkou_asset_pack_tests PROPERTIES TIMEOUT 60)
+            add_executable(shinkou_asset_update_tests "${SHINKOU_TEST_ROOT}/AssetUpdateTests.cpp")
+            target_link_libraries(shinkou_asset_update_tests PRIVATE ShinkouEngine::AssetPack bcrypt)
+            add_test(NAME shinkou_asset_update_tests COMMAND shinkou_asset_update_tests)
+            set_tests_properties(shinkou_asset_update_tests PROPERTIES TIMEOUT 60)
+        endif()
 
         add_executable(shinkou_window_file_drop_tests "${SHINKOU_TEST_ROOT}/WindowFileDropTests.cpp")
         target_link_libraries(shinkou_window_file_drop_tests PRIVATE shinkou_engine)
@@ -839,6 +1009,14 @@ if(SHINKOU_BUILD_TESTS)
         add_executable(shinkou_editor_model_preview_renderer_tests "${SHINKOU_TEST_ROOT}/EditorModelPreviewRendererTests.cpp")
         target_link_libraries(shinkou_editor_model_preview_renderer_tests PRIVATE shinkou_engine)
         add_test(NAME shinkou_editor_model_preview_renderer_tests COMMAND shinkou_editor_model_preview_renderer_tests)
+        if(WIN32)
+            foreach(api IN ITEMS dx11 dx12 vulkan)
+                add_test(NAME shinkou_editor_model_preview_${api}_tests
+                    COMMAND shinkou_editor_model_preview_renderer_tests ${api} --require-native)
+                set_tests_properties(shinkou_editor_model_preview_${api}_tests PROPERTIES
+                    SKIP_RETURN_CODE 77 FAIL_REGULAR_EXPRESSION "Vulkan error:" TIMEOUT 60 RUN_SERIAL TRUE)
+            endforeach()
+        endif()
         add_executable(shinkou_editor_world_viewport_tests "${SHINKOU_TEST_ROOT}/EditorWorldViewportTests.cpp")
         add_executable(shinkou_editor_controls_tests "${SHINKOU_TEST_ROOT}/EditorControlsTests.cpp")
         target_link_libraries(shinkou_editor_controls_tests PRIVATE shinkou_engine)

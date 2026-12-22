@@ -4,8 +4,11 @@
 #include "WindowsBackend.h"
 
 #include "WindowsCommon.h"
+#include "../portable/MemoryCommon.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -44,19 +47,6 @@ std::size_t system_granularity() {
     return info.dwAllocationGranularity == 0 ? 65536 : info.dwAllocationGranularity;
 }
 
-// Rounds `bytes` up to `alignment`; returns 0 when the value would overflow.
-std::size_t round_up(std::size_t bytes, std::size_t alignment) {
-    if (alignment == 0)
-        return bytes;
-    const std::size_t remainder = bytes % alignment;
-    if (remainder == 0)
-        return bytes;
-    const std::size_t padding = alignment - remainder;
-    if (bytes > (std::numeric_limits<std::size_t>::max)() - padding)
-        return 0;
-    return bytes + padding;
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -65,26 +55,31 @@ std::size_t round_up(std::size_t bytes, std::size_t alignment) {
 class WindowsReservedRegion final : public IReservedRegion {
   public:
     WindowsReservedRegion(std::size_t bytes, MemoryFlags flags) {
-        const std::size_t page = system_page_size();
-        const std::size_t rounded = round_up(bytes, page);
-        if (bytes == 0 || rounded == 0) {
-            error_ = make_error(ErrorCode::InvalidArgument, 0, "reservation size is invalid");
+        const std::size_t rounded = round_up_to_page(bytes, page_);
+        if (rounded == 0 || !valid_memory_flags(flags)) {
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid reservation size or flags");
             return;
         }
         size_ = rounded;
 
-        const bool wants_large_pages =
-            (static_cast<std::uint32_t>(flags) & static_cast<std::uint32_t>(MemoryFlags::LargePages)) !=
-            0;
-        if (wants_large_pages) {
+        const bool commit = (static_cast<std::uint32_t>(flags) &
+                             static_cast<std::uint32_t>(MemoryFlags::CommitOnReserve)) != 0;
+        if (commit && !committed_.prepare()) {
+            error_ = make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
+            return;
+        }
+        const bool wants_large_pages = (static_cast<std::uint32_t>(flags) &
+                                        static_cast<std::uint32_t>(MemoryFlags::LargePages)) != 0;
+        // Windows large pages require immediate commitment of the entire reservation.
+        if (commit && wants_large_pages) {
             const std::size_t large_page = GetLargePageMinimum();
-            if (large_page != 0) {
-                const std::size_t large_size = round_up(bytes, large_page);
-                base_ = VirtualAlloc(nullptr, large_size, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
-                                     PAGE_READWRITE);
+            const std::size_t large_size = round_up_to_page(bytes, large_page);
+            if (large_size != 0) {
+                base_ = VirtualAlloc(nullptr, large_size,
+                                     MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
                 if (base_ != nullptr) {
                     size_ = large_size;
-                    committed_ = large_size;
+                    committed_.commit(0, size_, size_);
                     large_pages_ = true;
                     return;
                 }
@@ -94,16 +89,15 @@ class WindowsReservedRegion final : public IReservedRegion {
         }
 
         DWORD allocation_type = MEM_RESERVE;
-        if ((static_cast<std::uint32_t>(flags) &
-             static_cast<std::uint32_t>(MemoryFlags::CommitOnReserve)) != 0)
+        if (commit)
             allocation_type |= MEM_COMMIT;
         base_ = VirtualAlloc(nullptr, size_, allocation_type, PAGE_READWRITE);
         if (base_ == nullptr) {
             error_ = win32_error(ErrorCode::OutOfMemory, "VirtualAlloc(reserve)");
             return;
         }
-        if ((allocation_type & MEM_COMMIT) != 0)
-            committed_ = size_;
+        if (commit)
+            committed_.commit(0, size_, size_);
     }
 
     ~WindowsReservedRegion() override {
@@ -127,7 +121,7 @@ class WindowsReservedRegion final : public IReservedRegion {
     }
 
     std::size_t committed_size() const noexcept override {
-        return committed_;
+        return committed_.size();
     }
 
     bool uses_large_pages() const noexcept override {
@@ -139,12 +133,14 @@ class WindowsReservedRegion final : public IReservedRegion {
             return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
         if (!in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "commit range is outside the reservation");
+        if (large_pages_)
+            return Status{};
+        if (!committed_.prepare())
+            return make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
         if (VirtualAlloc(static_cast<std::uint8_t *>(base_) + offset, bytes, MEM_COMMIT,
                          PAGE_READWRITE) == nullptr)
             return win32_error(ErrorCode::OutOfMemory, "VirtualAlloc(commit)");
-        committed_ += round_up(bytes, system_page_size());
-        if (committed_ > size_)
-            committed_ = size_;
+        committed_.commit(offset - offset % page_, round_up_to_page(offset + bytes, page_), size_);
         return Status{};
     }
 
@@ -152,20 +148,29 @@ class WindowsReservedRegion final : public IReservedRegion {
         if (base_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
         if (!in_range(offset, bytes))
-            return make_error(ErrorCode::OutOfRange, 0, "decommit range is outside the reservation");
+            return make_error(ErrorCode::OutOfRange, 0,
+                              "decommit range is outside the reservation");
+        if (large_pages_)
+            return make_error(ErrorCode::NotSupported, 0, "large pages can only be released");
+        const auto start = offset - offset % page_;
+        const auto end = round_up_to_page(offset + bytes, page_);
+        if (!committed_.prepare_decommit(start, end))
+            return make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
         if (!VirtualFree(static_cast<std::uint8_t *>(base_) + offset, bytes, MEM_DECOMMIT))
             return win32_error(ErrorCode::IoError, "VirtualFree(decommit)");
-        const std::size_t pages = round_up(bytes, system_page_size());
-        committed_ = committed_ > pages ? committed_ - pages : 0;
+        committed_.decommit(start, end);
         return Status{};
     }
 
-    Status protect(std::size_t offset, std::size_t bytes,
-                   MemoryProtection protection) override {
+    Status protect(std::size_t offset, std::size_t bytes, MemoryProtection protection) override {
         if (base_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
         if (!in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "protect range is outside the reservation");
+        if (!valid_memory_protection(protection))
+            return make_error(ErrorCode::InvalidArgument, 0, "invalid memory protection");
+        if (!committed_.contains(offset, offset + bytes))
+            return make_error(ErrorCode::InvalidArgument, 0, "protect requires committed pages");
         DWORD previous = 0;
         if (!VirtualProtect(static_cast<std::uint8_t *>(base_) + offset, bytes,
                             win32_protection(protection), &previous))
@@ -176,6 +181,8 @@ class WindowsReservedRegion final : public IReservedRegion {
     Status lock(std::size_t offset, std::size_t bytes) override {
         if (base_ == nullptr || !in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "lock range is outside the reservation");
+        if (!committed_.contains(offset, offset + bytes))
+            return make_error(ErrorCode::InvalidArgument, 0, "lock requires committed pages");
         if (!VirtualLock(static_cast<std::uint8_t *>(base_) + offset, bytes))
             return win32_error(ErrorCode::AccessDenied, "VirtualLock");
         return Status{};
@@ -206,7 +213,7 @@ class WindowsReservedRegion final : public IReservedRegion {
             return win32_error(ErrorCode::SystemFailure, "VirtualFree(release)");
         }
         base_ = nullptr;
-        committed_ = 0;
+        committed_ = {};
         size_ = 0;
         large_pages_ = false;
         return Status{};
@@ -223,7 +230,8 @@ class WindowsReservedRegion final : public IReservedRegion {
 
     void *base_{nullptr};
     std::size_t size_{0};
-    std::size_t committed_{0};
+    std::size_t page_{system_page_size()};
+    CommittedRanges committed_;
     bool large_pages_{false};
     SystemError error_;
 };
@@ -283,6 +291,46 @@ class WindowsMappedRegion final : public IMappedRegion {
     HANDLE mapping_{nullptr};
 };
 
+namespace {
+struct MappingAccess {
+    explicit MappingAccess(MemoryProtection protection)
+        : requested(win32_protection(protection)),
+          writable(requested == PAGE_READWRITE || requested == PAGE_EXECUTE_READWRITE),
+          executable(requested == PAGE_EXECUTE || requested == PAGE_EXECUTE_READ ||
+                     requested == PAGE_EXECUTE_READWRITE) {
+        // CreateFileMapping requires readable sections. Narrow execute-only
+        // and no-access views immediately after mapping.
+        page = executable ? (writable ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ)
+                          : (writable ? PAGE_READWRITE : PAGE_READONLY);
+        view = FILE_MAP_READ | (writable ? FILE_MAP_WRITE : 0) |
+               (executable ? FILE_MAP_EXECUTE : 0);
+    }
+    DWORD requested, page{}, view{};
+    bool writable, executable;
+};
+
+Result<std::unique_ptr<IMappedRegion>> map_view(HANDLE mapping, const MappingAccess &access,
+                                                std::uint64_t offset, std::size_t bytes) {
+    void *data = MapViewOfFile(mapping, access.view, static_cast<DWORD>(offset >> 32),
+                               static_cast<DWORD>(offset), bytes);
+    if (data == nullptr) {
+        const auto error = win32_error(ErrorCode::IoError, "MapViewOfFile");
+        CloseHandle(mapping);
+        return error;
+    }
+    DWORD old = 0;
+    if (access.requested != access.page &&
+        !VirtualProtect(data, bytes, access.requested, &old)) {
+        const auto error = win32_error(ErrorCode::AccessDenied, "VirtualProtect(mapping)");
+        UnmapViewOfFile(data);
+        CloseHandle(mapping);
+        return error;
+    }
+    return std::unique_ptr<IMappedRegion>(
+        new WindowsMappedRegion(data, bytes, access.writable, mapping));
+}
+} // namespace
+
 // ---------------------------------------------------------------------------
 // Factories
 // ---------------------------------------------------------------------------
@@ -298,20 +346,22 @@ Result<std::unique_ptr<IMappedRegion>> make_windows_file_mapping(const std::stri
                                                                  std::size_t offset,
                                                                  std::size_t bytes,
                                                                  MemoryProtection protection) {
-    if (path.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "mapping path is empty");
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return make_error(ErrorCode::InvalidArgument, 0, "mapping path is invalid");
+    if (!valid_memory_protection(protection))
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid mapping protection");
     const std::size_t granularity = system_granularity();
     if (offset % granularity != 0)
         return make_error(ErrorCode::InvalidArgument, 0,
                           "file mapping offset must be a multiple of the allocation granularity");
 
-    const bool writable = (static_cast<std::uint32_t>(protection) &
-                           static_cast<std::uint32_t>(MemoryProtection::Write)) != 0;
+    const MappingAccess mapping_access(protection);
     const std::wstring wide_path = wide_from_utf8(path);
     if (wide_path.empty())
         return make_error(ErrorCode::InvalidArgument, 0, "mapping path is not valid UTF-8");
 
-    const DWORD access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
+    const DWORD access = GENERIC_READ | (mapping_access.writable ? GENERIC_WRITE : 0) |
+                         (mapping_access.executable ? GENERIC_EXECUTE : 0);
     HANDLE file = CreateFileW(wide_path.c_str(), access, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
@@ -329,56 +379,43 @@ Result<std::unique_ptr<IMappedRegion>> make_windows_file_mapping(const std::stri
         return make_error(ErrorCode::OutOfRange, 0, "mapping offset is past the end of the file");
     }
     const std::uint64_t available = total - static_cast<std::uint64_t>(offset);
-    const std::uint64_t requested = bytes == 0 ? available : std::min<std::uint64_t>(bytes, available);
-    if (requested == 0) {
+    const std::uint64_t requested =
+        bytes == 0 ? available : std::min<std::uint64_t>(bytes, available);
+    if (requested > (std::numeric_limits<std::size_t>::max)()) {
         CloseHandle(file);
-        return make_error(ErrorCode::InvalidArgument, 0, "mapping size is zero");
+        return make_error(ErrorCode::OutOfRange, 0, "mapping exceeds the address space");
     }
 
-    const DWORD page_protection = writable ? PAGE_READWRITE : PAGE_READONLY;
-    const DWORD view_access = writable ? (FILE_MAP_READ | FILE_MAP_WRITE) : FILE_MAP_READ;
-    HANDLE mapping = CreateFileMappingW(file, nullptr, page_protection, 0, 0, nullptr);
+    HANDLE mapping = CreateFileMappingW(file, nullptr, mapping_access.page, 0, 0, nullptr);
     if (mapping == nullptr) {
         const SystemError error = win32_error(ErrorCode::IoError, "CreateFileMappingW");
         CloseHandle(file);
         return error;
     }
 
-    void *data = MapViewOfFile(mapping, view_access, static_cast<DWORD>(static_cast<std::uint64_t>(offset) >> 32),
-                               static_cast<DWORD>(static_cast<std::uint64_t>(offset) & 0xFFFFFFFFu),
-                               static_cast<std::size_t>(requested));
-    const SystemError error = data == nullptr ? win32_error(ErrorCode::IoError, "MapViewOfFile")
-                                              : SystemError{};
     CloseHandle(file);
-    if (data == nullptr) {
-        CloseHandle(mapping);
-        return error;
-    }
-    return std::unique_ptr<IMappedRegion>(
-        new WindowsMappedRegion(data, static_cast<std::size_t>(requested), writable, mapping));
+    return map_view(mapping, mapping_access, offset, static_cast<std::size_t>(requested));
 }
 
 Result<std::unique_ptr<IMappedRegion>> make_windows_shared_memory(const std::string &name,
-                                                                 std::size_t bytes,
-                                                                 MemoryProtection protection,
-                                                                 bool create) {
-    if (name.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "shared memory name is empty");
+                                                                  std::size_t bytes,
+                                                                  MemoryProtection protection,
+                                                                  bool create) {
+    if (name.empty() || name.find('\0') != std::string::npos)
+        return make_error(ErrorCode::InvalidArgument, 0, "shared memory name is invalid");
+    if (!valid_memory_protection(protection))
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid mapping protection");
     if (bytes == 0)
         return make_error(ErrorCode::InvalidArgument, 0, "shared memory size is zero");
 
-    const bool writable = (static_cast<std::uint32_t>(protection) &
-                           static_cast<std::uint32_t>(MemoryProtection::Write)) != 0;
+    const MappingAccess access(protection);
     const std::wstring wide_name = wide_from_utf8(name);
     if (wide_name.empty())
         return make_error(ErrorCode::InvalidArgument, 0, "shared memory name is not valid UTF-8");
 
-    const DWORD page_protection = writable ? PAGE_READWRITE : PAGE_READONLY;
-    const DWORD view_access = writable ? (FILE_MAP_READ | FILE_MAP_WRITE) : FILE_MAP_READ;
-
     HANDLE mapping = nullptr;
     if (create) {
-        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, page_protection,
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, access.page,
                                      static_cast<DWORD>(static_cast<std::uint64_t>(bytes) >> 32),
                                      static_cast<DWORD>(bytes & 0xFFFFFFFFu), wide_name.c_str());
         if (mapping == nullptr)
@@ -388,19 +425,12 @@ Result<std::unique_ptr<IMappedRegion>> make_windows_shared_memory(const std::str
             return make_error(ErrorCode::AlreadyExists, 0, "shared memory name is already in use");
         }
     } else {
-        mapping = OpenFileMappingW(view_access, FALSE, wide_name.c_str());
+        mapping = OpenFileMappingW(access.view, FALSE, wide_name.c_str());
         if (mapping == nullptr)
             return win32_error(ErrorCode::NotFound, "OpenFileMappingW");
     }
 
-    void *data = MapViewOfFile(mapping, view_access, 0, 0, bytes);
-    if (data == nullptr) {
-        const SystemError error = win32_error(ErrorCode::SystemFailure, "MapViewOfFile(shared)");
-        CloseHandle(mapping);
-        return error;
-    }
-    return std::unique_ptr<IMappedRegion>(
-        new WindowsMappedRegion(data, bytes, writable, mapping));
+    return map_view(mapping, access, 0, bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -424,8 +454,9 @@ WindowsSystem::create_shared_memory(const std::string &name, std::size_t bytes,
     return make_windows_shared_memory(name, bytes, protection, true);
 }
 
-Result<std::unique_ptr<IMappedRegion>> WindowsSystem::open_shared_memory(
-    const std::string &name, std::size_t bytes, MemoryProtection protection) {
+Result<std::unique_ptr<IMappedRegion>>
+WindowsSystem::open_shared_memory(const std::string &name, std::size_t bytes,
+                                  MemoryProtection protection) {
     return make_windows_shared_memory(name, bytes, protection, false);
 }
 

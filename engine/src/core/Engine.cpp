@@ -2,6 +2,7 @@
 #include "shinkou/ui/Performance.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <thread>
 
@@ -52,14 +53,35 @@ bool Engine::initialize() {
         SHINKOU_LOG_ERROR("Asset system initialization failed");
         return false;
     }
+#if defined(_WIN32)
+    for (const auto &mount : assets_.mounts()) {
+        if (mount.virtualRoot != "project") continue;
+        const auto result = files_.mount_directory("project", mount.physicalRoot, mount.readOnly);
+        if (!result && result.error().code != core::ErrorCode::AlreadyExists)
+            SHINKOU_LOG_WARN("Project VFS mount failed: {}", result.error().describe());
+        break;
+    }
+    for (std::size_t i = 0; i < config_.assetUpdates.size(); ++i) {
+        if (i == assetUpdaters_.size())
+            assetUpdaters_.push_back(std::make_unique<assets::AssetUpdater>(assets_, files_, config_.assetUpdates[i]));
+        const auto result = assetUpdaters_[i]->initialize();
+        if (!result) {
+            SHINKOU_LOG_ERROR("Asset update configuration {} failed: {}", i, result.error().describe());
+            shutdown();
+            return false;
+        }
+    }
+#endif
     if (!network_.initialize()) {
         SHINKOU_LOG_ERROR("Network system initialization failed: {}", network_.stats().lastError);
         shutdown();
         return false;
     }
-    if (!window_.create(config_.window)) {
+    auto windowConfig = config_.window;
+    windowConfig.vulkanSurface = config_.renderBackend == render::BackendApi::Vulkan;
+    if (!window_.create(windowConfig)) {
         SHINKOU_LOG_ERROR("Window creation failed");
-        assets_.shutdown();
+        shutdown();
         return false;
     }
     input_.attach_window(window_.native_handle());
@@ -86,8 +108,10 @@ bool Engine::initialize() {
                 editor_.handle_native_menu_command(command, world_);
         });
     }
-    renderer_.set_config({window_.native_handle(), windowWidth_, windowHeight_, true,
-                          config_.enableRenderValidation});
+    renderer_.set_config({window_.native_handle(), windowWidth_, windowHeight_, config_.vsync,
+                          config_.enableRenderValidation, config_.requestHDR && !config_.editor,
+                          config_.enableDlss && !config_.editor, config_.adapter,
+                          config_.enableRayTracing});
     if (!renderer_.initialize()) {
         SHINKOU_LOG_ERROR("Renderer initialization failed: {}", renderer_.last_error());
         shutdown();
@@ -135,6 +159,12 @@ bool Engine::initialize() {
     initialized_ = true;
     running_ = true;
     frame_ = 0;
+#if defined(_WIN32)
+    for (const auto &updater : assetUpdaters_) {
+        const auto result = updater->start();
+        if (!result) SHINKOU_LOG_WARN("Asset update worker did not start: {}", result.error().describe());
+    }
+#endif
     SHINKOU_LOG_INFO("Engine initialized successfully");
     return true;
 }
@@ -142,11 +172,13 @@ bool Engine::initialize() {
 void Engine::tick(Seconds dt) {
     if (!initialized_ || !running_)
         return;
-    if (config_.editor)
+    if (!std::isfinite(dt) || dt < 0.0f)
+        dt = 0.0f;
+    if (config_.editor) {
         ui::ui_performance().begin_frame();
-    if (config_.editor)
         ui::ui_performance().add(ui::UiStage::FrameInterval, static_cast<double>(dt) * 1000);
-    lastDeltaSeconds_ = std::clamp(dt, 0.0f, config_.maxDeltaSeconds);
+    }
+    lastDeltaSeconds_ = (std::min)(dt, (std::max)(0.0f, config_.maxDeltaSeconds));
     window_.process_events();
     const auto currentWidth = window_.width();
     const auto currentHeight = window_.height();
@@ -156,11 +188,8 @@ void Engine::tick(Seconds dt) {
                                  static_cast<float>(currentHeight), window_.dpi_scale());
     if (currentWidth != windowWidth_ || currentHeight != windowHeight_ ||
         renderer_.capabilities().deviceState == render::RenderDeviceState::NeedsResize) {
-        if (currentWidth > 0 && currentHeight > 0) {
-            renderer_.resize(currentWidth, currentHeight);
-            if (config_.editor)
-                editor_.set_display_size(static_cast<float>(currentWidth),
-                                         static_cast<float>(currentHeight), window_.dpi_scale());
+        if (currentWidth > 0 && currentHeight > 0 &&
+            renderer_.resize(currentWidth, currentHeight)) {
             windowWidth_ = currentWidth;
             windowHeight_ = currentHeight;
         }
@@ -174,7 +203,9 @@ void Engine::tick(Seconds dt) {
     const bool quitRequested = std::any_of(
         input_.events().begin(), input_.events().end(),
         [](const input::InputEvent &event) { return event.type == input::InputEventType::Quit; });
-    if (quitRequested || !window_.is_open() || (config_.editor && editor_.quit_requested())) {
+    if (quitRequested && window_.is_open())
+        window_.request_close();
+    if (!window_.is_open() || (config_.editor && editor_.quit_requested())) {
         running_ = false;
         return;
     }
@@ -253,6 +284,9 @@ void Engine::shutdown() {
         return;
     SHINKOU_LOG_INFO("Engine shutdown started");
     running_ = false;
+#if defined(_WIN32)
+    for (const auto &updater : assetUpdaters_) updater->stop();
+#endif
     network_.shutdown();
     scripts_.shutdown();
     if (config_.editor) {
@@ -265,6 +299,7 @@ void Engine::shutdown() {
     input_.shutdown();
     audioScene_.shutdown(audio_);
     audio_.shutdown();
+    renderer_.shutdown();
     window_.set_file_drop_handler({});
     window_.destroy();
     initialized_ = false;

@@ -10,7 +10,11 @@
 #endif
 #define SHINKOU_INPUT_CALL __cdecl
 #else
+#if defined(__GNUC__) || defined(__clang__)
+#define SHINKOU_INPUT_API __attribute__((visibility("default")))
+#else
 #define SHINKOU_INPUT_API
+#endif
 #define SHINKOU_INPUT_CALL
 #endif
 
@@ -68,6 +72,17 @@ typedef struct ShinkouInputEvent {
     char control[128];
     char text[256];
 } ShinkouInputEvent;
+
+#if !defined(_WIN32)
+// Use the same statically linked SDL instance for the window and input events.
+SHINKOU_INPUT_API void *shinkou_window_create(const char *title, int width, int height, int visible,
+                                               int maximized);
+SHINKOU_INPUT_API void shinkou_window_destroy(void *window);
+SHINKOU_INPUT_API int shinkou_window_poll(void *window, int *width, int *height);
+SHINKOU_INPUT_API float shinkou_window_scale(void *window);
+SHINKOU_INPUT_API const char *const *shinkou_vulkan_extensions(uint32_t *count);
+SHINKOU_INPUT_API int shinkou_vulkan_surface(void *window, void *instance, void *surface);
+#endif
 
 SHINKOU_INPUT_API ShinkouInputHandle *SHINKOU_INPUT_CALL shinkou_input_create(void *native_window);
 SHINKOU_INPUT_API void SHINKOU_INPUT_CALL shinkou_input_destroy(ShinkouInputHandle *input);

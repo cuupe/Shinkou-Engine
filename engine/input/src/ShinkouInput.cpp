@@ -15,6 +15,92 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <SDL3/SDL_vulkan.h>
+
+namespace {
+// SDL has one process-wide event queue. Both pumps run on the video thread.
+// Remember requests until the owning Window has run its close handler.
+std::unordered_map<SDL_WindowID, bool> closeRequests;
+
+bool route_close(const SDL_Event &event) {
+    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        const auto found = closeRequests.find(event.window.windowID);
+        if (found != closeRequests.end()) {
+            found->second = true;
+            return true;
+        }
+    }
+    if (event.type == SDL_EVENT_QUIT && !closeRequests.empty()) {
+        for (auto &window : closeRequests)
+            window.second = true;
+        return true;
+    }
+    return false;
+}
+
+bool SDLCALL keep_input_event(void *, SDL_Event *event) {
+    return !route_close(*event);
+}
+} // namespace
+
+void *shinkou_window_create(const char *title, int width, int height, int visible, int maximized) {
+    if (width <= 0 || height <= 0 || !SDL_InitSubSystem(SDL_INIT_VIDEO))
+        return nullptr;
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    SDL_WindowFlags flags =
+        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (!visible)
+        flags |= SDL_WINDOW_HIDDEN;
+    if (maximized)
+        flags |= SDL_WINDOW_MAXIMIZED;
+    auto *window = SDL_CreateWindow(title, width, height, flags);
+    if (!window)
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    else
+        closeRequests.emplace(SDL_GetWindowID(window), false);
+    return window;
+}
+void shinkou_window_destroy(void *window) {
+    if (!window)
+        return;
+    closeRequests.erase(SDL_GetWindowID(static_cast<SDL_Window *>(window)));
+    SDL_DestroyWindow(static_cast<SDL_Window *>(window));
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+int shinkou_window_poll(void *window, int *width, int *height) {
+    if (!window)
+        return 0;
+    auto *native = static_cast<SDL_Window *>(window);
+    SDL_PumpEvents();
+    SDL_FilterEvents(keep_input_event, nullptr);
+    int w = 0, h = 0;
+    if (SDL_GetWindowSizeInPixels(native, &w, &h)) {
+        if (width)
+            *width = w;
+        if (height)
+            *height = h;
+    }
+    const auto found = closeRequests.find(SDL_GetWindowID(native));
+    if (found == closeRequests.end() || !found->second)
+        return 0;
+    found->second = false;
+    return 1;
+}
+float shinkou_window_scale(void *window) {
+    const auto scale = window ? SDL_GetWindowDisplayScale(static_cast<SDL_Window *>(window)) : 0.f;
+    return scale > 0 ? scale : 1.f;
+}
+const char *const *shinkou_vulkan_extensions(uint32_t *count) {
+    return SDL_Vulkan_GetInstanceExtensions(count);
+}
+int shinkou_vulkan_surface(void *window, void *instance, void *surface) {
+    return SDL_Vulkan_CreateSurface(static_cast<SDL_Window *>(window),
+                                    static_cast<VkInstance>(instance), nullptr,
+                                    static_cast<VkSurfaceKHR *>(surface));
+}
+#endif
+
 struct ShinkouInputHandle {
     SDL_Window *window{nullptr};
     void *native_window{nullptr};
@@ -27,6 +113,41 @@ struct ShinkouInputHandle {
 };
 
 namespace {
+SDL_Window *attach_native_window(void *native) {
+    if (!native)
+        return nullptr;
+#if defined(_WIN32)
+    // WM_CLOSE is handled by the host and can be vetoed, e.g. by an unsaved
+    // changes prompt. Don't generate a second global quit for the same click.
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    const auto properties = SDL_CreateProperties();
+    if (!properties)
+        return nullptr;
+    const bool configured =
+        SDL_SetPointerProperty(properties, SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER, native) &&
+        SDL_SetBooleanProperty(properties, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
+    auto *window = configured ? SDL_CreateWindowWithProperties(properties) : nullptr;
+    SDL_DestroyProperties(properties);
+    return window;
+#else
+    return static_cast<SDL_Window *>(native);
+#endif
+}
+
+void detach_window(ShinkouInputHandle &input) {
+    if (input.window) {
+        SDL_StopTextInput(input.window);
+#if defined(_WIN32)
+        // Only Windows owns a wrapper. The non-Windows window belongs to the host.
+        SDL_DestroyWindow(input.window);
+#endif
+        input.window = nullptr;
+    }
+    input.keys.fill(0);
+    input.mouse = {};
+    input.events.clear();
+}
+
 void copy_string(char *destination, std::size_t capacity, const char *source) {
     if (capacity == 0)
         return;
@@ -101,13 +222,17 @@ void refresh_gamepads(ShinkouInputHandle &input) {
 }
 
 void process_event(ShinkouInputHandle &input, const SDL_Event &source) {
+#if !defined(_WIN32)
+    if (route_close(source))
+        return;
+#endif
     switch (source.type) {
     case SDL_EVENT_QUIT:
         push_event(input, SHINKOU_INPUT_EVENT_QUIT);
         break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
-        if (source.key.scancode < SDL_SCANCODE_COUNT)
+        if (static_cast<unsigned>(source.key.scancode) < SDL_SCANCODE_COUNT)
             input.keys[source.key.scancode] = source.key.down ? 1 : 0;
         ShinkouInputEvent event{};
         event.type = source.key.down ? SHINKOU_INPUT_EVENT_KEY_DOWN : SHINKOU_INPUT_EVENT_KEY_UP;
@@ -303,18 +428,9 @@ SHINKOU_INPUT_API int SHINKOU_INPUT_CALL shinkou_input_initialize(ShinkouInputHa
         return 1;
     if (!SDL_Init(SDL_INIT_EVENTS | SDL_INIT_GAMEPAD | SDL_INIT_VIDEO))
         return 0;
-    if (input->native_window != nullptr) {
-        SDL_PropertiesID properties = SDL_CreateProperties();
-        if (properties != 0) {
-            SDL_SetPointerProperty(properties, SDL_PROP_WINDOW_CREATE_WIN32_HWND_POINTER,
-                                   input->native_window);
-            SDL_SetBooleanProperty(properties, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
-            input->window = SDL_CreateWindowWithProperties(properties);
-            SDL_DestroyProperties(properties);
-            if (input->window)
-                SDL_StartTextInput(input->window);
-        }
-    }
+    input->window = attach_native_window(input->native_window);
+    if (input->window)
+        SDL_StartTextInput(input->window);
     if (input->native_window && !input->window) {
         std::fprintf(stderr, "ShinkouInput could not attach the editor window: %s\n",
                      SDL_GetError());
@@ -341,19 +457,25 @@ SHINKOU_INPUT_API void SHINKOU_INPUT_CALL shinkou_input_shutdown(ShinkouInputHan
     }
     input->gamepads.clear();
     input->gamepad_states.clear();
-    if (input->window != nullptr) {
-        SDL_StopTextInput(input->window);
-        SDL_DestroyWindow(input->window);
-    }
-    input->window = nullptr;
+    detach_window(*input);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_VIDEO | SDL_INIT_EVENTS);
     input->initialized = false;
 }
 
 SHINKOU_INPUT_API void SHINKOU_INPUT_CALL shinkou_input_attach_window(ShinkouInputHandle *input,
                                                                       void *native_window) {
-    if (input != nullptr)
-        input->native_window = native_window;
+    if (!input || input->native_window == native_window)
+        return;
+    if (input->initialized) {
+        auto *next = attach_native_window(native_window);
+        if (native_window && !next)
+            return;
+        detach_window(*input);
+        input->window = next;
+        if (next)
+            SDL_StartTextInput(next);
+    }
+    input->native_window = native_window;
 }
 
 SHINKOU_INPUT_API void SHINKOU_INPUT_CALL shinkou_input_poll(ShinkouInputHandle *input) {
@@ -375,7 +497,7 @@ shinkou_input_control_value(const ShinkouInputHandle *input, const char *raw_con
     const std::string control = lower(raw_control);
     if (control.rfind("key:", 0) == 0) {
         const SDL_Scancode code = SDL_GetScancodeFromName(control.substr(4).c_str());
-        return code < SDL_SCANCODE_COUNT && input->keys[code] ? 1.0f : 0.0f;
+        return static_cast<unsigned>(code) < SDL_SCANCODE_COUNT && input->keys[code] ? 1.0f : 0.0f;
     }
     if (control.rfind("mouse:", 0) == 0) {
         const auto name = std::string_view(control).substr(6);

@@ -16,6 +16,19 @@ int main() {
     assert(plan.tileCountX == 80);
     assert(plan.tileCountY == 45);
     assert(plan.bins.size() == 80u * 45u * 24u);
+    auto tiled = description;
+    tiled.viewportWidth = 17;
+    tiled.viewportHeight = 9;
+    tiled.mode = LightBinningMode::Tiles;
+    tiled.maxLightsPerBin = 2;
+    const std::vector<LightingLight> lights(3);
+    const auto packed = build_light_binning(view, lights, tiled);
+    assert(packed.valid && packed.bins.size() == 2 && packed.droppedLightCount == 2);
+    assert(packed.bins[1].offset == 2 && packed.bins[1].count == 2);
+    assert((packed.lightIndices == std::vector<std::uint32_t>{0, 1, 0, 1}));
+    tiled.mode = LightBinningMode::Disabled;
+    const auto disabled = build_light_binning(view, lights, tiled);
+    assert(disabled.valid && disabled.bins.empty() && disabled.lightIndices.empty());
 
     LightingPipeline pipeline;
     pipeline.description().binning = description;

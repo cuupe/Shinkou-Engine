@@ -31,6 +31,9 @@ struct EditorModelPreviewSceneState {
     float animationDuration{0.0f};
     bool animationPlaying{false};
     bool animationPlayable{false};
+    // Same space and lifetime as transformedVertices. Empty when the source
+    // provides no normals and no dynamic geometry needs them.
+    std::shared_ptr<const std::vector<math::Vec3>> transformedNormals{};
 
     bool valid() const noexcept {
         return geometryRevision != 0 && projectionRevision != 0 && camera.valid() && wireSegments &&
@@ -46,8 +49,12 @@ class EditorModelPreviewScene final {
     EditorModelPreviewCameraState camera_{};
     std::shared_ptr<const std::vector<ui::Vec2>> wireSegments_{};
     std::shared_ptr<const std::vector<math::Vec3>> transformedVertices_{};
+    std::shared_ptr<const std::vector<math::Vec3>> transformedNormals_{};
     std::uint64_t projectionRevision_{0};
     animation::Animator animator_{};
+    std::vector<animation::SkinMatrix> skinPalette_;
+    std::vector<float> morphWeights_;
+    std::uint64_t transformedRevision_{};
     std::int32_t animationIndex_{-1};
     std::uint64_t animationRevision_{0};
 

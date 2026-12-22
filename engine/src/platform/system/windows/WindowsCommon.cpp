@@ -8,9 +8,9 @@
 namespace shinkou::platform::detail {
 
 std::string utf8_from_wide(const wchar_t *text, std::size_t length) {
-    if (text == nullptr || length == 0)
+    if (text == nullptr || length == 0 || length > (std::numeric_limits<int>::max)())
         return {};
-    const auto safe_length = static_cast<int>(length > 0x7FFFFFFFu ? 0x7FFFFFFFu : length);
+    const auto safe_length = static_cast<int>(length);
     const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, safe_length, nullptr,
                                          0, nullptr, nullptr);
     if (size <= 0)
@@ -27,10 +27,9 @@ std::string utf8_from_wide(const std::wstring &text) {
 }
 
 std::wstring wide_from_utf8(std::string_view text) {
-    if (text.empty())
+    if (text.empty() || text.size() > (std::numeric_limits<int>::max)())
         return {};
-    const auto safe_length =
-        static_cast<int>(text.size() > 0x7FFFFFFFu ? 0x7FFFFFFFu : text.size());
+    const auto safe_length = static_cast<int>(text.size());
     const int size =
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), safe_length, nullptr, 0);
     if (size <= 0)
@@ -100,8 +99,8 @@ std::string win32_message(DWORD code) {
     LPWSTR buffer = nullptr;
     const DWORD length = FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-        reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+        nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPWSTR>(&buffer),
+        0, nullptr);
     if (length == 0 || buffer == nullptr) {
         if (buffer != nullptr)
             LocalFree(buffer);
@@ -109,8 +108,8 @@ std::string win32_message(DWORD code) {
     }
     std::string text = utf8_from_wide(buffer, length);
     LocalFree(buffer);
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' ||
-                             text.back() == '.'))
+    while (!text.empty() &&
+           (text.back() == '\n' || text.back() == '\r' || text.back() == ' ' || text.back() == '.'))
         text.pop_back();
     return text;
 }
@@ -139,7 +138,8 @@ DWORD win32_timeout(Nanoseconds timeout) noexcept {
         static_cast<Nanoseconds>(kMaxFiniteTimeout) * kNanosecondsPerMillisecond;
     if (timeout >= kMaxFiniteNanoseconds)
         return kMaxFiniteTimeout;
-    const auto milliseconds = (timeout + kNanosecondsPerMillisecond - 1) / kNanosecondsPerMillisecond;
+    const auto milliseconds =
+        (timeout + kNanosecondsPerMillisecond - 1) / kNanosecondsPerMillisecond;
     return static_cast<DWORD>(milliseconds == 0 ? 1 : milliseconds);
 }
 

@@ -2,7 +2,7 @@
 #include "shinkou/physics/SimplePhysicsWorld.h"
 #include "shinkou/render/RenderScene.h"
 #include "shinkou/components/PrimitiveMeshComponent.h"
-#include "shinkou/render/StandardRenderPipeline.h"
+#include "shinkou/render/GraphicsSettings.h"
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -100,7 +100,15 @@ int main(int argc, char** argv) {
     config.enablePhysics = true;
     config.renderBackend = shinkou::render::BackendApi::Vulkan;
     bool recoverRequested = false;
+#if defined(_WIN32)
     bool editorRequested = true;
+#else
+    bool editorRequested = false;
+#endif
+    shinkou::render::GraphicsSettings graphics;
+    graphics.pipeline.sky.enabled = true;
+    graphics.pipeline.exposureParameters.metering = shinkou::render::ExposureMetering::Histogram;
+    bool graphicsRequested = false;
     bool framesRequested = false;
     bool explicitBackend = false;
     bool themeRequested = false;
@@ -115,6 +123,23 @@ int main(int argc, char** argv) {
         recoverRequested |= argument == "recover";
         editorRequested |= argument == "--editor";
         if (argument == "--sample" || argument == "--no-editor") editorRequested = false;
+        if (argument == "--graphics") {
+            if (++i == argc) {
+                std::cerr << "--graphics requires a JSON profile\n";
+                return 2;
+            }
+            std::ifstream file(std::filesystem::u8path(argv[i]), std::ios::binary);
+            std::string json(65537, '\0'), error;
+            file.read(json.data(), static_cast<std::streamsize>(json.size()));
+            json.resize(static_cast<std::size_t>(file.gcount()));
+            if (!file.eof() || !shinkou::render::parse_graphics_settings(json, graphics, error)) {
+                std::cerr << "Invalid graphics profile " << argv[i] << " "
+                          << (error.empty() ? "unreadable or exceeds 64 KiB" : error) << '\n';
+                return 2;
+            }
+            graphicsRequested = true;
+            editorRequested = false;
+        }
         if (argument == "--audio-fixture") audioFixtureRequested = true;
         if (argument == "--render-validation") config.enableRenderValidation = true;
         if (argument == "--project" && i + 1 < argc) projectRoot = argv[++i];
@@ -170,6 +195,20 @@ int main(int argc, char** argv) {
     if (audioFixtureRequested) config.audio.startDevice = false;
     if (editorRequested && !framesRequested) requestedFrames = 0;
     config.editor = editorRequested;
+    if (graphicsRequested) {
+        if (editorRequested) {
+            std::cerr << "--graphics is for the standard runtime pipeline\n";
+            return 2;
+        }
+        config.window.width = graphics.pipeline.width;
+        config.window.height = graphics.pipeline.height;
+        config.vsync = graphics.vsync;
+        config.targetFrameRate = graphics.frameLimit;
+        config.requestHDR = graphics.hdr;
+        config.enableDlss = graphics.requests_dlss();
+        config.adapter = graphics.adapter;
+        config.enableRayTracing = graphics.enableRayTracing;
+    }
     // The native swapchain already paces presentation with vsync. A second
     // sleep_for limiter adds scheduler jitter and can miss the next refresh.
     if (editorRequested) config.targetFrameRate=0;
@@ -349,28 +388,52 @@ int main(int argc, char** argv) {
     else if (api == shinkou::render::BackendApi::DirectX11) meshVertexShaderDesc.source = R"(cbuffer SceneFrame : register(b2) { float4x4 viewProjection; float4 cameraPositionAndFlags; }; cbuffer ObjectFrame : register(b3) { float4x4 model; }; struct O { float4 p : SV_Position; }; O main(float3 position : POSITION) { O o; o.p=mul(mul(float4(position,1),model),viewProjection); return o; })";
     const auto meshVertexShader = engine.renderer().create_shader(meshVertexShaderDesc);
     const auto fragmentShader = engine.renderer().create_shader(fragmentShaderDesc);
+    shinkou::render::StandardRenderPipeline standardPipeline;
+    if (!editorRequested) {
+        auto description = graphics.pipeline;
+        description.width=colorDesc.width;description.height=colorDesc.height;
+        if (!standardPipeline.initialize(engine.renderer(),description)) {
+            std::cerr<<standardPipeline.last_error()<<'\n';return 10;
+        }
+        const auto caps = engine.renderer().capabilities();
+        const auto &hw=caps.hardware;
+        const auto &aa=standardPipeline.anti_aliasing();
+        std::cout << "gpu=" << hw.adapter.name << " vendor=" << to_string(hw.adapter.vendor())
+                  << " device=" << hw.adapter.deviceId << " luid=" << hw.adapter.luid
+                  << " msaa-mask=" << (hw.colorSamples & hw.depthSamples)
+                  << " dxr-tier=" << hw.dxrTier << " ray-query=" << hw.inlineRayQuery
+                  << " rt-enabled=" << caps.supportsRayTracing
+                  << " aa=" << to_string(aa.active) << " samples=" << aa.samples
+                  << " fallback=" << aa.reason << '\n';
+        std::cout << "display=" << (caps.displayEncoding == shinkou::render::DisplayEncoding::ScRGB
+                                     ? "scRGB" : caps.displayEncoding == shinkou::render::DisplayEncoding::HDR10
+                                     ? "HDR10" : "SDR")
+                  << " hdr-requested=" << config.requestHDR
+                  << " dlss-requested=" << config.enableDlss
+                  << " dlss-active=" << standardPipeline.dlss_active()
+                  << " render=" << standardPipeline.render_width() << "x" << standardPipeline.render_height()
+                  << " output=" << description.width << "x" << description.height << '\n';
+        if (config.enableDlss && !standardPipeline.dlss_active())
+            std::cerr << "DLSS unavailable, using " << (description.taa ? "TAA" : "spatial scaling") << '\n';
+    }
     shinkou::render::PipelineDesc pipelineDescription{"sample_pipeline", vertexShader.id, fragmentShader.id, 0, false, false, false, false};
     pipelineDescription.colorFormat = colorDesc.format;
+    // External scene materials share the forward pass sample count. The
+    // presentation material still draws to a single-sample swapchain.
+    pipelineDescription.sampleCount = standardPipeline.anti_aliasing().samples;
     const auto pipeline = engine.renderer().create_pipeline(pipelineDescription);
     shinkou::render::PipelineDesc meshPipelineDescription{"sample_mesh_pipeline", meshVertexShader.id, fragmentShader.id, 0, false, false, false, true};
     meshPipelineDescription.colorFormat = colorDesc.format;
     const auto meshPipeline = engine.renderer().create_pipeline(meshPipelineDescription);
     const auto material = engine.renderer().create_material({"sample_material", pipeline, {{"albedo", spriteTexture, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
     auto displayPipelineDescription=pipelineDescription;
+    displayPipelineDescription.sampleCount=1;
     displayPipelineDescription.name="sample_present_pipeline";displayPipelineDescription.colorFormat="bgra8";
     const auto displayPipeline=engine.renderer().create_pipeline(displayPipelineDescription);
     const auto presentMaterial = engine.renderer().create_material({"present_material", displayPipeline, {{"color", color, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
 
     auto meshMaterial = engine.renderer().create_material({"mesh_material", meshPipeline, {{"albedo", spriteTexture, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
-    shinkou::render::StandardRenderPipeline standardPipeline;
     if (!editorRequested) {
-        shinkou::render::StandardRenderPipelineDesc description;
-        description.sky.enabled=true;
-        description.exposureParameters.metering=shinkou::render::ExposureMetering::Histogram;
-        description.width=colorDesc.width;description.height=colorDesc.height;
-        if (!standardPipeline.initialize(engine.renderer(),description)) {
-            std::cerr<<standardPipeline.last_error()<<'\n';return 10;
-        }
         shinkou::render::PbrMaterialDesc pbr;
         pbr.name="sample_pbr_material";pbr.baseColorFactor={0.2f,0.5f,0.9f,1};pbr.metallic=0.25f;pbr.roughness=0.4f;pbr.doubleSided=true;
         engine.renderer().destroy_resource(meshMaterial);
@@ -477,8 +540,15 @@ int main(int argc, char** argv) {
             return;
         }
         if (temporalSubmitted) standardPipeline.complete_frame(renderer.last_error().empty());
-        renderScene.extract(world,renderer,static_cast<float>(colorDesc.width)/static_cast<float>(colorDesc.height));
-        temporalSubmitted=standardPipeline.build(renderer,renderScene,{},frameSeconds);
+        const auto width = engine.window().width(), height = engine.window().height();
+        temporalSubmitted = false;
+        if (!width || !height)
+            return;
+        if (!standardPipeline.resize(renderer, width, height)) {
+            pipelineError = standardPipeline.last_error();
+            return;
+        }
+        temporalSubmitted = standardPipeline.build_world(renderer, world, {}, frameSeconds);
         if (!temporalSubmitted) pipelineError=standardPipeline.last_error();
         return;
     });
@@ -487,6 +557,23 @@ int main(int argc, char** argv) {
         std::cerr << "engine run loop failed\n";
         return 8;
     }
+    if (!editorRequested && graphics.pipeline.dynamicResolution.enabled) {
+        const auto sample = engine.renderer().gpu_time_sample();
+        std::cout << "dynamic-resolution scale=" << standardPipeline.anti_aliasing().scale
+                  << " render=" << standardPipeline.render_width() << "x" << standardPipeline.render_height()
+                  << " target-gpu-ms=" << graphics.pipeline.dynamicResolution.targetGpuMs;
+        if (sample.nanoseconds)
+            std::cout << " gpu-pass-sum-ms=" << sample.nanoseconds * 1e-6;
+        else
+            std::cout << " gpu-pass-sum-ms=unavailable";
+        std::cout << '\n';
+    }
+    const auto &lightingStats = standardPipeline.ray_lighting_stats();
+    if (lightingStats.primary)
+        std::cout << "traced=" << lightingStats.primary << " hits=" << lightingStats.hits
+                  << " reflection=" << lightingStats.reflections << " indirect=" << lightingStats.indirect
+                  << " denoise=" << lightingStats.filtered << " execution=" << int(lightingStats.execution)
+                  << " diagnostic=" << lightingStats.diagnostic << '\n';
     if (!pipelineError.empty()) {std::cerr<<pipelineError<<'\n';return 10;}
     if (!engine.renderer().last_error().empty()) {
         std::cerr << "renderer submission reported an error: " << engine.renderer().last_error() << '\n';

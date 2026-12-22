@@ -100,9 +100,15 @@ class RenderGraph {
     };
 
   private:
+    friend class RenderGraphScheduler;
     std::vector<Pass> passes_;
     std::vector<PassDependency> explicitDependencies_;
+    // Live edges in producer topological order, shared with command recording.
+    std::vector<PassDependency> compiledDependencies_;
     std::vector<ResourceNode> resources_;
+    // Indices survive vector growth and copies of a staged graph.
+    std::unordered_map<std::uint32_t, std::size_t> resourceIndices_;
+    std::vector<std::size_t> transientOrder_;
     // Graph-owned resources use a dedicated high-bit namespace so imported
     // renderer handles cannot collide with transient logical handles.
     std::uint32_t nextResource_{0x80000000u};
@@ -116,6 +122,7 @@ class RenderGraph {
     bool compiled_{false};
     std::uint64_t generation_{1};
     ResourceHandle allocate_resource(ResourceKind kind) noexcept;
+    void append_resource(ResourceNode node);
 
   public:
     ResourceHandle create_texture(const TextureDesc &);
@@ -127,8 +134,13 @@ class RenderGraph {
     ResourceHandle create_shader(const ShaderDesc &);
     ResourceHandle create_pipeline(const PipelineDesc &);
     ResourceHandle create_material(const MaterialDesc &);
+    // A returned node is valid until the graph is mutated.
+    const ResourceNode *find_resource(ResourceHandle handle) const noexcept;
     bool contains_resource(ResourceHandle) const noexcept;
     bool is_external_resource(ResourceHandle) const noexcept;
+    // Declare the resources used by callbacks, including texture and buffer
+    // accesses through materials. These declarations drive lifetime, queue
+    // synchronization and aliasing. Unreachable transients are never created.
     std::size_t add_pass(std::string name, std::vector<ResourceHandle> reads,
                          std::vector<ResourceHandle> writes, PassCallback callback,
                          RenderQueue queue = RenderQueue::Graphics, bool sideEffect = true,

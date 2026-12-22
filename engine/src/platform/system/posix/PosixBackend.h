@@ -55,9 +55,9 @@ class PosixSystem final : public PortableSystem {
     Result<std::unique_ptr<IMappedRegion>> map_file(const std::string &path, std::size_t offset,
                                                     std::size_t bytes,
                                                     MemoryProtection protection) override;
-    Result<std::unique_ptr<IMappedRegion>> create_shared_memory(const std::string &name,
-                                                                std::size_t bytes,
-                                                                MemoryProtection protection) override;
+    Result<std::unique_ptr<IMappedRegion>>
+    create_shared_memory(const std::string &name, std::size_t bytes,
+                         MemoryProtection protection) override;
     Result<std::unique_ptr<IMappedRegion>> open_shared_memory(const std::string &name,
                                                               std::size_t bytes,
                                                               MemoryProtection protection) override;
@@ -77,5 +77,6 @@ class PosixSystem final : public PortableSystem {
 };
 
 std::unique_ptr<ISystem> make_posix_system();
+Result<std::unique_ptr<IProcess>> make_posix_process(const ProcessOptions &options);
 
 } // namespace shinkou::platform::detail

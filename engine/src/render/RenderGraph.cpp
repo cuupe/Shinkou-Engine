@@ -1,10 +1,9 @@
 #include "shinkou/render/RenderGraph.h"
 #include "shinkou/render/RenderGraphScheduler.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
-#include <limits>
 #include <queue>
-#include <unordered_set>
 
 namespace shinkou::render {
 namespace {
@@ -88,109 +87,47 @@ bool has_present_access(const RenderGraph::Pass &pass) {
         pass.accesses.begin(), pass.accesses.end(),
         [](const ResourceAccess &access) { return access.usage == ResourceUsage::Present; });
 }
-
-bool checked_mul(std::size_t left, std::size_t right, std::size_t &result) noexcept {
-    if (left != 0 && right > std::numeric_limits<std::size_t>::max() / left)
-        return false;
-    result = left * right;
-    return true;
-}
-
-bool checked_add(std::size_t left, std::size_t right, std::size_t &result) noexcept {
-    if (right > std::numeric_limits<std::size_t>::max() - left)
-        return false;
-    result = left + right;
-    return true;
-}
-
-std::size_t texture_format_bytes_per_pixel(const TextureDesc &texture) noexcept {
-    switch (texture.formatKind) {
-    case TextureFormat::RGBA16Float:
-        return 8;
-    case TextureFormat::BC1RGBAUnorm:
-        return 8;
-    case TextureFormat::BC3RGBAUnorm:
-    case TextureFormat::BC5RGUnorm:
-    case TextureFormat::BC6HUFloat:
-    case TextureFormat::BC7RGBAUnorm:
-        return 16;
-    default:
-        break;
-    }
-    if (texture.format == "rgba16f")
-        return 8;
-    if (texture.format == "bc1")
-        return 8;
-    if (texture.format == "bc3" || texture.format == "bc5" || texture.format == "bc6h" ||
-        texture.format == "bc7")
-        return 16;
-    return 4;
-}
-
-bool texture_is_block_compressed(const TextureDesc &texture) noexcept {
-    switch (texture.formatKind) {
-    case TextureFormat::BC1RGBAUnorm:
-    case TextureFormat::BC3RGBAUnorm:
-    case TextureFormat::BC5RGUnorm:
-    case TextureFormat::BC6HUFloat:
-    case TextureFormat::BC7RGBAUnorm:
-        return true;
-    default:
-        return texture.format == "bc1" || texture.format == "bc3" || texture.format == "bc5" ||
-               texture.format == "bc6h" || texture.format == "bc7";
-    }
-}
-
-bool texture_storage_bytes(const TextureDesc &texture, std::size_t &result) noexcept {
-    result = 0;
-    const auto bytesPerPixelOrBlock = texture_format_bytes_per_pixel(texture);
-    const bool compressed = texture_is_block_compressed(texture);
-    const auto layers = std::max<std::uint32_t>(texture.layers, 1u);
-    const auto samples = std::max<std::uint32_t>(texture.sampleCount, 1u);
-    for (std::uint32_t mip = 0; mip < texture.mipLevels; ++mip) {
-        const auto width = std::max(1u, texture.width >> std::min<std::uint32_t>(mip, 31u));
-        const auto height = std::max(1u, texture.height >> std::min<std::uint32_t>(mip, 31u));
-        const auto depth = texture.dimension == TextureDimension::Texture3D
-                               ? std::max(1u, texture.depth >> std::min<std::uint32_t>(mip, 31u))
-                               : 1u;
-        const auto blocksX = compressed ? (width / 4u + (width % 4u != 0u)) : width;
-        const auto blocksY = compressed ? (height / 4u + (height % 4u != 0u)) : height;
-        std::size_t levelSize = blocksX;
-        if (!checked_mul(levelSize, blocksY, levelSize) ||
-            !checked_mul(levelSize, depth, levelSize) ||
-            !checked_mul(levelSize, layers, levelSize) ||
-            !checked_mul(levelSize, bytesPerPixelOrBlock, levelSize) ||
-            !checked_mul(levelSize, samples, levelSize) || !checked_add(result, levelSize, result))
-            return false;
-    }
-    return result != 0;
-}
 } // namespace
 
 ResourceHandle RenderGraph::allocate_resource(ResourceKind kind) noexcept {
-    while (nextResource_ != 0u &&
-           std::any_of(resources_.begin(), resources_.end(), [this](const ResourceNode &resource) {
-               return resource.handle.id == nextResource_;
-           })) {
+    while (nextResource_ != 0u && resourceIndices_.count(nextResource_))
         ++nextResource_;
-    }
     if (nextResource_ == 0u)
         return {};
     return {nextResource_++, kind};
 }
 
+void RenderGraph::append_resource(ResourceNode node) {
+    resources_.push_back(std::move(node));
+    try {
+        resourceIndices_.emplace(resources_.back().handle.id, resources_.size() - 1);
+    } catch (...) {
+        resources_.pop_back();
+        throw;
+    }
+    compiled_ = false;
+}
+
+const RenderGraph::ResourceNode *RenderGraph::find_resource(ResourceHandle handle) const noexcept {
+    const auto it = resourceIndices_.find(handle.id);
+    if (it == resourceIndices_.end() || resources_[it->second].handle.kind != handle.kind)
+        return nullptr;
+    return &resources_[it->second];
+}
+
 ResourceHandle RenderGraph::create_texture(const TextureDesc &description) {
     if (description.width == 0 || description.height == 0 || description.layers == 0)
         return {};
+    const auto fullMipCount = texture_full_mip_count(description);
+    if (description.mipLevels > fullMipCount)
+        return {};
     auto normalized = description;
     if (normalized.mipLevels == 0)
-        normalized.mipLevels = texture_full_mip_count(normalized);
-    if (normalized.mipLevels == 0)
-        return {};
+        normalized.mipLevels = fullMipCount;
     const auto handle = allocate_resource(ResourceKind::Texture2D);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, std::move(normalized), false});
+    append_resource({handle, handle, std::move(normalized), false});
     return handle;
 }
 
@@ -198,7 +135,7 @@ ResourceHandle RenderGraph::create_sampler(const SamplerDesc &description) {
     const auto handle = allocate_resource(ResourceKind::Sampler);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, description, false});
+    append_resource({handle, handle, description, false});
     return handle;
 }
 
@@ -207,44 +144,39 @@ void RenderGraph::import_resource(ResourceHandle handle, const ResourceDesc &des
         return;
     if (!description_matches_kind(handle.kind, description))
         return;
-    const auto existing =
-        std::find_if(resources_.begin(), resources_.end(), [handle](const ResourceNode &resource) {
-            return resource.handle.id == handle.id;
-        });
-    if (existing != resources_.end()) {
-        if (existing->handle.kind != handle.kind)
+    const auto found = resourceIndices_.find(handle.id);
+    if (found != resourceIndices_.end()) {
+        auto &existing = resources_[found->second];
+        if (!existing.external || existing.handle.kind != handle.kind)
             return;
-        if (!existing->external)
-            return;
-        existing->physicalHandle = existing->handle;
-        existing->description = resource_metadata(description);
-        existing->external = true;
+        existing.description = resource_metadata(description);
         compiled_ = false;
         return;
     }
-    resources_.push_back({handle, handle, resource_metadata(description), true});
-    compiled_ = false;
+    append_resource({handle, handle, resource_metadata(description), true});
 }
 
 void RenderGraph::import_texture(ResourceHandle handle, const TextureDesc &description) {
     if (handle.kind != ResourceKind::Texture2D)
         return;
-    import_resource(handle, description);
+    // Avoid copying the upload into the implicit ResourceDesc conversion.
+    import_resource(handle, texture_metadata(description));
 }
 
 ResourceHandle RenderGraph::create_depth_stencil(const TextureDesc &description) {
     if (description.width == 0 || description.height == 0 || description.layers == 0)
         return {};
+    const auto fullMipCount = texture_full_mip_count(description);
+    if (description.mipLevels > fullMipCount)
+        return {};
     auto normalized = description;
     normalized.depthStencil = true;
     if (normalized.mipLevels == 0)
-        normalized.mipLevels = texture_full_mip_count(normalized);
-    if (normalized.mipLevels == 0)
-        return {};
+        normalized.mipLevels = fullMipCount;
     const auto handle = allocate_resource(ResourceKind::DepthStencil);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, std::move(normalized), false});
+    append_resource({handle, handle, std::move(normalized), false});
     return handle;
 }
 
@@ -254,7 +186,7 @@ ResourceHandle RenderGraph::create_buffer(const BufferDesc &description) {
     const auto handle = allocate_resource(ResourceKind::Buffer);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, description, false});
+    append_resource({handle, handle, description, false});
     return handle;
 }
 
@@ -262,7 +194,7 @@ ResourceHandle RenderGraph::create_shader(const ShaderDesc &description) {
     const auto handle = allocate_resource(ResourceKind::Shader);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, description, false});
+    append_resource({handle, handle, description, false});
     return handle;
 }
 
@@ -273,7 +205,7 @@ ResourceHandle RenderGraph::create_pipeline(const PipelineDesc &description) {
     const auto handle = allocate_resource(ResourceKind::Pipeline);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, description, false});
+    append_resource({handle, handle, description, false});
     return handle;
 }
 
@@ -281,31 +213,22 @@ ResourceHandle RenderGraph::create_material(const MaterialDesc &description) {
     const auto handle = allocate_resource(ResourceKind::Material);
     if (!handle)
         return {};
-    resources_.push_back({handle, handle, description, false});
+    append_resource({handle, handle, description, false});
     return handle;
 }
 
 bool RenderGraph::contains_resource(ResourceHandle handle) const noexcept {
-    return std::any_of(
-        resources_.begin(), resources_.end(), [handle](const ResourceNode &resource) {
-            return resource.handle.id == handle.id && resource.handle.kind == handle.kind;
-        });
+    return find_resource(handle) != nullptr;
 }
 
 bool RenderGraph::is_external_resource(ResourceHandle handle) const noexcept {
-    const auto found =
-        std::find_if(resources_.begin(), resources_.end(), [handle](const ResourceNode &resource) {
-            return resource.handle.id == handle.id && resource.handle.kind == handle.kind;
-        });
-    return found != resources_.end() && found->external;
+    const auto *resource = find_resource(handle);
+    return resource && resource->external;
 }
 
 ResourceHandle RenderGraph::physical_resource(ResourceHandle logical) const noexcept {
-    const auto found =
-        std::find_if(resources_.begin(), resources_.end(), [logical](const ResourceNode &resource) {
-            return resource.handle.id == logical.id && resource.handle.kind == logical.kind;
-        });
-    return found == resources_.end() ? ResourceHandle{} : found->physicalHandle;
+    const auto *resource = find_resource(logical);
+    return resource ? resource->physicalHandle : ResourceHandle{};
 }
 
 std::size_t RenderGraph::add_pass(std::string name, std::vector<ResourceHandle> reads,
@@ -344,6 +267,8 @@ bool RenderGraph::compile(std::string *error) {
     if (error)
         error->clear();
     compiled_ = false;
+    compiledDependencies_.clear();
+    transientOrder_.clear();
     executionOrder_.clear();
     transitions_.clear();
     queueDependencies_.clear();
@@ -381,63 +306,23 @@ bool RenderGraph::compile(std::string *error) {
         }
     };
 
+    // Each resource has one dense slot. Reuse it to check uniqueness without
+    // building a hash table for every pass, including large mesh batches.
+    std::vector<std::size_t> lastAccessPass(resources_.size(), count);
     for (std::size_t i = 0; i < count; ++i) {
-        std::unordered_map<std::uint32_t, ResourceUsage> passUsages;
-        const auto resource_exists = [this](ResourceHandle handle) {
-            return std::any_of(resources_.begin(), resources_.end(),
-                               [handle](const ResourceNode &resource) {
-                                   return same_resource(resource.handle, handle);
-                               });
-        };
-        const auto resource_id_exists = [this](ResourceHandle handle) {
-            return std::any_of(
-                resources_.begin(), resources_.end(),
-                [handle](const ResourceNode &resource) { return resource.handle.id == handle.id; });
-        };
-        const auto declared_access = [this](const Pass &pass, ResourceHandle handle, bool write) {
-            return std::any_of(pass.accesses.begin(), pass.accesses.end(),
-                               [handle, write](const ResourceAccess &access) {
-                                   return same_resource(access.resource, handle) &&
-                                          is_write_usage(access.usage) == write;
-                               });
-        };
-        for (const auto resource : passes_[i].reads) {
-            if (!resource_exists(resource)) {
-                if (resource_id_exists(resource)) {
-                    return fail_compile("pass '" + passes_[i].name +
-                                        "' reads a resource with the wrong resource kind");
-                }
-                return fail_compile("pass '" + passes_[i].name + "' reads an unknown resource");
-            }
-            if (!declared_access(passes_[i], resource, false)) {
-                return fail_compile("pass '" + passes_[i].name +
-                                    "' read declaration is inconsistent with its accesses");
-            }
-        }
-        for (const auto resource : passes_[i].writes) {
-            if (!resource_exists(resource)) {
-                if (resource_id_exists(resource)) {
-                    return fail_compile("pass '" + passes_[i].name +
-                                        "' writes a resource with the wrong resource kind");
-                }
-                return fail_compile("pass '" + passes_[i].name + "' writes an unknown resource");
-            }
-            if (!declared_access(passes_[i], resource, true)) {
-                return fail_compile("pass '" + passes_[i].name +
-                                    "' write declaration is inconsistent with its accesses");
-            }
-        }
+        if (passes_[i].queue != RenderQueue::Graphics &&
+            passes_[i].queue != RenderQueue::Compute && passes_[i].queue != RenderQueue::Copy)
+            return fail_compile("pass '" + passes_[i].name + "' uses an invalid render queue");
+        std::size_t readIndex = 0, writeIndex = 0;
         for (const auto access : passes_[i].accesses) {
-            const auto resource = std::find_if(resources_.begin(), resources_.end(),
-                                               [access](const ResourceNode &node) {
-                                                   return node.handle.id == access.resource.id;
-                                               });
-            if (resource == resources_.end()) {
+            const auto found = resourceIndices_.find(access.resource.id);
+            if (found == resourceIndices_.end()) {
                 return fail_compile(
                     "pass '" + passes_[i].name +
                     "' accesses unknown resource id=" + std::to_string(access.resource.id) +
                     " kind=" + std::to_string(static_cast<std::uint32_t>(access.resource.kind)));
             }
+            const auto *resource = &resources_[found->second];
             if (resource->handle.kind != access.resource.kind) {
                 return fail_compile("pass '" + passes_[i].name + "' accesses resource " +
                                     std::to_string(access.resource.id) +
@@ -485,18 +370,18 @@ bool RenderGraph::compile(std::string *error) {
             }
             const bool write = is_write_usage(access.usage);
             const auto &declared = write ? passes_[i].writes : passes_[i].reads;
-            if (std::none_of(declared.begin(), declared.end(), [access](ResourceHandle resource) {
-                    return same_resource(resource, access.resource);
-                })) {
+            auto &index = write ? writeIndex : readIndex;
+            if (index >= declared.size() || !same_resource(declared[index++], access.resource))
                 return fail_compile("pass '" + passes_[i].name +
                                     "' access declaration is inconsistent with its reads/writes");
-            }
-            if (passUsages.find(access.resource.id) != passUsages.end()) {
+            if (lastAccessPass[found->second] == i)
                 return fail_compile("pass '" + passes_[i].name + "' accesses resource " +
                                     std::to_string(access.resource.id) + " more than once");
-            }
-            passUsages.emplace(access.resource.id, access.usage);
+            lastAccessPass[found->second] = i;
         }
+        if (readIndex != passes_[i].reads.size() || writeIndex != passes_[i].writes.size())
+            return fail_compile("pass '" + passes_[i].name +
+                                "' read/write declarations are inconsistent with its accesses");
         if (has_present_access(passes_[i])) {
             if (passes_[i].queue != RenderQueue::Graphics) {
                 return fail_compile("pass '" + passes_[i].name +
@@ -567,47 +452,24 @@ bool RenderGraph::compile(std::string *error) {
     if (executionOrder_.size() != count) {
         return fail_compile("render graph contains a dependency cycle", false);
     }
+    // Every successor has a final liveness value when its producer is visited.
+    // This also handles explicit dependencies that reverse insertion order.
     std::vector<bool> livePasses(count, false);
-    for (std::size_t i = 0; i < count; ++i) {
-        livePasses[i] = passes_[i].sideEffect;
-        if (!livePasses[i] && has_present_access(passes_[i]))
-            livePasses[i] = true;
-        if (!livePasses[i]) {
-            for (const auto write : passes_[i].writes) {
-                const auto resource = std::find_if(
-                    resources_.begin(), resources_.end(),
-                    [write](const ResourceNode &node) { return node.handle.id == write.id; });
-                if (resource != resources_.end() && resource->external) {
-                    livePasses[i] = true;
-                    break;
-                }
-            }
-        }
+    for (auto it = executionOrder_.rbegin(); it != executionOrder_.rend(); ++it) {
+        const auto index = *it;
+        const auto &pass = passes_[index];
+        livePasses[index] =
+            pass.sideEffect || index == presentPassIndex ||
+            std::any_of(pass.writes.begin(), pass.writes.end(),
+                        [this](ResourceHandle handle) { return is_external_resource(handle); }) ||
+            std::any_of(edges[index].begin(), edges[index].end(),
+                        [&](std::size_t consumer) { return livePasses[consumer]; });
     }
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (std::size_t consumer = 0; consumer < count; ++consumer) {
-            if (!livePasses[consumer])
-                continue;
-            for (std::size_t producer = 0; producer < count; ++producer) {
-                if (livePasses[producer])
-                    continue;
-                if (std::find(edges[producer].begin(), edges[producer].end(), consumer) ==
-                    edges[producer].end())
-                    continue;
-                livePasses[producer] = true;
-                changed = true;
-            }
-        }
-    }
-    std::vector<std::size_t> scheduledOrder;
-    scheduledOrder.reserve(executionOrder_.size());
-    for (const auto passIndex : executionOrder_)
-        if (livePasses[passIndex])
-            scheduledOrder.push_back(passIndex);
-    diagnostics_.culledPassCount = count - scheduledOrder.size();
-    executionOrder_ = std::move(scheduledOrder);
+    executionOrder_.erase(
+        std::remove_if(executionOrder_.begin(), executionOrder_.end(),
+                       [&](std::size_t pass) { return !livePasses[pass]; }),
+        executionOrder_.end());
+    diagnostics_.culledPassCount = count - executionOrder_.size();
     if (presentPassIndex != static_cast<std::size_t>(-1)) {
         if (std::find(executionOrder_.begin(), executionOrder_.end(), presentPassIndex) ==
                 executionOrder_.end() ||
@@ -628,12 +490,11 @@ bool RenderGraph::compile(std::string *error) {
         else
             ++diagnostics_.copyPassCount;
     }
-    for (std::size_t producer = 0; producer < count; ++producer) {
-        if (!livePasses[producer])
-            continue;
+    for (const auto producer : executionOrder_) {
         for (const auto consumer : edges[producer]) {
             if (!livePasses[consumer])
                 continue;
+            compiledDependencies_.push_back({producer, consumer});
             if (passes_[producer].queue == passes_[consumer].queue)
                 continue;
             ResourceHandle dependencyResource{};
@@ -654,7 +515,7 @@ bool RenderGraph::compile(std::string *error) {
         }
     }
     diagnostics_.crossQueueDependencyCount = queueDependencies_.size();
-    std::unordered_map<std::size_t, std::uint32_t> passToBatch;
+    std::vector<std::uint32_t> passToBatch(count, UINT32_MAX);
     for (const auto passIndex : executionOrder_) {
         if (queueBatches_.empty() || queueBatches_.back().queue != passes_[passIndex].queue) {
             queueBatches_.push_back({static_cast<std::uint32_t>(queueBatches_.size()),
@@ -667,34 +528,40 @@ bool RenderGraph::compile(std::string *error) {
         passToBatch[passIndex] = batch.index;
     }
     for (const auto &dependency : queueDependencies_) {
-        const auto producer = passToBatch.find(dependency.producerPass);
-        const auto consumer = passToBatch.find(dependency.consumerPass);
-        if (producer == passToBatch.end() || consumer == passToBatch.end() ||
-            producer->second == consumer->second)
-            continue;
-        auto &waits = queueBatches_[consumer->second].waitBatches;
-        if (std::find(waits.begin(), waits.end(), producer->second) == waits.end())
-            waits.push_back(producer->second);
+        const auto producer = passToBatch[dependency.producerPass];
+        const auto consumer = passToBatch[dependency.consumerPass];
+        auto &waits = queueBatches_[consumer].waitBatches;
+        if (std::find(waits.begin(), waits.end(), producer) == waits.end())
+            waits.push_back(producer);
     }
-    for (auto &resource : resources_)
-        resource.physicalHandle = resource.handle;
-    const auto ordered_before = [&](std::size_t producer, std::size_t consumer) {
-        if (producer == consumer || passes_[producer].queue == passes_[consumer].queue)
-            return true;
-        std::vector<std::size_t> pending{producer};
-        std::unordered_set<std::size_t> visited{producer};
-        while (!pending.empty()) {
-            const auto current = pending.back();
-            pending.pop_back();
-            for (const auto next : edges[current]) {
-                if (next == consumer)
-                    return true;
-                if (visited.insert(next).second)
-                    pending.push_back(next);
-            }
-        }
-        return false;
+
+    // Pass order alone does not serialize independent queues. Track the last
+    // batch on each queue covered by FIFO submission and transitive waits.
+    // Batch numbers are one-based here, so zero means no ordering guarantee.
+    constexpr std::size_t queueCount = static_cast<std::size_t>(RenderQueue::Copy) + 1;
+    using QueueProgress = std::array<std::uint32_t, queueCount>;
+    struct AliasLifetime {
+        QueueProgress lastUse{};
+        QueueProgress orderedThrough{};
     };
+    std::vector<QueueProgress> batchProgress;
+    std::vector<AliasLifetime> aliasLifetimes;
+    if (queueBatches_.size() > 1) {
+        std::array<QueueProgress, queueCount> submitted{};
+        batchProgress.reserve(queueBatches_.size());
+        for (const auto &batch : queueBatches_) {
+            const auto queue = static_cast<std::size_t>(batch.queue);
+            auto &progress = submitted[queue];
+            for (const auto wait : batch.waitBatches) {
+                if (wait >= batch.index)
+                    return fail_compile("render queue wait does not precede its consumer");
+                for (std::size_t i = 0; i < queueCount; ++i)
+                    progress[i] = std::max(progress[i], batchProgress[wait][i]);
+            }
+            progress[queue] = batch.index + 1;
+            batchProgress.push_back(progress);
+        }
+    }
     const auto hash_combine = [](std::uint64_t seed, std::uint64_t value) {
         return seed ^ (value + 0x9e3779b97f4a7c15ull + (seed << 6u) + (seed >> 2u));
     };
@@ -730,24 +597,46 @@ bool RenderGraph::compile(std::string *error) {
         }
         return key;
     };
-    const auto resource_memory_type = [&compatibility_key](const ResourceNode &node) {
-        const auto descriptionKey = compatibility_key(node.description);
-        const auto kindKey = static_cast<std::uint64_t>(node.handle.kind) << 24u;
-        return static_cast<GpuMemoryType>((descriptionKey ^ kindKey) & 0xffffffffu);
+    // A material can be the only direct access to a graph-owned pipeline,
+    // sampler or descriptor array. Retain those dependencies as well.
+    std::vector<bool> liveResources(resources_.size(), false);
+    const auto retain = [&](auto &self, ResourceHandle handle) -> void {
+        if (!handle)
+            return;
+        const auto found = resourceIndices_.find(handle.id);
+        if (found == resourceIndices_.end() || liveResources[found->second])
+            return;
+        const auto &node = resources_[found->second];
+        if (node.handle.kind != handle.kind)
+            return;
+        liveResources[found->second] = true;
+        if (const auto *material = std::get_if<MaterialDesc>(&node.description)) {
+            self(self, material->pipeline);
+            for (const auto &binding : material->bindings) {
+                self(self, binding.resource);
+                for (const auto element : binding.resources)
+                    self(self, element);
+            }
+        } else if (const auto *pipeline = std::get_if<PipelineDesc>(&node.description)) {
+            for (const auto shader :
+                 {pipeline->vertexShader, pipeline->fragmentShader, pipeline->computeShader})
+                self(self, ResourceHandle{shader, ResourceKind::Shader});
+        }
     };
     std::vector<TransientResourceRequest> aliasRequests;
-    std::unordered_map<std::uint32_t, std::size_t> aliasRequestIndices;
+    const auto noRequest = resources_.size();
+    std::vector<std::size_t> aliasRequestIndices(resources_.size(), noRequest);
     for (std::size_t order = 0; order < executionOrder_.size(); ++order) {
         const auto &pass = passes_[executionOrder_[order]];
         for (const auto access : pass.accesses) {
-            const auto node = std::find_if(resources_.begin(), resources_.end(),
-                                           [access](const ResourceNode &resource) {
-                                               return resource.handle.id == access.resource.id;
-                                           });
-            if (node == resources_.end() || node->external ||
-                (node->handle.kind != ResourceKind::Texture2D &&
-                 node->handle.kind != ResourceKind::DepthStencil &&
-                 node->handle.kind != ResourceKind::Buffer))
+            const auto index = resourceIndices_.at(access.resource.id);
+            const auto *node = &resources_[index];
+            if (!requires_physical_state(node->handle.kind)) {
+                retain(retain, access.resource);
+                continue;
+            }
+            liveResources[index] = true;
+            if (node->external)
                 continue;
             // All resources are initialized before pass execution. Reusing a
             // physical allocation for distinct initial payloads would make
@@ -760,40 +649,71 @@ bool RenderGraph::compile(std::string *error) {
             if (const auto *texture = std::get_if<TextureDesc>(&node->description);
                 texture && (!texture->initialData.empty() || !texture->initialSubresources.empty()))
                 continue;
-            const auto found = aliasRequestIndices.find(node->handle.id);
-            if (found == aliasRequestIndices.end()) {
+            auto &requestIndex = aliasRequestIndices[index];
+            if (requestIndex == noRequest) {
                 TransientResourceRequest request;
                 request.resourceId = node->handle.id;
                 if (const auto *texture = std::get_if<TextureDesc>(&node->description)) {
                     if (!texture_storage_bytes(*texture, request.size)) {
                         return fail_compile(
-                            "transient texture storage size overflow for resource " +
+                            "invalid or overflowing transient texture size for resource " +
                             std::to_string(node->handle.id));
                     }
                 } else if (const auto *buffer = std::get_if<BufferDesc>(&node->description)) {
                     request.size = buffer->size;
                 }
                 request.alignment = 256;
-                request.memoryType = resource_memory_type(*node);
                 request.compatibilityKey = compatibility_key(node->description);
+                const auto kindKey = static_cast<std::uint64_t>(node->handle.kind) << 24u;
+                request.memoryType =
+                    static_cast<GpuMemoryType>((request.compatibilityKey ^ kindKey) & 0xffffffffu);
                 request.firstUse = order;
                 request.lastUse = order;
                 request.firstPass = executionOrder_[order];
                 request.lastPass = executionOrder_[order];
-                aliasRequestIndices.emplace(node->handle.id, aliasRequests.size());
+                requestIndex = aliasRequests.size();
                 aliasRequests.push_back(request);
+                if (!batchProgress.empty())
+                    aliasLifetimes.emplace_back();
             } else {
-                auto &request = aliasRequests[found->second];
+                auto &request = aliasRequests[requestIndex];
                 request.lastUse = order;
                 request.lastPass = executionOrder_[order];
+            }
+            if (!batchProgress.empty()) {
+                const auto batch = passToBatch[executionOrder_[order]];
+                auto &lifetime = aliasLifetimes[requestIndex];
+                lifetime.lastUse[static_cast<std::size_t>(pass.queue)] = batch + 1;
+                if (aliasRequests[requestIndex].firstUse == order) {
+                    lifetime.orderedThrough = batchProgress[batch];
+                } else {
+                    for (std::size_t i = 0; i < queueCount; ++i)
+                        lifetime.orderedThrough[i] =
+                            std::min(lifetime.orderedThrough[i], batchProgress[batch][i]);
+                }
             }
         }
     }
     TransientAliasPlanOptions aliasOptions;
-    aliasOptions.canAlias = [&ordered_before](const TransientResourceRequest &previous,
-                                              const TransientResourceRequest &next) {
-        return previous.compatibilityKey == next.compatibilityKey &&
-               ordered_before(previous.lastPass, next.firstPass);
+    aliasOptions.canAlias = [&](const TransientResourceRequest &previous,
+                                const TransientResourceRequest &next) {
+        if (previous.compatibilityKey != next.compatibilityKey)
+            return false;
+        // The allocator already enforces non-overlapping pass ranges within
+        // a batch. Across queues every use of the old owner must precede every
+        // use of the new one, including concurrent readers on either side.
+        if (batchProgress.empty())
+            return true;
+        const auto lifetime = [&](std::uint64_t id) -> const AliasLifetime & {
+            const auto index = resourceIndices_.at(static_cast<std::uint32_t>(id));
+            return aliasLifetimes[aliasRequestIndices[index]];
+        };
+        const auto &last = lifetime(previous.resourceId).lastUse;
+        const auto &ordered = lifetime(next.resourceId).orderedThrough;
+        for (std::size_t i = 0; i < queueCount; ++i)
+            if (last[i] > ordered[i])
+                return false;
+        return true;
     };
     GpuMemoryAllocator aliasPlanner;
     aliasPlan_ = aliasPlanner.plan_transient_aliases(aliasRequests, aliasOptions);
@@ -801,82 +721,66 @@ bool RenderGraph::compile(std::string *error) {
         return fail_compile(aliasPlan_.error.empty() ? "transient resource alias planning failed"
                                                      : aliasPlan_.error);
     }
-    for (auto &resource : resources_) {
-        if (resource.external)
-            continue;
-        const auto physicalId = aliasPlan_.physical_resource(resource.handle.id);
-        if (physicalId)
-            resource.physicalHandle =
-                ResourceHandle{static_cast<std::uint32_t>(physicalId), resource.handle.kind};
+    for (const auto &assignment : aliasPlan_.assignments) {
+        const auto logical = static_cast<std::uint32_t>(assignment.resourceId);
+        const auto physical = aliasPlan_.slots[assignment.slotIndex].physicalResourceId;
+        resources_[resourceIndices_.at(logical)].physicalHandle.id =
+            static_cast<std::uint32_t>(physical);
     }
-    diagnostics_.plannedTransitionCount = 0;
-    std::unordered_map<std::uint32_t, ResourceUsage> previousUsage;
-    for (const auto passIndex : executionOrder_) {
-        for (const auto access : passes_[passIndex].accesses) {
-            const auto node = std::find_if(resources_.begin(), resources_.end(),
-                                           [access](const ResourceNode &resource) {
-                                               return resource.handle.id == access.resource.id;
-                                           });
-            if (node == resources_.end() || !requires_physical_state(node->handle.kind))
-                continue;
-            const auto physicalId =
-                node == resources_.end() ? access.resource.id : node->physicalHandle.id;
-            const auto previous = previousUsage.find(physicalId);
-            const bool orderedStorageWrite = access.usage == ResourceUsage::StorageWrite ||
-                                             access.usage == ResourceUsage::ShaderWrite;
-            if (previous == previousUsage.end() || previous->second != access.usage ||
-                orderedStorageWrite) {
-                ++diagnostics_.plannedTransitionCount;
-                transitions_.push_back(
-                    {access.resource,
-                     previous == previousUsage.end() ? ResourceUsage::Unknown : previous->second,
-                     access.usage, passIndex});
-            }
-            previousUsage[physicalId] = access.usage;
+    // Construct only live transients. All physical handles precede aliases, so
+    // the reverse of a successfully created prefix is always safe to retire.
+    for (std::size_t index = 0; index < resources_.size(); ++index) {
+        const auto &resource = resources_[index];
+        if (!liveResources[index] || resource.external)
+            continue;
+        const bool alias = resource.physicalHandle.id != resource.handle.id;
+        if (!alias)
+            transientOrder_.push_back(index);
+        if (resource.handle.kind == ResourceKind::Texture2D) {
+            if (alias)
+                ++diagnostics_.aliasedTextureCount;
+            else
+                ++diagnostics_.physicalTextureCount;
+        } else if (resource.handle.kind == ResourceKind::Buffer) {
+            if (alias)
+                ++diagnostics_.aliasedBufferCount;
+            else
+                ++diagnostics_.physicalBufferCount;
         }
     }
+    if (aliasPlan_.aliasCount) {
+        for (std::size_t index = 0; index < resources_.size(); ++index)
+            if (resources_[index].physicalHandle.id != resources_[index].handle.id)
+                transientOrder_.push_back(index);
+    }
+    std::vector<ResourceUsage> previousUsage(resources_.size(), ResourceUsage::Unknown);
+    for (const auto passIndex : executionOrder_) {
+        bool hdr = false;
+        for (const auto access : passes_[passIndex].accesses) {
+            if (!requires_physical_state(access.resource.kind))
+                continue;
+            const auto index = resourceIndices_.at(access.resource.id);
+            const auto &resource = resources_[index];
+            const auto *texture = std::get_if<TextureDesc>(&resource.description);
+            hdr = hdr || (texture && texture->hdr);
+            const auto physicalIndex = resource.physicalHandle.id == resource.handle.id
+                                           ? index
+                                           : resourceIndices_.at(resource.physicalHandle.id);
+            auto &previous = previousUsage[physicalIndex];
+            const bool orderedStorageWrite = access.usage == ResourceUsage::StorageWrite ||
+                                             access.usage == ResourceUsage::ShaderWrite;
+            if (previous != access.usage || orderedStorageWrite)
+                transitions_.push_back({access.resource, previous, access.usage, passIndex});
+            previous = access.usage;
+        }
+        if (hdr)
+            ++diagnostics_.hdrPassCount;
+    }
+    diagnostics_.plannedTransitionCount = transitions_.size();
     diagnostics_.compileNanoseconds =
         static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - compileStart)
                                        .count());
-    diagnostics_.passCount = passes_.size();
-    diagnostics_.resourceCount = resources_.size();
-    diagnostics_.physicalTextureCount = 0;
-    diagnostics_.aliasedTextureCount = 0;
-    diagnostics_.physicalBufferCount = 0;
-    diagnostics_.aliasedBufferCount = 0;
-    diagnostics_.hdrPassCount = 0;
-    for (const auto &resource : resources_) {
-        if (resource.handle.kind != ResourceKind::Texture2D || resource.external)
-            continue;
-        if (resource.physicalHandle.id == resource.handle.id)
-            ++diagnostics_.physicalTextureCount;
-        else
-            ++diagnostics_.aliasedTextureCount;
-    }
-    for (const auto &resource : resources_) {
-        if (resource.handle.kind != ResourceKind::Buffer || resource.external)
-            continue;
-        if (resource.physicalHandle.id == resource.handle.id)
-            ++diagnostics_.physicalBufferCount;
-        else
-            ++diagnostics_.aliasedBufferCount;
-    }
-    for (const auto passIndex : executionOrder_) {
-        for (const auto access : passes_[passIndex].accesses) {
-            const auto resource = std::find_if(resources_.begin(), resources_.end(),
-                                               [access](const ResourceNode &node) {
-                                                   return node.handle.id == access.resource.id;
-                                               });
-            if (resource == resources_.end())
-                continue;
-            const auto texture = std::get_if<TextureDesc>(&resource->description);
-            if (texture && texture->hdr) {
-                ++diagnostics_.hdrPassCount;
-                break;
-            }
-        }
-    }
     compiled_ = true;
     return true;
 }
@@ -942,8 +846,8 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
     }
     passTimings_.clear();
     std::vector<std::shared_ptr<const RenderCommandList>> recorded(passes_.size());
-    if (std::any_of(passes_.begin(), passes_.end(),
-                    [](const auto &pass) { return bool(pass.recordCommands); })) {
+    if (std::any_of(executionOrder_.begin(), executionOrder_.end(),
+                    [this](std::size_t pass) { return bool(passes_[pass].recordCommands); })) {
         FunctionCommandRecordingExecutor executor([&](const CommandRecordingTask &task) {
             const auto &pass = passes_[task.passIndex];
             if (!pass.recordCommands)
@@ -987,63 +891,42 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
             return;
         }
     }
-    for (const auto &resource : resources_) {
-        if (!resource.external && resource.physicalHandle.id == resource.handle.id) {
-            if (!backend.create_transient_resource(resource.handle, resource.description)) {
-                if (error)
-                    *error = backend.last_error().empty()
-                                 ? "render graph transient resource creation failed"
-                                 : backend.last_error();
-                if (error)
-                    *error += " (resource " + std::to_string(resource.handle.id) + ", kind " +
-                              std::to_string(static_cast<unsigned>(resource.handle.kind)) + ")";
-                if (error)
-                    if (const auto *buffer = std::get_if<BufferDesc>(&resource.description))
-                        *error += " size=" + std::to_string(buffer->size) +
-                                  " stride=" + std::to_string(buffer->stride);
-                diagnostics_.lastError =
-                    error ? *error : "render graph transient resource creation failed";
-                diagnostics_.executionFailed = true;
-                for (const auto &cleanup : resources_) {
-                    if (!cleanup.external)
-                        backend.retire_transient_resource(cleanup.handle, false);
-                }
-                finish_execution_diagnostics();
-                return;
-            }
-            std::string name = "rg_" + std::to_string(resource.handle.id);
-            backend.set_debug_name(resource.handle, name);
+    std::size_t createdCount = 0;
+    const auto retire_transients = [&]() {
+        while (createdCount) {
+            const auto &resource = resources_[transientOrder_[--createdCount]];
+            backend.retire_transient_resource(resource.handle, !diagnostics_.executionFailed);
         }
-    }
-    for (const auto &resource : resources_) {
-        if (!resource.external && resource.physicalHandle.id != resource.handle.id &&
-            !backend.alias_resource(resource.handle, resource.physicalHandle)) {
-            if (error)
-                *error = "backend could not alias transient resource";
-            diagnostics_.lastError = error ? *error : "backend could not alias transient resource";
+    };
+    for (const auto index : transientOrder_) {
+        const auto &resource = resources_[index];
+        const bool alias = resource.physicalHandle.id != resource.handle.id;
+        const bool created =
+            alias ? backend.alias_resource(resource.handle, resource.physicalHandle)
+                  : backend.create_transient_resource(resource.handle, resource.description);
+        if (!created) {
             diagnostics_.executionFailed = true;
-            for (const auto &cleanup : resources_) {
-                if (!cleanup.external)
-                    backend.retire_transient_resource(cleanup.handle, false);
-            }
+            auto &message = diagnostics_.lastError;
+            message = backend.last_error();
+            if (message.empty())
+                message = alias ? "backend could not alias transient resource"
+                                : "render graph transient resource creation failed";
+            message += " (resource " + std::to_string(resource.handle.id) + ", kind " +
+                       std::to_string(static_cast<unsigned>(resource.handle.kind)) + ")";
+            if (const auto *buffer = std::get_if<BufferDesc>(&resource.description))
+                message += " size=" + std::to_string(buffer->size) +
+                           " stride=" + std::to_string(buffer->stride);
+            if (error)
+                *error = message;
+            retire_transients();
+            backend.collect_garbage();
             finish_execution_diagnostics();
             return;
         }
+        ++createdCount;
+        if (!alias)
+            backend.set_debug_name(resource.handle, "rg_" + std::to_string(resource.handle.id));
     }
-    const auto retire_transients = [&backend, this]() {
-        // Retire aliases first so their backend views/references are released
-        // before the physical allocation they point at.
-        for (const auto &resource : resources_) {
-            if (!resource.external && resource.physicalHandle.id != resource.handle.id) {
-                backend.retire_transient_resource(resource.handle, !diagnostics_.executionFailed);
-            }
-        }
-        for (const auto &resource : resources_) {
-            if (!resource.external && resource.physicalHandle.id == resource.handle.id) {
-                backend.retire_transient_resource(resource.handle, !diagnostics_.executionFailed);
-            }
-        }
-    };
     backend.begin_frame();
     const auto abort_if_device_unavailable = [&]() {
         const auto capabilities = backend.capabilities();
@@ -1084,6 +967,8 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
         }
     }
     const auto presentationBatch = presentBatch != UINT32_MAX ? presentBatch : lastGraphicsBatch;
+    std::vector<ResourceHandle> colorTargets;
+    passTimings_.reserve(executionOrder_.size());
     for (const auto &batch : queueBatches_) {
         if (!backend.begin_queue(batch.queue, batch.index, batch.waitBatches)) {
             if (error)
@@ -1096,26 +981,23 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
                 diagnostics_.failedPassIndex = batch.passIndices.front();
             break;
         }
+        backend.prepare_pass_timestamps(batch.passIndices.size());
         for (const auto index : batch.passIndices) {
             auto &pass = passes_[index];
             const auto start = std::chrono::steady_clock::now();
             bool transitionFailed = false;
+            // Native callbacks may alter state. Preserve every backend transition
+            // request, including repeated storage writes to the same allocation.
             for (const auto access : pass.accesses) {
-                const auto node = std::find_if(
-                    resources_.begin(), resources_.end(), [access](const ResourceNode &resource) {
-                        return resource.handle.id == access.resource.id &&
-                               resource.handle.kind == access.resource.kind;
-                    });
-                if (node == resources_.end() || !requires_physical_state(node->handle.kind))
+                if (!requires_physical_state(access.resource.kind))
                     continue;
                 const auto physical = physical_resource(access.resource);
-                if (!backend.transition_resource(physical ? physical : access.resource,
-                                                 access.usage)) {
+                if (!backend.transition_resource(physical, access.usage)) {
                     transitionFailed = true;
                     if (error)
                         *error = "render pass '" + pass.name +
                                  "' resource transition failed for resource " +
-                                 std::to_string((physical ? physical : access.resource).id) + ": " +
+                                 std::to_string(physical.id) + ": " +
                                  backend.last_error();
                     diagnostics_.lastError = error ? *error : backend.last_error();
                     diagnostics_.executionFailed = true;
@@ -1127,18 +1009,18 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
             if (transitionFailed) {
                 break;
             }
-            std::vector<ResourceHandle> colorTargets(8);
+            colorTargets.clear();
             ResourceHandle depthTarget{};
             for (const auto access : pass.accesses) {
                 const auto colorIndex = color_attachment_index(access.usage);
                 if (colorIndex != UINT32_MAX) {
+                    if (colorTargets.size() <= colorIndex)
+                        colorTargets.resize(colorIndex + 1);
                     colorTargets[colorIndex] = access.resource;
                 } else if (access.usage == ResourceUsage::DepthStencil)
                     depthTarget = access.resource;
             }
             if (pass.queue == RenderQueue::Graphics) {
-                while (!colorTargets.empty() && !colorTargets.back())
-                    colorTargets.pop_back();
                 if (!colorTargets.empty() || depthTarget) {
                     const bool clearDepth =
                         pass.clearDepthAttachments.value_or(pass.clearAttachments);
@@ -1160,7 +1042,7 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
             }
             backend.begin_debug_label(pass.name);
             backend.begin_pass();
-            const auto beforeStats = backend.stats();
+            const auto beforeStats = backend.pass_counters();
             RenderPassContext context{pass.name, pass.reads, pass.writes, pass.accesses,
                                       pass.queue};
             backend.execute(context);
@@ -1192,7 +1074,7 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - start)
                                      .count();
-            const auto afterStats = backend.stats();
+            const auto afterStats = backend.pass_counters();
             passTimings_.push_back({pass.name, static_cast<std::uint64_t>(elapsed), 0,
                                     afterStats.drawCalls - beforeStats.drawCalls,
                                     afterStats.barriers - beforeStats.barriers,
@@ -1205,11 +1087,19 @@ void RenderGraph::execute(IRenderBackend &backend, std::string *error,
         }
         if (beforePresent && batch.queue == RenderQueue::Graphics &&
             batch.index == presentationBatch) {
-            beforePresent(backend);
-            if (!backend.last_error().empty()) {
+            try {
+                beforePresent(backend);
+                if (!backend.last_error().empty())
+                    diagnostics_.lastError = "ImGui overlay failed: " + backend.last_error();
+            } catch (const std::exception &exception) {
+                diagnostics_.lastError =
+                    std::string("before-present callback threw: ") + exception.what();
+            } catch (...) {
+                diagnostics_.lastError = "before-present callback threw an unknown exception";
+            }
+            if (!diagnostics_.lastError.empty()) {
                 if (error)
-                    *error = "ImGui overlay failed: " + backend.last_error();
-                diagnostics_.lastError = error ? *error : backend.last_error();
+                    *error = diagnostics_.lastError;
                 diagnostics_.executionFailed = true;
                 diagnostics_.failedQueueBatch = batch.index;
                 if (presentPassIndex != static_cast<std::size_t>(-1))
@@ -1271,6 +1161,9 @@ void RenderGraph::reset() {
     passes_.clear();
     explicitDependencies_.clear();
     resources_.clear();
+    resourceIndices_.clear();
+    transientOrder_.clear();
+    compiledDependencies_.clear();
     executionOrder_.clear();
     transitions_.clear();
     queueDependencies_.clear();

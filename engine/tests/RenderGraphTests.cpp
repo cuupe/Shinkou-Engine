@@ -1,15 +1,122 @@
 #include "shinkou/render/RenderGraph.h"
+#include "shinkou/render/RenderGraphScheduler.h"
 #include "shinkou/render/PostProcess.h"
 #include "shinkou/render/Renderer.h"
 #include "shinkou/render/RenderScene.h"
 #include "shinkou/render/ShaderCompiler.h"
 #include "shinkou/ecs/Registry.h"
+#include "shinkou/ecs/Transform.h"
+#include <chrono>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <vector>
 
-int main() {
+namespace {
+int benchmark_scene_extract() {
+    using namespace shinkou::render;
+    Renderer renderer(BackendApi::Null);
+    if (!renderer.initialize())
+        return 1;
+    const auto vertices = renderer.create_buffer({64, 12, true, false, {}});
+    const auto indices = renderer.create_buffer({12, 4, false, true, {}});
+    const auto pipeline = renderer.create_pipeline({"extract", 1, 2, 0, true, true, false, true});
+    const auto material = renderer.create_material({"extract", pipeline, {}, false});
+    if (!vertices || !indices || !material)
+        return 1;
+    shinkou::World world;
+    constexpr unsigned count = 4096, repeats = 8;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto entity = world.ecs().create();
+        TransformComponent transform;
+        transform.local.position = {(i & 1u) ? 20.0f : 0.0f, static_cast<float>(i % 8), 4.0f};
+        world.ecs().emplace<TransformComponent>(entity, transform);
+        world.ecs().emplace<MeshRendererComponent>(
+            entity, MeshRendererComponent{vertices, indices, material, 3});
+    }
+    CameraComponent camera;
+    camera.orthographic = true;
+    camera.orthographicSize = 16;
+    const auto view = make_render_view(camera, {}, 1);
+    RenderScene scene;
+    scene.extract(world, renderer, 1, &view);
+    unsigned visible = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < repeats; ++i) {
+        scene.extract(world, renderer, 1, &view);
+        visible += static_cast<unsigned>(scene.meshes().size());
+    }
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+    std::cout << "RenderScene::extract " << count << " meshes x " << repeats << ", "
+              << count * repeats / seconds.count() / 1e6 << " Mmeshes/s, visible checksum "
+              << visible << '\n';
+    return visible == count * repeats / 2 ? 0 : 1;
+}
+
+bool check_scene_culling(const shinkou::render::Renderer &renderer,
+                         shinkou::render::MeshRendererComponent mesh) {
+    using namespace shinkou::render;
+    namespace math = shinkou::math;
+    shinkou::World world;
+    const auto entity = world.ecs().create();
+    world.ecs().emplace<TransformComponent>(entity, TransformComponent{});
+    world.ecs().emplace<shinkou::ecs::LocalToWorld>(entity, shinkou::ecs::LocalToWorld{});
+    world.ecs().emplace<MeshRendererComponent>(entity, mesh);
+    RenderScene scene;
+    CameraComponent camera;
+    camera.nearPlane = 1;
+    camera.farPlane = 10;
+    camera.verticalFieldOfView = math::Pi * 0.5f;
+    auto view = make_render_view(camera, {}, 1);
+    const auto check = [&](math::Mat4 model, float radius, bool expected, math::Vec3 center = {}) {
+        world.ecs().try_get<shinkou::ecs::LocalToWorld>(entity)->matrix = model;
+        auto &bounds = *world.ecs().try_get<MeshRendererComponent>(entity);
+        bounds.boundsCenter = center;
+        bounds.boundsRadius = radius;
+        scene.extract(world, renderer, 1, &view);
+        if (!(radius > 0) || !math::IsFinite(radius) || !math::IsFinite(center.x)) {
+            if (scene.meshes().empty() || scene.meshes().front().boundsRadius != 0 ||
+                !math::IsFinite(scene.meshes().front().boundsCenter.x))
+                return false;
+        }
+        return scene.meshes().size() == (expected ? 1u : 0u) &&
+               scene.stats().culledMeshes == (expected ? 0u : 1u) &&
+               scene.shadow_meshes().size() == 1;
+    };
+    // A corner near the far plane, an offset center, and a sphere spanning the camera.
+    if (!check(math::Translation({9, 9, 9.5f}), .1f, true) ||
+        !check(math::Translation({50, 0, 3}), .1f, true, {-50, 0, 0}) ||
+        !check(math::Translation({0, 0, -.5f}), 2, true) ||
+        !check(math::Translation({0, 0, .8f}), .1f, false) ||
+        !check(math::Translation({0, 0, 11}), .1f, false) ||
+        !check(math::Translation({0, 0, 11}) * math::Scale({1, 1, -3}), .5f, true))
+        return false;
+    camera.orthographic = true;
+    camera.orthographicSize = 4;
+    view = make_render_view(camera, {}, 2);
+    auto shear = math::Translation({5.2f, 0, 3});
+    shear(0, 1) = 1;
+    shear(0, 2) = 1;
+    const auto outside = math::Translation({5, 0, 3});
+    if (!check(shear, .75f, true) || !check(outside, 1, true) ||
+        !check(outside * math::Scale({.5f, 20, 1}), 1, false) ||
+        !check(outside, -1, true) || !check(outside, 0, true) ||
+        !check(outside, std::numeric_limits<float>::quiet_NaN(), true) ||
+        !check(outside, 1, true, {std::numeric_limits<float>::infinity(), 0, 0}))
+        return false;
+    math::Transform pose;
+    pose.rotation = math::FromAxisAngle({0, 1, 0}, math::Pi * .5f);
+    view = make_render_view(camera, pose, 2);
+    return check(math::Translation({4, 0, 0}), .1f, true) &&
+           check(math::Translation({-4, 0, 0}), .1f, false);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-scene-extract") == 0)
+        return benchmark_scene_extract();
     {
         shinkou::render::BufferDesc source{4096,16,true,false,std::vector<std::uint8_t>(4096,7)};
         source.structuredBuffer=true;source.storageBuffer=true;source.uniformBuffer=true;
@@ -67,6 +174,11 @@ int main() {
     if (!implicitMipTexture || std::get<shinkou::render::TextureDesc>(implicitMipGraph.resources().back().description).mipLevels != 6) {
         std::cerr << "zero mip count was not normalized by the render graph\n";
         return 108;
+    }
+    if (implicitMipGraph.create_texture({4, 4, 1, 4, "rgba8"}) ||
+        implicitMipGraph.create_depth_stencil({4, 4, 1, 4, "d24s8"})) {
+        std::cerr << "render graph accepted an invalid texture mip count\n";
+        return 112;
     }
     graph.add_pass("producer", {}, {texture}, [](auto&, const auto&) {});
     graph.add_pass("consumer", {texture}, {}, [](auto&, const auto&) {});
@@ -183,9 +295,104 @@ int main() {
     cullGraph.add_pass("dead_pass", {{cullTexture, shinkou::render::ResourceUsage::ColorAttachment}},
         [](auto&, const auto&) {}, shinkou::render::RenderQueue::Graphics, false);
     if (!cullGraph.compile(&error) || cullGraph.diagnostics().culledPassCount != 1 ||
-        !cullGraph.execution_order().empty()) {
+        cullGraph.diagnostics().physicalTextureCount != 0 || !cullGraph.execution_order().empty()) {
         std::cerr << "unused render pass was not culled\n";
         return 28;
+    }
+    {
+        using namespace shinkou::render;
+        auto probe = create_backend(BackendApi::Null);
+        if (!probe || !probe->initialize({})) return 113;
+        cullGraph.execute(*probe, &error);
+        if (!error.empty() || probe->stats().resourceCreates || probe->stats().resourceDestroys) {
+            std::cerr << "culled resources reached the backend\n";
+            return 114;
+        }
+
+        // The graph references the material directly and its bindings indirectly.
+        // Copying a compiled candidate and resetting the source must leave its
+        // resource index and non-insertion-order dependencies intact.
+        const auto a = cullGraph.create_texture({});
+        const auto b = cullGraph.create_texture({});
+        const auto sampler = cullGraph.create_sampler({});
+        const auto shader = cullGraph.create_shader({});
+        const auto pipeline = cullGraph.create_pipeline({"indexed", shader.id});
+        const auto material = cullGraph.create_material(
+            {"indexed", pipeline, {{"images", a, DescriptorType::Texture, 0, 0, 2, false, {a, b}},
+                                   {"sampler", sampler, DescriptorType::Sampler, 1}}});
+        const auto sink = cullGraph.add_pass("sink", {{material, ResourceUsage::ShaderRead}}, {});
+        const auto middle = cullGraph.add_pass("middle", std::vector<ResourceAccess>{}, {},
+                                               RenderQueue::Compute, false);
+        const auto start = cullGraph.add_pass("start", std::vector<ResourceAccess>{}, {},
+                                              RenderQueue::Graphics, false);
+        if (!cullGraph.add_dependency(start, middle) || !cullGraph.add_dependency(middle, sink) ||
+            !cullGraph.compile(&error)) return 115;
+        auto candidate = cullGraph;
+        cullGraph.reset();
+        const auto recording = RenderGraphScheduler{}.build(candidate);
+        if (!recording.valid || recording.levels.size() != 3 ||
+            recording.submissionOrder != std::vector<std::size_t>{start, middle, sink} ||
+            recording.dependencies.size() != 2 || candidate.queue_dependencies().size() != 2 ||
+            cullGraph.contains_resource(material) || !candidate.contains_resource(material) ||
+            candidate.contains_resource({material.id, ResourceKind::Buffer}) ||
+            candidate.diagnostics().physicalTextureCount != 2) {
+            std::cerr << "compiled graph copy lost live resources or dependencies\n";
+            return 116;
+        }
+        candidate.execute(*probe, &error);
+        if (!error.empty() || probe->stats().resourceCreates != 6 ||
+            probe->stats().resourceDestroys != 6) {
+            std::cerr << "incorrect transient descriptor dependency lifetime\n";
+            return 117;
+        }
+        candidate.execute(*probe, nullptr, [](auto &) { throw 1; });
+        if (!candidate.diagnostics().executionFailed || candidate.diagnostics().lastError.empty() ||
+            probe->stats().resourceCreates != 12 || probe->stats().resourceDestroys != 12) {
+            std::cerr << "presentation callback failure leaked live transients\n";
+            return 122;
+        }
+        candidate.create_buffer({16});
+        if (RenderGraphScheduler{}.build(candidate).valid) {
+            std::cerr << "scheduler accepted a stale compiled graph\n";
+            return 118;
+        }
+    }
+    {
+        using namespace shinkou::render;
+        struct FailedAliasBackend final : IRenderBackend {
+            std::vector<std::uint32_t> retired;
+            unsigned aliases{0};
+            bool reused{false};
+            RenderCapabilities capabilities() const noexcept override { return {}; }
+            bool initialize(const RenderBackendConfig &) override { return true; }
+            bool create_resource(ResourceHandle, const ResourceDesc &) override { return true; }
+            bool alias_resource(ResourceHandle, ResourceHandle) override { return ++aliases == 1; }
+            void retire_transient_resource(ResourceHandle handle, bool reusable) override {
+                retired.push_back(handle.id);
+                reused |= reusable;
+            }
+            void destroy_resource(ResourceHandle) override {}
+            void begin_frame() override {}
+            void execute(const RenderPassContext &) override {}
+            void bind_pipeline(std::string_view) override {}
+            void bind_pipeline(ResourceHandle) override {}
+            void draw_sprite(const SpriteDraw &) override {}
+            void draw_mesh(const MeshDraw &) override {}
+            void end_frame() override {}
+            RenderStats stats() const noexcept override { return {}; }
+        } probe;
+        RenderGraph partial;
+        const auto target = partial.create_texture({4, 4, 1, 1, "rgba8", true});
+        const auto alias = partial.create_texture({4, 4, 1, 1, "rgba8", true});
+        const auto failed = partial.create_texture({4, 4, 1, 1, "rgba8", true});
+        for (const auto handle : {target, alias, failed})
+            partial.add_pass("clear", {{handle, ResourceUsage::ColorAttachment}}, {});
+        partial.execute(probe);
+        if (!partial.diagnostics().executionFailed || probe.aliases != 2 || probe.reused ||
+            probe.retired != std::vector<std::uint32_t>{alias.id, target.id}) {
+            std::cerr << "failed alias creation did not roll back only the created prefix\n";
+            return 119;
+        }
     }
     shinkou::render::RenderGraph dependencyCullGraph;
     const auto dependencyIntermediate = dependencyCullGraph.create_texture({32, 32, 1, 1, "rgba8", true, false, {}});
@@ -396,6 +603,13 @@ int main() {
         std::cerr << "renderer recovery failed" << '\n';
         return 6;
     }
+    renderer.begin_graph();
+    renderer.begin_editor_frame();
+    renderer.graph().add_pass("pending_before_recovery", {}, [](auto&, const auto&) {});
+    if (!renderer.recover() || !renderer.graph().passes().empty() || renderer.editor_frame_active()) {
+        std::cerr << "renderer recovery retained pending frame state\n";
+        return 110;
+    }
     if (renderer.resize(0, 720) || renderer.last_error().find("dimensions") == std::string::npos) {
         std::cerr << "zero-sized renderer resize was not rejected\n";
         return 101;
@@ -503,6 +717,11 @@ int main() {
     }
     const auto persistentTexture = renderer.create_texture({4, 4, 1, 2, "rgba8", false, false, {}});
     const std::vector<std::uint8_t> mipPatch(2 * 2 * 4, 13);
+    if (renderer.create_texture({4, 4, 1, 4, "rgba8", false, false, {}}) ||
+        renderer.update_texture({persistentTexture, 32, 0, 2, 2, 0, mipPatch})) {
+        std::cerr << "renderer accepted an invalid texture mip count or level\n";
+        return 111;
+    }
     if (!renderer.update_texture({persistentTexture, 1, 0, 2, 2, 0, mipPatch})) {
         std::cerr << "persistent texture update failed: " << renderer.last_error() << "\n";
         return 72;
@@ -588,6 +807,22 @@ int main() {
         {{"wrong", sampler, shinkou::render::DescriptorType::Sampler, 0, 0}}, false})) {
         std::cerr << "invalid reflected material layout was accepted\n";
         return 59;
+    }
+    {
+        using namespace shinkou::render;
+        auto replacement = reflectedFragment;
+        replacement.source = "Texture2D albedo : register(t3); float4 main() : SV_Target { return albedo.Load(int3(0,0,0)); }";
+        ++replacement.revision;
+        renderer.destroy_resource(validLayoutMaterial);
+        if (!renderer.reload_shader(reflectedFragmentHandle, replacement) ||
+            renderer.create_material({"old_layout", layoutPipeline,
+                {{"albedo", runtimeTexture, DescriptorType::Texture, 0},
+                 {"linear", sampler, DescriptorType::Sampler, 1}}}) ||
+            !renderer.create_material({"new_layout", layoutPipeline,
+                {{"albedo", runtimeTexture, DescriptorType::Texture, 3}}})) {
+            std::cerr << "material reflection cache survived a shader layout change\n";
+            return 136;
+        }
     }
     shinkou::render::ShaderDesc arrayFragment;
     arrayFragment.stage = shinkou::render::ShaderStage::Fragment;
@@ -838,6 +1073,10 @@ int main() {
          {"sampler", sceneSampler, shinkou::render::DescriptorType::Sampler, 1, 0},
          {"instances", sceneVertex, shinkou::render::DescriptorType::StructuredBuffer, 4, 0},
          {"lights", sceneVertex, shinkou::render::DescriptorType::StructuredBuffer, 5, 0}}, false});
+    if (!check_scene_culling(sceneRenderer, {sceneVertex, sceneIndex, sceneMaterial, 3})) {
+        std::cerr << "camera culling rejected intersecting bounds or lost shadow casters\n";
+        return 130;
+    }
     shinkou::World sceneWorld;
     const auto camera = sceneWorld.ecs().create();
     shinkou::render::TransformComponent cameraTransform;
@@ -913,6 +1152,29 @@ int main() {
     }
     const auto sceneColor = sceneRenderer.create_texture({64, 64, 1, 1, "rgba8", true, false, {}});
     const auto sceneDepth = sceneRenderer.create_depth_stencil({64, 64, 1, 1, "d24s8", false, false, {}});
+    {
+        using namespace shinkou::render;
+        CameraComponent wide;
+        wide.orthographic = true;
+        wide.orthographicSize = 4;
+        const auto view = make_render_view(wide, {}, 2);
+        RenderScene wideScene;
+        wideScene.extract(sceneWorld, sceneRenderer, 2, &view);
+        ForwardRenderer wideForward;
+        RenderGraph wideGraph;
+        wideForward.build_shadows(sceneRenderer, wideScene, shadows, scenePipeline, sceneDepth,
+                                  {64, 64, 1, 1, "d24s8", false, false, {}}, &wideGraph);
+        if (wideForward.shadow_cascades().empty())
+            return 134;
+        for (const auto &cascade : wideForward.shadow_cascades()) {
+            const auto depth = (cascade.nearDistance + cascade.farDistance) * .5f;
+            const auto edge = shinkou::math::TransformPoint(cascade.viewProjection, {3.9f, 0, depth});
+            if (!(std::abs(edge.x) <= 1 && std::abs(edge.y) <= 1)) {
+                std::cerr << "orthographic cascade cropped a visible wide-screen edge\n";
+                return 135;
+            }
+        }
+    }
     sceneRenderer.begin_graph();
     shinkou::render::ForwardRenderer sceneForward;
     sceneForward.build(sceneRenderer, extracted, sceneColor, {64, 64, 1, 1, "rgba8", true, false, {}},
@@ -937,10 +1199,59 @@ int main() {
         std::cerr << "GPU driven light buffer dependency was omitted from the graph\n";
         return 100;
     }
+    const auto argumentBuffer = [&]() {
+        for (const auto &pass : sceneRenderer.graph().passes())
+            for (const auto &access : pass.accesses)
+                if (access.usage == shinkou::render::ResourceUsage::IndirectArguments)
+                    return access.resource;
+        return shinkou::render::ResourceHandle{};
+    };
+    const auto originalArguments = argumentBuffer();
     sceneRenderer.submit();
     if (sceneRenderer.stats().indirectDrawCalls != 1) {
         std::cerr << "GPU driven scene did not submit an indirect draw\n";
         return 44;
+    }
+    {
+        using namespace shinkou::render;
+        const auto extra = sceneWorld.ecs().create();
+        sceneWorld.ecs().emplace<TransformComponent>(extra, TransformComponent{});
+        // The last two instances share one range. The direct path can combine them.
+        sceneWorld.ecs().emplace<MeshRendererComponent>(
+            extra, MeshRendererComponent{sceneVertex, sceneIndex, sceneMaterial, 3, true, true,
+                                         {}, 1.0f, 3, 1});
+        extracted.extract(sceneWorld, sceneRenderer, 1);
+        const auto rebuild = [&](bool preferIndirect) {
+            GpuDrivenSettings settings;
+            settings.preferIndirect = preferIndirect;
+            sceneRenderer.begin_graph();
+            sceneForward.build(sceneRenderer, extracted, sceneColor,
+                               {64, 64, 1, 1, "rgba8", true, false, {}}, sceneDepth,
+                               {64, 64, 1, 1, "d24s8", false, false, {}}, settings);
+            sceneRenderer.submit();
+            return sceneRenderer.last_error().empty();
+        };
+        if (!originalArguments || !rebuild(true) ||
+            sceneRenderer.resource_description(originalArguments)) {
+            std::cerr << "GPU batch growth did not retire the original arguments\n";
+            return 131;
+        }
+        const auto grownArguments = argumentBuffer();
+        const auto *description = sceneRenderer.resource_description(grownArguments);
+        if (!description || std::get<BufferDesc>(*description).size < 3 * 5 * sizeof(std::uint32_t) ||
+            !rebuild(true) || argumentBuffer().id != grownArguments.id) {
+            std::cerr << "GPU batch growth lost the replacement buffer or failed to reuse it\n";
+            return 132;
+        }
+        const auto previous = sceneRenderer.stats();
+        if (!rebuild(false) || argumentBuffer() || sceneRenderer.resource_description(grownArguments) ||
+            sceneRenderer.stats().indirectDrawCalls != previous.indirectDrawCalls ||
+            sceneRenderer.stats().meshCalls != previous.meshCalls + 2 || !rebuild(true) ||
+            !argumentBuffer()) {
+            std::cerr << "GPU batch fallback lost draw ranges or retained stale buffers\n";
+            return 133;
+        }
+        sceneForward.release(sceneRenderer);
     }
     shinkou::render::RenderGraph cullingGraph;
     const auto cullingInstances = cullingGraph.create_buffer({256, 64, false, false, {}, false, true, false});
@@ -1080,6 +1391,54 @@ int main() {
         crossQueueAliasGraph.physical_resource(graphicsTransient).id == crossQueueAliasGraph.physical_resource(computeTransient).id) {
         std::cerr << "cross-queue transient alias ordering contract failed\n";
         return 70;
+    }
+    {
+        using namespace shinkou::render;
+        TextureDesc desc;
+        desc.storage = true;
+        // A last or first pass on the same queue does not order an independent
+        // reader on another queue. Exercise both ends of the alias interval.
+        for (const bool concurrentOldReaders : {false, true}) {
+            RenderGraph overlap;
+            const auto old = overlap.create_texture(desc);
+            const auto next = overlap.create_texture(desc);
+            const auto first = overlap.add_pass(
+                "first", {{old, concurrentOldReaders ? ResourceUsage::ShaderRead
+                                                     : ResourceUsage::StorageWrite}},
+                {}, RenderQueue::Graphics);
+            overlap.add_pass("local_read", {{concurrentOldReaders ? old : next,
+                                             ResourceUsage::ShaderRead}},
+                             {}, concurrentOldReaders ? RenderQueue::Compute : RenderQueue::Graphics);
+            const auto last = overlap.add_pass(
+                "last", {{next, concurrentOldReaders ? ResourceUsage::StorageWrite
+                                                      : ResourceUsage::ShaderRead}},
+                {}, RenderQueue::Compute);
+            if (!overlap.compile(&error) || overlap.alias_plan().aliasCount != 0 ||
+                !overlap.add_dependency(first, last) || !overlap.compile(&error) ||
+                overlap.alias_plan().aliasCount != 1) {
+                std::cerr << "aliasing ignored an independent reader or a queue wait\n";
+                return 120;
+            }
+        }
+        RenderGraph transitive;
+        const auto first = transitive.create_texture(desc);
+        const auto second = transitive.create_texture(desc);
+        const auto third = transitive.create_texture(desc);
+        const auto producer = transitive.add_pass(
+            "producer", {{first, ResourceUsage::StorageWrite}}, {}, RenderQueue::Graphics);
+        const auto bridge = transitive.add_pass("bridge", std::vector<ResourceAccess>{}, {},
+                                                RenderQueue::Compute);
+        const auto copy = transitive.add_pass(
+            "copy", {{second, ResourceUsage::CopyDestination}}, {}, RenderQueue::Copy);
+        transitive.add_pass("tail", {{third, ResourceUsage::CopyDestination}}, {},
+                            RenderQueue::Copy);
+        if (!transitive.add_dependency(producer, bridge) ||
+            !transitive.add_dependency(bridge, copy) || !transitive.compile(&error) ||
+            transitive.alias_plan().aliasCount != 2 ||
+            transitive.physical_resource(third).id != first.id) {
+            std::cerr << "transitive queue waits failed to permit a safe alias chain\n";
+            return 121;
+        }
     }
     shinkou::render::RenderGraph crossQueueSyncGraph;
     const auto sharedQueueResource = crossQueueSyncGraph.create_texture({32, 32, 1, 1, "rgba8", false, false, {}, false, "linear", true});

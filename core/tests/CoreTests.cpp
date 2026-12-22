@@ -3,6 +3,7 @@
 #include "shinkou/core/Path.h"
 #include "shinkou/data/Json.h"
 #include "shinkou/data/Read.h"
+#include <cmath>
 #include <locale>
 #include <iostream>
 #include <limits>
@@ -36,6 +37,15 @@ void values() {
     auto quoted = data::parse_json(data::quote_json(control));
     check(quoted.ok() && quoted->string_or() == control, "string escaping failed");
     check(!data::write_json(data::Value{(std::numeric_limits<double>::infinity)()}), "nonfinite output accepted");
+    for (double number : {1.0, -2.0, -0.0, 1e90}) {
+        const auto text = data::write_json(data::Value{number});
+        check(text.ok(), "floating-point writer failed");
+        const auto roundTrip = data::parse_json(*text);
+        check(roundTrip.ok() && !roundTrip->is_integer() && roundTrip->number_or() == number &&
+              std::signbit(roundTrip->number_or()) == std::signbit(number), "floating-point round trip changed type or value");
+    }
+    check(data::write_json(data::Value{1.0}, {false, 64, 3}).ok() &&
+          !data::write_json(data::Value{1.0}, {false, 64, 2}), "fractional suffix ignored output limit");
 }
 void limits() {
     data::JsonLimits limits;
@@ -57,6 +67,11 @@ void limits() {
     check(!data::write_json(data::Value{std::string(100, 'a')}, {false,64,10}), "output budget ignored");
     auto nested = data::parse_json("{\"outer\":{\"value\":}}");
     check(!nested && nested.error().path == "/outer/value", "nested diagnostic path was lost");
+    auto duplicate = data::parse_json(R"({"outer":{"a/b~c":1,"a/b~c":2}})");
+    check(!duplicate && duplicate.error().path == "/outer/a~1b~0c", "duplicate key path was lost");
+    const std::string_view withNul("{}\0 ", 4);
+    auto nul = data::parse_json(withNul);
+    check(!nul && nul.error().offset == 2, "JSON parsing ignored bytes after NUL");
     limits = {}; limits.maxDepth = 100000;
     check(!data::parse_json(std::string(257,'[')+"0"+std::string(257,']'),limits), "hard depth limit ignored");
 }

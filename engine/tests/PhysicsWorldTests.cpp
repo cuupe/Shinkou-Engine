@@ -1,4 +1,5 @@
 #include "shinkou/physics/PhysicsWorld.h"
+#include "shinkou/physics/SpringRig.h"
 #include <iostream>
 #include <vector>
 
@@ -92,6 +93,40 @@ int main() {
         if (recycledBodyId != physxBodyId || !physx->is_valid(recycledBodyId)) return 23;
     }
 
+    // A kinematic root drives a hanging link with a constrained pivot.
+    SpringRig rig;
+    BodyDesc root;
+    root.kinematic = true;
+    root.shapes = {ShapeDesc::sphere(.1f)};
+    root.filter.mask = 0;
+    BodyDesc link;
+    link.position = {0,-1,0};
+    link.shapes = {ShapeDesc::capsule(.1f,.5f)};
+    SpringJoint joint;
+    joint.b = 1;
+    joint.angularMin.z = -.5f;
+    joint.angularMax.z = .5f;
+    joint.angularSpring.z = 3;
+    if (!rig.add_body(root) || !rig.add_body(link) || !rig.add_joint(joint)) return 24;
+    rig.teleport(0,{.24f,0,0},{});
+    rig.step();
+    if (!(std::abs(rig.state(1).rotation.z)>.01f)) return 25;
+    for (int i=0; i<180; ++i) rig.step();
+    const auto &bob = rig.state(1);
+    auto pivot = bob.position + shinkou::math::Rotate(bob.rotation,{0,1,0});
+    if (!(shinkou::math::Length(pivot-rig.state(0).position)<.02f)) return 26;
+    if (rig.contacts() || std::abs(bob.rotation.z)>.26f) return 27;
+    rig.teleport(1,{0,-1,0},{});
+    if (shinkou::math::Length(rig.state(1).linearVelocity)>0) return 28;
+    for (bool masked : {false,true}) {
+        SpringRig overlap({0,0,0});
+        root.filter.mask = masked ? 0u : 1u;
+        link.position = {.12f,0,0};
+        if (!overlap.add_body(root) || !overlap.add_body(link)) return 29;
+        overlap.step();
+        if ((overlap.contacts()>0) == masked) return 30;
+        if (masked ? overlap.state(1).position.x>.13f : overlap.state(1).position.x<.19f) return 31;
+    }
     std::cout << "physics world tests passed (" << automaticBackend << ")\n";
     return 0;
 }

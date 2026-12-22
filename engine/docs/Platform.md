@@ -2,10 +2,9 @@
 
 本文描述 `shinkou::platform` 的统一系统层：它补齐了原先只有
 `platform/Window.h` 的操作系统能力，并把 Windows 内核对象、POSIX 内核服务与
-C++17 标准库回退后端放在同一个 `ISystem` 接口后面。本轮是**增量**改动：
-`Window.h`、`editor/FileSystemService`、渲染/编辑器/网络等既有调用点都没有
-替换，后续可以按模块分批迁移。窗口创建与消息循环仍由旧的 Windows
-`Window` 实现负责（窗口 ≠ Windows 平台；跨平台窗口属于后续阶段）。
+C++17 回退后端放在同一个 `ISystem` 接口后面。Windows 窗口由 Win32 管理。非 Windows Vulkan
+运行时通过 ShinkouInput 内的 SDL3 管理窗口、物理像素尺寸、事件和表面。
+[图形设置与平台范围](../../docs/GraphicsSettings.md)列出了运行条件。
 
 ## 目录
 
@@ -39,7 +38,7 @@ C++17 标准库回退后端放在同一个 `ISystem` 接口后面。本轮是**�
 
 using namespace shinkou::platform;
 
-auto system = make_system(BackendKind::Auto); // Windows 上为 Native，其余为 Portable
+auto system = make_system(BackendKind::Auto); // Windows 和启用 POSIX 后端的平台优先使用 Native
 SystemInfo info = system->info();
 
 // 内核虚拟内存
@@ -87,14 +86,14 @@ if (!mapped.ok())
 
 - **Windows Native**：`Win32`/内核对象全量实现。
 - **POSIX Native**（Linux、macOS、BSD）：在 Portable 基线之上叠加内核服务。
-- **Portable**：纯 C++17 标准库，作为 Android、Emscripten 和未知平台的回退。
+- **Portable** 以 C++17 为基础，文件、页保护和进程等操作按宿主平台调用系统 API。
 
 能力不支持时返回 `NotSupported` 或报告相应 `Capability`，不会用语义不同的方式
 伪装。
 
 | 能力 | Windows | POSIX | Portable | 说明 |
 | --- | --- | --- | --- | --- |
-| `VirtualMemory` | 是 | 是 | 是 | Windows `VirtualAlloc`；POSIX `mmap`+`mprotect`；Portable 为页对齐堆内存 + 保护调用 |
+| `VirtualMemory` | 是 | 是 | 是 | Windows 上复用 `VirtualAlloc`，POSIX 上复用 `mmap` 和 `mprotect` |
 | `LargePages` / `PageLock` | 是 / 是 | 否 / 是 | 否 / 是 | POSIX 后端未启用大页；页锁定为 `mlock` |
 | `FileMapping` / `SharedMemory` | 是 / 是 | 是 / 是 | 否 / 否 | POSIX 为 `mmap(MAP_SHARED)` 与 `shm_open` |
 | `FileWatch` | 是 | 是 | 是 | Windows 用 `ReadDirectoryChangesW`；POSIX/Portable 轮询元数据，可能漏掉等值重写 |
@@ -103,12 +102,12 @@ if (!mapped.ok())
 | `ThreadPriority` | 是 | 否 | 否 | POSIX 只接受 `Normal`（实时调度需要额外权限） |
 | `ThreadLocalStorage` | 是 | 是 | 是 | `TlsAlloc` / `pthread_key` / `thread_local` 槽位表 |
 | `NamedKernelObjects` | 是 | 否 | 否 | POSIX 后端暂不暴露跨进程命名互斥量/事件 |
-| `ProcessSpawn` / `ProcessCapture` | 是 / 是 | 是 / 是 | 是 / 否 | POSIX 使用 `fork`+`execve` 与管道；Portable 通过 `system()` |
+| `ProcessSpawn` / `ProcessCapture` | 是 / 是 | 是 / 是 | 取决于平台 / 否 | Windows 和桌面 POSIX 上的 Portable 使用对应的原生进程入口 |
 | `ProcessEnvironment` | 是 | 是 | 是 | 进程环境块读写 |
 | `DynamicModules` / `ModuleEnumeration` | 是 / 是 | 是 / 仅 Linux | 是 / 否 | POSIX 枚举使用 `dl_iterate_phdr` |
 | `StackTrace` / `CrashHandler` | 是 / 是 | 是 / 是 | Windows 上是 / 否 | POSIX 使用 `backtrace` 与 `sigaction`（`SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT`） |
 | `ConsoleColors` | 是 | 否 | Windows 上是 | 启用 VT 序列 |
-| `PhysicalCoreCount` / `CpuBrand` | 是 | 是 | 否 | POSIX 读取 `/proc/cpuinfo` 或 `sysctl` |
+| `PhysicalCoreCount` / `CpuBrand` | 按检测结果 | 按检测结果 | 否 | 未检测出物理核数时以逻辑核数估算，不设置物理核能力位 |
 | `WallClockLocalTime` | 是 | 是 | 是 | 本地日历时间 |
 
 ## 内核相关操作
@@ -149,6 +148,20 @@ POSIX 原生后端在 Portable 基线之上提供：
 
 ## 契约与限制
 
+- `Window` 持有原生窗口，禁止复制或移动。创建、事件轮询和销毁须在同一 UI 线程完成。
+  析构时自动清理，也可显式调用 `destroy()`。原生关闭请求由对应窗口的关闭回调决定是否接受。
+  `Window` 的 C++ 布局已变化，发布前需统一重新编译依赖它的模块。
+- `calendar_time(false)` 返回 UTC，偏移秒数为零且夏令时标志为假。
+  `MemoryStatus` 的虚拟内存字段表示进程地址空间，平台没有可用数据时返回零。
+- 写文件时，只有 `create_if_missing` 允许创建文件。`Append` 每次从文件末尾写入，
+  即使之前调用过 `seek()`。Windows 上两个后端的 `IFileStream::native_handle()` 都返回
+  借用的 `HANDLE`，原先将 Windows Portable 句柄转为 `FILE*` 的代码须调整。
+  POSIX 返回借用的 `FILE*`，不强制执行 Win32 的 `ShareMode`。
+- 捕获子进程输出时应及时读取管道，避免子进程因管道写满而阻塞。使用 `wait()` 或等待
+  `wait_for()` 成功后再释放进程对象，以便 POSIX 回收退出状态。启动失败由
+  `spawn_process()` 返回错误，已启动的程序退出码可以是 127 或 Windows 上的 259。
+- 虚拟内存操作建议按页对齐，偏移和长度须在预留范围内。保护区间只能覆盖已提交的页。
+  `committed_size()` 是估算上界，重叠提交可能重复计数。
 - 组合式等待（条件变量 + 互斥量）要求两个对象来自同一后端且使用匿名互斥量；
   命名内核互斥量不能传给条件变量。
 - `IThread` 析构等价于 `detach()`，不会隐式阻塞等待；需要结果时显式
@@ -159,8 +172,6 @@ POSIX 原生后端在 Portable 基线之上提供：
   返回后按平台默认行为终止进程。
 - 路径一律使用 UTF-8；Windows 后端在边界转换为 UTF-16，临时文件、环境块与
   模块名同样保持 UTF-8。
-- Portable 后端的 `reserve_memory` 实际是已提交的页对齐内存（`commit` 只做
-  记账），用于让上层代码在非 Windows 平台上跑通，不代表真实的按需提交语义。
 - POSIX 后端：共享内存名必须以 `/` 开头且不能包含第二个 `/`；线程优先级只
   接受 `Normal`；命名内核对象、大页与控制台颜色能力未提供；崩溃回调在信号
   处理器内执行，必须 async-signal-safe；macOS 的 `ucontext` API 已废弃但仍可用，
@@ -172,10 +183,14 @@ POSIX 原生后端在 Portable 基线之上提供：
 
 ## 测试与验证
 
+低负载检查可直接运行已构建的 `shinkou_platform_system_tests --quick`。它检查当前宿主
+可用的原生与 Portable 后端，跳过诊断及主动触发崩溃的子进程。常规进程测试仍会创建短时子进程。
+不带参数运行完整套件。窗口回调及销毁用例单独见 `engine/tests/WindowFileDropTests.cpp`。
+
 Windows：
 
 ```powershell
-cmake --build out/build/mingw-debug --target shinkou_platform_system_tests --parallel 4
+cmake --build out/build/mingw-debug --target shinkou_platform_system_tests --parallel 1
 ctest --test-dir out/build/mingw-debug -R '^shinkou_platform_system_tests$' --output-on-failure --timeout 120
 ```
 
@@ -183,21 +198,18 @@ Linux / macOS（平台层预设关闭了渲染器、编辑器、SDL、PhysX 等�
 
 ```bash
 cmake --preset linux-debug          # macOS 使用 macos-debug
-cmake --build --preset linux-debug --target shinkou_platform_system_tests --parallel 4
+cmake --build --preset linux-debug --target shinkou_platform_system_tests --parallel 1
 ctest --test-dir out/build/linux-debug -R '^shinkou_platform_system_tests$' --output-on-failure --timeout 120
 ```
 
-`engine/tests/PlatformSystemTests.cpp` 对**三个后端**执行同一套契约检查：
+`engine/tests/PlatformSystemTests.cpp` 对当前系统可用的后端执行同一套契约检查，覆盖
 主机信息、时钟、线程/TLS、互斥量/条件变量/信号量/事件、Fiber、虚拟内存、
 文件映射/共享内存、文件与目录、目录监听、子进程与管道捕获、环境变量、动态
 模块、栈回溯、控制台，以及通过子进程验证崩溃处理器。能力不支持的分支按
 `supports()` 跳过，不作为失败；测试目标只链接 `shinkou_platform_system`。
 
-验证状态：Windows 原生与 Portable 后端在本机通过（直接运行与 CTest，重复
-稳定）。POSIX 原生后端的源码已加入构建图，但当前开发机没有 Linux/macOS
-工具链（WSL 被拒、Docker 守护进程未启动、外网不可用），**尚未在本机编译
-或运行**；首次验证请在 Linux/macOS 上执行上述命令，并据结果修复编译/行为
-差异。
+Windows 上运行 Portable 时，文件流和内存预留会走 Windows 系统调用。
+Linux 和 macOS 的 `mmap`、线程、进程及 SDL 事件路径需要分别在对应宿主上验证。
 
 ## 后续迁移
 

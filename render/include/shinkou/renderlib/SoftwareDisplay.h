@@ -23,10 +23,11 @@ public:
     bool save_ppm(const std::string& path) const;
 
 private:
+    bool set_size(Size size);
     void blend_pixel(int x, int y, Color color);
     void fill_rect(Rect rect, Color color);
     void fill_rounded_rect(Rect rect, Color color, float radius);
-    void draw_border(Rect rect, Color color, float thickness);
+    void draw_border(Rect rect, Color color, float thickness, float radius);
     void draw_line(Point from, Point to, Color color, float thickness);
     void draw_gradient(Rect rect, Color start, Color end);
     Size m_size{};

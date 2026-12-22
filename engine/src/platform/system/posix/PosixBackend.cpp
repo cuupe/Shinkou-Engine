@@ -10,24 +10,14 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
-#include <crt_externs.h>
-#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #endif
 
-#include <climits>
 #include <cstdint>
-#include <cstdlib>
 #include <fstream>
-#include <iterator>
 #include <set>
-#include <stdlib.h>
 #include <string>
 #include <utility>
-
-#if !defined(PATH_MAX)
-#define PATH_MAX 4096
-#endif
 
 namespace shinkou::platform::detail {
 namespace {
@@ -120,63 +110,6 @@ std::string host_release() {
     return info.release;
 }
 
-std::string executable_path() {
-#if defined(__linux__)
-    std::string buffer(4096, '\0');
-    for (;;) {
-        const ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size());
-        if (length < 0)
-            return {};
-        if (static_cast<std::size_t>(length) < buffer.size()) {
-            buffer.resize(static_cast<std::size_t>(length));
-            return buffer;
-        }
-        buffer.resize(buffer.size() * 2);
-    }
-#elif defined(__APPLE__)
-    char buffer[PATH_MAX]{};
-    std::uint32_t size = sizeof(buffer);
-    if (_NSGetExecutablePath(buffer, &size) != 0)
-        return {};
-    char resolved[PATH_MAX]{};
-    if (realpath(buffer, resolved) != nullptr)
-        return resolved;
-    return buffer;
-#else
-    return {};
-#endif
-}
-
-std::string command_line() {
-#if defined(__linux__)
-    std::ifstream file{"/proc/self/cmdline", std::ios::binary};
-    if (!file)
-        return {};
-    std::string line{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    for (char &character : line) {
-        if (character == '\0')
-            character = ' ';
-    }
-    while (!line.empty() && line.back() == ' ')
-        line.pop_back();
-    return line;
-#elif defined(__APPLE__)
-    const int argument_count = *_NSGetArgc();
-    char **arguments = *_NSGetArgv();
-    if (argument_count <= 0 || arguments == nullptr)
-        return {};
-    std::string line;
-    for (int index = 0; index < argument_count; ++index) {
-        if (index != 0)
-            line.push_back(' ');
-        line += arguments[index] != nullptr ? arguments[index] : "";
-    }
-    return line;
-#else
-    return {};
-#endif
-}
-
 } // namespace
 
 PosixSystem::PosixSystem() : PortableSystem() {
@@ -222,11 +155,6 @@ PosixSystem::PosixSystem() : PortableSystem() {
     if (cache_line > 0)
         info_.cache_line_size = cache_line;
 
-    const std::string executable = executable_path();
-    if (!executable.empty())
-        info_.executable_path = executable;
-    info_.command_line = command_line();
-
     std::uint32_t capabilities = capabilities_;
     capabilities |= capability_mask(Capability::FileMapping);
     capabilities |= capability_mask(Capability::SharedMemory);
@@ -241,7 +169,7 @@ PosixSystem::PosixSystem() : PortableSystem() {
     capabilities |= capability_mask(Capability::ThreadAffinity);
     capabilities |= capability_mask(Capability::ThreadNaming);
 #endif
-    if (info_.physical_cores > 0)
+    if (physical_cores > 0)
         capabilities |= capability_mask(Capability::PhysicalCoreCount);
     if (!info_.cpu_brand.empty())
         capabilities |= capability_mask(Capability::CpuBrand);

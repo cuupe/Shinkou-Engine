@@ -112,6 +112,7 @@ SHINKOU_API std::string format_iso8601(const CalendarTime &value);
 struct MemoryStatus {
     std::uint64_t total_physical{0};
     std::uint64_t available_physical{0};
+    // Current process virtual address space in bytes. Zero if unavailable.
     std::uint64_t total_virtual{0};
     std::uint64_t available_virtual{0};
 };
@@ -132,6 +133,7 @@ struct SystemInfo {
     std::string cpu_vendor; // e.g. "GenuineIntel"
     std::string cpu_brand;  // e.g. "12th Gen Intel(R) Core(TM) i7"
     std::uint32_t logical_cores{0};
+    // Falls back to logical_cores when PhysicalCoreCount is unavailable.
     std::uint32_t physical_cores{0};
     std::size_t cache_line_size{kCacheLineSize};
 

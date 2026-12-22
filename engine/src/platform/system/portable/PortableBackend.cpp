@@ -6,11 +6,9 @@
 #include "PortableCommon.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -18,13 +16,12 @@
 #if !defined(SHINKOU_PLATFORM_WINDOWS)
 #include <unistd.h>
 #endif
+#if defined(SHINKOU_PLATFORM_APPLE)
+#include <sys/sysctl.h>
+#endif
 
 namespace shinkou::platform::detail {
 namespace {
-
-std::atomic<std::uint64_t> g_next_thread_id{1};
-thread_local const std::uint64_t t_portable_thread_id = g_next_thread_id.fetch_add(
-    1, std::memory_order_relaxed);
 
 Nanoseconds steady_now() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -82,19 +79,27 @@ MemoryStatus query_memory_status() {
     if (GlobalMemoryStatusEx(&memory)) {
         status.total_physical = memory.ullTotalPhys;
         status.available_physical = memory.ullAvailPhys;
-        status.total_virtual = memory.ullTotalPageFile;
-        status.available_virtual = memory.ullAvailPageFile;
+        status.total_virtual = memory.ullTotalVirtual;
+        status.available_virtual = memory.ullAvailVirtual;
     }
 #else
+#if defined(SHINKOU_PLATFORM_APPLE)
+    std::uint64_t bytes = 0;
+    std::size_t size = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0)
+        status.total_physical = bytes;
+#elif defined(_SC_PHYS_PAGES)
     const long total_pages = sysconf(_SC_PHYS_PAGES);
-    const long page = sysconf(_SC_PAGESIZE);
-    if (total_pages > 0 && page > 0)
+    if (total_pages > 0)
         status.total_physical =
-            static_cast<std::uint64_t>(total_pages) * static_cast<std::uint64_t>(page);
+            static_cast<std::uint64_t>(total_pages) * portable_page_size();
+#endif
+#if defined(_SC_AVPHYS_PAGES)
     const long available_pages = sysconf(_SC_AVPHYS_PAGES);
-    if (available_pages > 0 && page > 0)
+    if (available_pages > 0)
         status.available_physical =
-            static_cast<std::uint64_t>(available_pages) * static_cast<std::uint64_t>(page);
+            static_cast<std::uint64_t>(available_pages) * portable_page_size();
+#endif
 #endif
     return status;
 }
@@ -124,19 +129,24 @@ PortableSystem::PortableSystem() {
     info_.total_physical_memory = query_memory_status().total_physical;
 
     info_.computer_name = portable_computer_name();
-    info_.user_name = portable_user_name();
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+    info_.user_name = environment_variable("USERNAME");
+#else
+    info_.user_name = environment_variable("USER");
+#endif
     info_.executable_path = portable_executable_path();
     info_.command_line = portable_command_line();
     info_.process_id = portable_process_id();
 
-    std::uint32_t capabilities = capability_mask(Capability::VirtualMemory) |
-                                 capability_mask(Capability::PageLock) |
-                                 capability_mask(Capability::ThreadLocalStorage) |
-                                 capability_mask(Capability::ProcessSpawn) |
-                                 capability_mask(Capability::ProcessEnvironment) |
-                                 capability_mask(Capability::DynamicModules) |
-                                 capability_mask(Capability::FileWatch) |
-                                 capability_mask(Capability::WallClockLocalTime);
+    std::uint32_t capabilities =
+        capability_mask(Capability::VirtualMemory) | capability_mask(Capability::PageLock) |
+        capability_mask(Capability::ThreadLocalStorage) |
+        capability_mask(Capability::ProcessEnvironment) |
+        capability_mask(Capability::DynamicModules) | capability_mask(Capability::FileWatch) |
+        capability_mask(Capability::WallClockLocalTime);
+#if defined(SHINKOU_PLATFORM_WINDOWS) || defined(SHINKOU_PLATFORM_HAS_POSIX_BACKEND)
+    capabilities |= capability_mask(Capability::ProcessSpawn);
+#endif
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     capabilities |= capability_mask(Capability::StackTrace);
     capabilities |= capability_mask(Capability::ConsoleColors);
@@ -180,16 +190,15 @@ Nanoseconds PortableSystem::wall_time() const noexcept {
 CalendarTime PortableSystem::calendar_time(bool local) const {
     const Nanoseconds now = wall_time();
     const auto seconds = static_cast<std::time_t>(now / kNanosecondsPerSecond);
-    std::tm time{};
-    {
-        // std::localtime/std::gmtime share a static buffer; copy under a lock.
-        static std::mutex localtime_mutex;
-        std::lock_guard<std::mutex> lock(localtime_mutex);
-        const std::tm *source = local ? std::localtime(&seconds) : std::gmtime(&seconds);
-        if (source == nullptr)
-            return {};
-        time = *source;
-    }
+    std::tm utc{}, localTime{};
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+    if (gmtime_s(&utc, &seconds) != 0 || (local && localtime_s(&localTime, &seconds) != 0))
+        return {};
+#else
+    if (!gmtime_r(&seconds, &utc) || (local && !localtime_r(&seconds, &localTime)))
+        return {};
+#endif
+    const auto &time = local ? localTime : utc;
     CalendarTime result;
     result.year = time.tm_year + 1900;
     result.month = time.tm_mon + 1;
@@ -200,10 +209,15 @@ CalendarTime PortableSystem::calendar_time(bool local) const {
     result.millisecond = static_cast<std::int32_t>((now / 1000000) % 1000);
     result.day_of_week = time.tm_wday;
     result.day_of_year = time.tm_yday + 1;
-    result.daylight_saving = time.tm_isdst > 0;
-#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
-    result.utc_offset_seconds = static_cast<std::int32_t>(time.tm_gmtoff);
-#endif
+    if (local) {
+        result.daylight_saving = time.tm_isdst > 0;
+        // Same instant, at most one date apart. Avoid non-standard tm_gmtoff
+        // and avoid interpreting a UTC calendar as a local time at a DST fold.
+        const int days = time.tm_year == utc.tm_year ? time.tm_yday - utc.tm_yday
+                                                      : time.tm_year > utc.tm_year ? 1 : -1;
+        result.utc_offset_seconds = ((days * 24 + time.tm_hour - utc.tm_hour) * 60 +
+                                     time.tm_min - utc.tm_min) * 60 + time.tm_sec - utc.tm_sec;
+    }
     return result;
 }
 
@@ -235,7 +249,7 @@ Nanoseconds PortableSystem::uptime() const {
 // Topology and memory pressure
 // ---------------------------------------------------------------------------
 std::uint64_t PortableSystem::current_thread_id() const noexcept {
-    return t_portable_thread_id;
+    return portable_current_thread_id();
 }
 
 std::uint64_t PortableSystem::current_process_id() const noexcept {
@@ -262,7 +276,7 @@ MemoryStatus PortableSystem::memory_status() const {
 // Thread control
 // ---------------------------------------------------------------------------
 Result<std::unique_ptr<IThread>> PortableSystem::create_thread(const ThreadDesc &desc,
-                                                              ThreadFunction function) {
+                                                               ThreadFunction function) {
     return make_portable_thread(desc, std::move(function));
 }
 
@@ -301,7 +315,8 @@ Result<std::unique_ptr<IConditionVariable>> PortableSystem::create_condition_var
     return make_portable_condition_variable();
 }
 
-Result<std::unique_ptr<ISemaphore>> PortableSystem::create_semaphore(const SemaphoreOptions &options) {
+Result<std::unique_ptr<ISemaphore>>
+PortableSystem::create_semaphore(const SemaphoreOptions &options) {
     return make_portable_semaphore(options);
 }
 
@@ -325,7 +340,8 @@ bool PortableSystem::current_thread_is_fiber() const noexcept {
 }
 
 Result<std::unique_ptr<IFiber>> PortableSystem::create_fiber(FiberFunction) {
-    return make_error(ErrorCode::NotSupported, 0, "fibers are not available in the portable backend");
+    return make_error(ErrorCode::NotSupported, 0,
+                      "fibers are not available in the portable backend");
 }
 
 void PortableSystem::yield_fiber() {
@@ -339,23 +355,20 @@ Result<std::unique_ptr<IReservedRegion>> PortableSystem::reserve_memory(std::siz
     return make_portable_reserved_region(bytes, flags);
 }
 
-Result<std::unique_ptr<IMappedRegion>> PortableSystem::map_file(const std::string &,
-                                                                std::size_t, std::size_t,
-                                                                MemoryProtection) {
+Result<std::unique_ptr<IMappedRegion>> PortableSystem::map_file(const std::string &, std::size_t,
+                                                                std::size_t, MemoryProtection) {
     return make_error(ErrorCode::NotSupported, 0,
                       "file mapping is not available in the portable backend");
 }
 
-Result<std::unique_ptr<IMappedRegion>> PortableSystem::create_shared_memory(const std::string &,
-                                                                            std::size_t,
-                                                                            MemoryProtection) {
+Result<std::unique_ptr<IMappedRegion>>
+PortableSystem::create_shared_memory(const std::string &, std::size_t, MemoryProtection) {
     return make_error(ErrorCode::NotSupported, 0,
                       "shared memory is not available in the portable backend");
 }
 
-Result<std::unique_ptr<IMappedRegion>> PortableSystem::open_shared_memory(const std::string &,
-                                                                          std::size_t,
-                                                                          MemoryProtection) {
+Result<std::unique_ptr<IMappedRegion>>
+PortableSystem::open_shared_memory(const std::string &, std::size_t, MemoryProtection) {
     return make_error(ErrorCode::NotSupported, 0,
                       "shared memory is not available in the portable backend");
 }

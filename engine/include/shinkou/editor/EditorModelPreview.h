@@ -2,6 +2,7 @@
 
 #include "shinkou/Math.h"
 #include "shinkou/animation/Animation.h"
+#include "shinkou/animation/Skinning.h"
 #include "shinkou/editor/FileSystem.h"
 #include "shinkou/ui/Ui.h"
 
@@ -70,6 +71,19 @@ struct EditorModelAnimationPreview {
     float duration{0.0f};
     bool cpuPlayable{false};
     std::shared_ptr<const animation::AnimationClip> cpuClip{};
+    // One defaultWeights slot for each animated scalar curve.
+    std::vector<std::size_t> morphSlots;
+};
+
+struct EditorModelMorphs {
+    struct Target {
+        std::size_t weight{}, vertexOffset{};
+        std::vector<math::Vec3> positionDeltas;
+        // Deltas can be zero or non-unit. Normalize only after combining targets.
+        std::vector<math::Vec3> normalDeltas;
+    };
+    std::vector<float> defaultWeights;
+    std::vector<Target> targets;
 };
 
 struct EditorModelPreviewSnapshot {
@@ -118,6 +132,8 @@ struct EditorModelPreviewSnapshot {
     std::shared_ptr<const std::vector<EditorModelAnimationPreview>> animations{};
     // Each adjacent pair is a normalized wireframe segment in [0, 1].
     std::shared_ptr<const std::vector<ui::Vec2>> wireSegments{};
+    std::shared_ptr<const animation::SkinBinding> skin{};
+    std::shared_ptr<const EditorModelMorphs> morphs{};
 
     bool valid() const noexcept {
         return revision != 0 && vertexCount > 0 && triangleCount > 0 && vertices &&

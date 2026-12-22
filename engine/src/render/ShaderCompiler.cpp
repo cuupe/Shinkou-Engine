@@ -5,6 +5,8 @@
 #include <d3dcompiler.h>
 #include <dxc/dxcapi.h>
 #include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -257,7 +259,13 @@ void reflect_hlsl_registers(CompiledShader &result, std::string_view source) {
             if (position != std::string_view::npos)
                 statementStart = std::max(statementStart, position + 1);
         }
-        const auto declaration = source.substr(statementStart, cursor - statementStart);
+        // Source-only reflection also sees [[vk::binding(...)]] and SLOT macro
+        // definitions. The attribute brackets are not a descriptor array and
+        // the namespace separator is not the declaration's register colon.
+        auto declaration = source.substr(statementStart, cursor - statementStart);
+        const auto attributeEnd = declaration.rfind("]]");
+        if (attributeEnd != std::string_view::npos)
+            declaration.remove_prefix(attributeEnd + 2);
         auto type = binding_type_from_register(kind);
         if (declaration.find("SamplerState") != std::string_view::npos ||
             declaration.find("SamplerComparisonState") != std::string_view::npos)
@@ -283,8 +291,10 @@ void reflect_hlsl_registers(CompiledShader &result, std::string_view source) {
                     binding.count = 0;
                     binding.unbounded = true;
                 }
-                if (binding.count == 0)
+                if (binding.count == 0) {
                     result.layoutValid = false;
+                    result.diagnostics = "invalid HLSL descriptor array length for " + binding.name;
+                }
             }
         }
         append_binding(result, std::move(binding));
@@ -666,16 +676,27 @@ void reflect_dxil(CompiledShader &result) {
 #endif
 
 class DefaultShaderCompiler final : public IShaderCompiler {
-    mutable std::unordered_map<std::uint64_t, CompiledShader> cache_;
-    mutable std::mutex cacheMutex_;
+    struct Cache {
+        std::unordered_map<std::uint64_t, CompiledShader> shaders;
+        std::mutex mutex;
+    };
+    std::shared_ptr<Cache> cache_{std::make_shared<Cache>()};
 
   public:
+    std::future<CompiledShader> compile_async(const ShaderDesc &shader,
+                                              BackendApi backend) const override {
+        // A tool may destroy the compiler as soon as it receives the future.
+        // Copy the shared cache handle, never the caller's raw this pointer.
+        return std::async(std::launch::async,
+                          [compiler = *this, shader, backend] { return compiler.compile(shader, backend); });
+    }
+
     CompiledShader compile(const ShaderDesc &shader, BackendApi backend) const override {
         const auto key = shader_variant_hash(shader, backend);
         {
-            std::lock_guard<std::mutex> lock(cacheMutex_);
-            const auto cached = cache_.find(key);
-            if (cached != cache_.end()) {
+            std::lock_guard<std::mutex> lock(cache_->mutex);
+            const auto cached = cache_->shaders.find(key);
+            if (cached != cache_->shaders.end()) {
                 auto result = cached->second;
                 result.cacheHit = true;
                 return result;
@@ -683,16 +704,16 @@ class DefaultShaderCompiler final : public IShaderCompiler {
         }
         CompiledShader diskCached;
         if (read_disk_cache(key, diskCached)) {
-            std::lock_guard<std::mutex> lock(cacheMutex_);
-            cache_[key] = diskCached;
+            std::lock_guard<std::mutex> lock(cache_->mutex);
+            cache_->shaders[key] = diskCached;
             return diskCached;
         }
         auto result = compile_uncached(shader, backend);
         result.variantHash = key;
         result.cacheHit = false;
         {
-            std::lock_guard<std::mutex> lock(cacheMutex_);
-            cache_[key] = result;
+            std::lock_guard<std::mutex> lock(cache_->mutex);
+            cache_->shaders[key] = result;
         }
         write_disk_cache(key, result);
         return result;
@@ -779,7 +800,15 @@ class DefaultShaderCompiler final : public IShaderCompiler {
         if (error)
             return;
         const auto path = cache_path(key);
-        const auto temporary = path.string() + ".tmp";
+        // Independent workers may compile the same variant on a cold start.
+        static std::atomic_uint64_t sequence{0};
+        auto temporary = path;
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+        temporary += "." + std::to_string(GetCurrentProcessId());
+#elif defined(__unix__) || defined(__APPLE__)
+        temporary += "." + std::to_string(getpid());
+#endif
+        temporary += "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
         std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
         if (!stream)
             return;
@@ -814,11 +843,9 @@ class DefaultShaderCompiler final : public IShaderCompiler {
         }
         stream.close();
         if (stream) {
-            std::filesystem::remove(path, error);
-            error.clear();
             std::filesystem::rename(temporary, path, error);
         }
-        if (error)
+        if (!stream || error)
             std::filesystem::remove(temporary, error);
     }
     CompiledShader compile_uncached(const ShaderDesc &shader, BackendApi backend) const {

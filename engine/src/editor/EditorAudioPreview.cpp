@@ -78,7 +78,11 @@ load_editor_audio_preview(const FileSystemService &files, std::string_view relat
 #else
     ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
     ma_decoder decoder{};
-    const auto initResult = ma_decoder_init_file(absolute.string().c_str(), &config, &decoder);
+#ifdef _WIN32
+    const auto initResult = ma_decoder_init_file_w(absolute.c_str(), &config, &decoder);
+#else
+    const auto initResult = ma_decoder_init_file(absolute.c_str(), &config, &decoder);
+#endif
     if (initResult != MA_SUCCESS)
         return failed(path, generation, sourceStamp, decoder_error(initResult));
 

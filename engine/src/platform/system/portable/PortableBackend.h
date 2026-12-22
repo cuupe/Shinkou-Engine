@@ -67,9 +67,9 @@ class PortableSystem : public ISystem {
     Result<std::unique_ptr<IMappedRegion>> map_file(const std::string &path, std::size_t offset,
                                                     std::size_t bytes,
                                                     MemoryProtection protection) override;
-    Result<std::unique_ptr<IMappedRegion>> create_shared_memory(const std::string &name,
-                                                                std::size_t bytes,
-                                                                MemoryProtection protection) override;
+    Result<std::unique_ptr<IMappedRegion>>
+    create_shared_memory(const std::string &name, std::size_t bytes,
+                         MemoryProtection protection) override;
     Result<std::unique_ptr<IMappedRegion>> open_shared_memory(const std::string &name,
                                                               std::size_t bytes,
                                                               MemoryProtection protection) override;
@@ -141,7 +141,7 @@ Result<std::unique_ptr<IFileStream>> make_portable_file_stream(const std::string
 Result<std::unique_ptr<IDirectoryIterator>>
 make_portable_directory_iterator(const std::string &path);
 Result<std::unique_ptr<IFileWatcher>> make_portable_file_watcher(const std::string &path,
-                                                                bool recursive);
+                                                                 bool recursive);
 Result<std::unique_ptr<IProcess>> make_portable_process(const ProcessOptions &options);
 Result<std::unique_ptr<ILibrary>> make_portable_library(const std::string &path);
 

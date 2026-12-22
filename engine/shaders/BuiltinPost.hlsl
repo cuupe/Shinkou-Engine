@@ -27,13 +27,13 @@ SLOT(1) SamplerState LinearClamp : register(s1);
 #ifdef SHINKOU_EXPOSURE_HISTOGRAM
 SLOT(9) StructuredBuffer<uint> LuminanceHistogram:register(t9);
 #endif
-#if defined(SHINKOU_SSR) || defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
+#if defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_RAY_COMPOSITE) || defined(SHINKOU_SSR) || defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
 SLOT(2) Texture2D Depth : register(t2);
 #endif
 #if defined(SHINKOU_TAA) || defined(SHINKOU_EXPOSURE_TEMPORAL)
 SLOT(3) Texture2D History : register(t3);
 #endif
-#if defined(SHINKOU_BLOOM_UP)
+#if defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_BLOOM_UP) || defined(SHINKOU_RAY_COMPOSITE)
 SLOT(3) Texture2D Secondary : register(t3);
 #endif
 #if defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
@@ -110,8 +110,15 @@ TemporalOutput main(FullscreenVertex input) {
     }
     TemporalOutput output;output.color=float4(exposure,0,0,1);output.history=output.color;return output;
 #else
+    // History lives on a stable output grid. Motion includes projection jitter.
+    input.uv+=tuning.xy;
     float3 current=Source.SampleLevel(LinearClamp,input.uv,0).rgb;
-    float depth=Depth.SampleLevel(LinearClamp,input.uv,0).r;
+    // A silhouette belongs to one depth layer. Filtering depth and velocity
+    // together at a jittered UV invents motion and depth between surfaces.
+    uint width,height;
+    Depth.GetDimensions(width,height);
+    int2 pixel=clamp(int2(input.uv*float2(width,height)),int2(0,0),int2(width,height)-1);
+    float depth=Depth.Load(int3(pixel,0)).r;
     TemporalOutput output;
     if (viewport.z<0.5) {output.color=float4(current,1);output.history=float4(current,depth);return output;}
     float4 previous=mul(reprojection,float4(input.uv*float2(2,-2)+float2(-1,1),depth,1));
@@ -119,19 +126,37 @@ TemporalOutput main(FullscreenVertex input) {
     float previousDepth=previous.z/max(abs(previous.w),1e-6);
     float valid=previous.w>0?1.0:0.0;
     if (temporal.z>0.5) {
-        float4 motion=MotionVectors.SampleLevel(LinearClamp,input.uv,0);
+        float4 motion=MotionVectors.Load(int3(pixel,0));
         historyUv=input.uv+motion.xy;previousDepth=motion.z;valid=motion.w;
     }
+    historyUv-=tuning.zw;
     float3 lo=current,hi=current;
     [unroll] for (int y=-1;y<=1;++y) [unroll] for (int x=-1;x<=1;++x) {
         float3 sampleColor=Source.SampleLevel(LinearClamp,input.uv+float2(x,y)*viewport.xy,0).rgb;
         lo=min(lo,sampleColor);hi=max(hi,sampleColor);
     }
-    float4 history=History.SampleLevel(LinearClamp,historyUv,0);
-    float3 old=clamp(history.rgb,lo,hi);
+    // Reject occluded history texels before bilinear interpolation. History
+    // uses the output resolution, which can differ from depth under TAAU.
+    float3 history=0;
+    float weight=0;
+    [branch] if (valid>=.5 && all(historyUv>=0) && all(historyUv<=1)) {
+        History.GetDimensions(width,height);
+        float2 texel=historyUv*float2(width,height)-.5;
+        int2 origin=int2(floor(texel));
+        float2 f=frac(texel);
+        [unroll] for (int j=0;j<2;++j) [unroll] for (int i=0;i<2;++i) {
+            int2 q=clamp(origin+int2(i,j),int2(0,0),int2(width,height)-1);
+            float4 tap=History.Load(int3(q,0));
+            float w=(i ? f.x : 1-f.x)*(j ? f.y : 1-f.y);
+            if (abs(tap.a-previousDepth)<=settings.w) {
+                history+=tap.rgb*w;
+                weight+=w;
+            }
+        }
+    }
+    float3 old=clamp(history/max(weight,1e-6),lo,hi);
     float difference=length(current-old)/max(length(current),0.05);
-    float feedback=settings.x*(1-saturate(difference*settings.z));
-    if (valid<0.5 || any(historyUv<0) || any(historyUv>1) || abs(history.a-previousDepth)>settings.w) feedback=0;
+    float feedback=weight*settings.x*(1-saturate(difference*settings.z));
     float3 color=lerp(current,old,feedback);
     color=max(0,color+(current-(lo+hi)*0.5)*settings.y);
     output.color=float4(color,1);output.history=float4(color,depth);return output;
@@ -139,7 +164,85 @@ TemporalOutput main(FullscreenVertex input) {
 }
 #else
 float4 main(FullscreenVertex input) : SV_Target {
-#if defined(SHINKOU_SSAO)
+#if defined(SHINKOU_FOG_RESOLVE)
+    int2 pixel=int2(input.position.xy);
+    float4 color=Source.Load(int3(pixel,0));
+    float z=Depth.Load(int3(pixel,0)).r;
+    if (z>=1) return color;
+    // Match in linear view depth. Thin foreground detail can lie between
+    // all four volume samples. Do not import a distant beam in that case.
+    float distance=abs(view_position(input.uv,z).z);
+    float2 coord=float2(pixel)*.5;
+    float2 f=frac(coord);
+    int2 last=(int2(viewport.zw)-1)/2;
+    float4 sum=0;
+    float total=0;
+    [unroll] for (int y=0;y<2;++y) [unroll] for (int x=0;x<2;++x) {
+        int2 cell=min(int2(coord)+int2(x,y),last);
+        float d=Depth.Load(int3(2*cell,0)).r;
+        float dist=abs(view_position((2.*cell+.5)*viewport.xy,d).z);
+        float delta=abs(dist-distance)/max(.015,.028*distance);
+        float w=(x ? f.x : 1-f.x)*(y ? f.y : 1-f.y)*saturate(1-delta);
+        if (d>=1) w=0;
+        sum+=w*Secondary.Load(int3(cell,0));
+        total+=w;
+    }
+    float4 fog=sum/max(total,.001);
+    float confidence=smoothstep(0,.15,total);
+    return float4(lerp(color.rgb,color.rgb*fog.a+fog.rgb,confidence),color.a);
+#elif defined(SHINKOU_RAY_COMPOSITE)
+    float4 color=Source.SampleLevel(LinearClamp,input.uv,0);
+    float z=Depth.Load(int3(input.position.xy,0)).r;
+    if(z>=1) return color;
+    float distance=abs(view_position(input.uv,z).z);
+    // At matching resolutions the centre ray already corresponds to this
+    // fragment. Avoid a 16-tap cubic upscale and preserve thin highlights.
+    [branch] if (settings.w>.5) {
+        int2 p=int2(input.position.xy);
+        float4 hit=Secondary.Load(int3(p,0));
+        float threshold=max(.001,.025*distance);
+        if(hit.w<=0 || abs(distance-hit.w)>threshold) return color;
+        float3 light=hit.rgb;
+        if(settings.z>.5) {
+            float3 weighted=hit.rgb*8;
+            float weight=8;
+            const int2 axis[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+            [unroll] for(int i=0;i<4;++i) {
+                float4 other=Secondary.Load(int3(p+axis[i],0));
+                float w=saturate(1-abs(hit.w-other.w)/threshold);
+                weighted+=w*other.rgb;
+                weight+=w;
+            }
+            light=weighted/weight;
+        }
+        return float4(color.rgb+light,color.a);
+    }
+    // Bilateral upsampling rejects other layers at silhouettes.
+    float2 coord=input.uv*settings.xy-0.5;
+    int2 base=int2(floor(coord));
+    float2 f=frac(coord);
+    float3 sum=0;
+    float total=0;
+    // Filter sparse secondary hits in linear HDR. A 4x4 cubic footprint
+    // avoids history trails on moving meshes. The reference path already
+    // filters its own image, so preserve the original 2x2 reconstruction.
+    int pad=settings.z>.5 ? 1 : 0;
+    [loop] for(int y=-pad;y<2+pad;y++) [loop] for(int x=-pad;x<2+pad;x++){
+        int2 pixel=clamp(base+int2(x,y),int2(0,0),int2(settings.xy)-1);
+        float4 sampleValue=Secondary.Load(int3(pixel,0));
+        float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+        if(pad>0) {
+            float2 d=abs(float2(x,y)-f);
+            float2 a=max(0,2-d),b=max(0,1-d);
+            float2 w=(a*a*a-4*b*b*b)/6;
+            weight=w.x*w.y;
+        }
+        weight*=sampleValue.a>0 ? saturate(1-abs(distance-sampleValue.a)/max(0.001,0.04*distance)):0;
+        sum+=sampleValue.rgb*weight;
+        total+=weight;
+    }
+    return float4(color.rgb+sum/max(total,0.05),color.a);
+#elif defined(SHINKOU_SSAO)
     float centerDepth = Source.SampleLevel(LinearClamp,input.uv,0).r;
     if (centerDepth >= 0.999999) return 1;
     float3 center = view_position(input.uv,centerDepth);
@@ -221,10 +324,52 @@ float4 main(FullscreenVertex input) : SV_Target {
     return float4(sum/weights,current.a);
 #elif defined(SHINKOU_TONE_MAP)
     float3 color = Source.SampleLevel(LinearClamp,input.uv,0).rgb;
+    // Integrate the output pixel footprint in linear light. At 2x per axis
+    // these taps coincide with the four high-resolution texel centers.
+    if (metering.x > 1 || metering.y > 1) {
+        float2 offset = max(0, metering.xy - 1) * 0.5 * viewport.xy;
+        color = 0.25 * (Source.SampleLevel(LinearClamp,input.uv+offset,0).rgb +
+                        Source.SampleLevel(LinearClamp,input.uv-offset,0).rgb +
+                        Source.SampleLevel(LinearClamp,input.uv+offset*float2(-1,1),0).rgb +
+                        Source.SampleLevel(LinearClamp,input.uv+offset*float2(1,-1),0).rgb);
+    }
+    if (tuning.w > 0) {
+        float2 dx = float2(viewport.x,0), dy = float2(0,viewport.y);
+        float3 blur = (Source.SampleLevel(LinearClamp,input.uv+dx,0).rgb +
+                       Source.SampleLevel(LinearClamp,input.uv-dx,0).rgb +
+                       Source.SampleLevel(LinearClamp,input.uv+dy,0).rgb +
+                       Source.SampleLevel(LinearClamp,input.uv-dy,0).rgb) * 0.25;
+        color = max(0, color + tuning.w * (color - blur));
+    }
     color *= AmbientOcclusion.SampleLevel(LinearClamp,input.uv,0).r;
     color += Bloom.SampleLevel(LinearClamp,input.uv,0).rgb;
     color *= Exposure.SampleLevel(LinearClamp,float2(0.5,0.5),0).r*settings.x;
-    color = saturate((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14));
+    color = max(0, (color-0.18)*settings.z + 0.18);
+    float luma = dot(color,float3(0.2126,0.7152,0.0722));
+    color = max(0, lerp(luma.xxx,color,settings.w));
+    // A diffuse white of 1.0 maps to paper white. Preserve highlights
+    // above that level, compressing them towards the selected display peak.
+    if (tuning.x > 0.5) {
+        float headroom = max(0, tuning.z/tuning.y - 1);
+        float3 high = max(0,color-1);
+        float3 mapped = min(1,color) + headroom * high / max(headroom+high,1e-5);
+        if (tuning.x > 1.5) {
+            // Convert linear Rec.709 primaries to Rec.2020 before ST 2084.
+            float3 wide = mul(float3x3(0.627404,0.329283,0.043313,
+                                       0.069097,0.919540,0.011363,
+                                       0.016391,0.088013,0.895596), mapped);
+            float3 power = pow(saturate(wide*tuning.y/10000.0),2610.0/16384.0);
+            float3 pq = pow((3424.0+2413.0*32*power)/(4096.0+2392.0*32*power),2523.0/32.0);
+            return float4(pq,1);
+        }
+        return float4(mapped * (tuning.y/80.0), 1);
+    }
+    if (settings.y < 0.5)
+        color = saturate((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14));
+    else if (settings.y < 1.5)
+        color = color/(1+color);
+    else
+        color = saturate(color);
     color = lerp(color*12.92,1.055*pow(max(color,0),1.0/2.4)-0.055,step(0.0031308.xxx,color));
     return float4(color,1);
 #else

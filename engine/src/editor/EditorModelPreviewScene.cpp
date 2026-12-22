@@ -1,4 +1,5 @@
 #include "shinkou/editor/EditorModelPreviewScene.h"
+#include "shinkou/render/SkinDeformation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,35 @@ constexpr float kMinDistance = 0.75f;
 constexpr float kMaxDistance = 8.0f;
 constexpr float kMinPitch = -1.45f;
 constexpr float kMaxPitch = 1.45f;
+
+// Shared vertices get the area-weighted normal of the deformed surface. Scale
+// before normalizing so very small models don't inherit a fixed world normal.
+void derive_normals(const std::vector<math::Vec3> &points,
+                    const std::vector<std::uint32_t> &indices,
+                    std::vector<math::Vec3> &normals) {
+    normals.assign(points.size(), math::Vec3{});
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const auto a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        if (a >= points.size() || b >= points.size() || c >= points.size())
+            continue;
+        const auto area = math::Cross(points[b] - points[a], points[c] - points[a]);
+        normals[a] += area;
+        normals[b] += area;
+        normals[c] += area;
+    }
+    for (auto &n : normals) {
+        const float largest = std::max({std::abs(n.x), std::abs(n.y), std::abs(n.z)});
+        if (largest > 0 && math::IsFinite(largest)) {
+            const math::Vec3 scaled{n.x / largest, n.y / largest, n.z / largest};
+            const auto length2 = math::LengthSquared(scaled);
+            if (math::IsFinite(length2)) {
+                n = scaled * (1.0f / std::sqrt(length2));
+                continue;
+            }
+        }
+        n = {0, 0, 1};
+    }
+}
 
 std::uint64_t mix(std::uint64_t value, std::uint64_t input) noexcept {
     value ^= input + 0x9e3779b97f4a7c15ull + (value << 6u) + (value >> 2u);
@@ -62,12 +92,12 @@ void EditorModelPreviewScene::set_snapshot(
     snapshot_ = std::move(snapshot);
     camera_ = {};
     clear_animation();
-    if (snapshot_ && snapshot_->animationSkeleton && snapshot_->animations &&
-        animator_.set_skeleton(*snapshot_->animationSkeleton)) {
+    if (snapshot_ && snapshot_->animationSkeleton &&
+        animator_.set_skeleton(*snapshot_->animationSkeleton) && snapshot_->animations) {
         for (std::size_t index = 0; index < snapshot_->animations->size(); ++index) {
             if ((*snapshot_->animations)[index].cpuPlayable &&
                 select_animation(static_cast<std::int32_t>(index)))
-                break;
+                return; // select_animation has already rebuilt the projection
         }
     }
     rebuild_projection();
@@ -75,6 +105,9 @@ void EditorModelPreviewScene::set_snapshot(
 
 void EditorModelPreviewScene::clear_animation() noexcept {
     animator_ = {};
+    skinPalette_.clear();
+    transformedVertices_.reset();
+    transformedNormals_.reset();
     animationIndex_ = -1;
     animationRevision_ = 0;
 }
@@ -152,7 +185,7 @@ void EditorModelPreviewScene::advance_animation(float deltaSeconds) noexcept {
         return;
     const auto before = animator_.time();
     animator_.update(std::clamp(deltaSeconds, -0.5f, 0.5f));
-    if (before == animator_.time() && !animator_.playing())
+    if (before == animator_.time())
         return;
     animationRevision_ = animationRevision_ == std::numeric_limits<std::uint64_t>::max()
                              ? 1
@@ -168,21 +201,107 @@ void EditorModelPreviewScene::rebuild_projection() noexcept {
     }
     const auto &vertices = *snapshot_->vertices;
     const auto &indices = *snapshot_->indices;
-    auto transformedVertices = std::make_shared<std::vector<math::Vec3>>(vertices.size());
-    const auto transform_point = [&](std::size_t index) {
-        if (index >= vertices.size())
-            return math::Vec3{};
-        if (snapshot_->vertexBones && index < snapshot_->vertexBones->size() &&
-            animator_.skeleton() && animator_.pose().compatible(*animator_.skeleton())) {
-            const auto bone = (*snapshot_->vertexBones)[index];
-            if (bone != animation::InvalidBone && bone < animator_.pose().model.size())
-                return math::TransformPoint(animator_.pose().model[bone], vertices[index]);
+    // Camera-only changes reuse both immutable buffers. Prior scene states can outlive us.
+    if (!snapshot_->morphs && (!animator_.skeleton() || (!snapshot_->skin && !snapshot_->vertexBones))) {
+        transformedVertices_ = snapshot_->vertices;
+        transformedNormals_ = snapshot_->normals;
+    } else if (!transformedVertices_ || transformedRevision_ != animationRevision_) {
+        auto points = std::make_shared<std::vector<math::Vec3>>(vertices);
+        const bool authoredNormals = snapshot_->normals && snapshot_->normals->size() == vertices.size();
+        auto normals = std::make_shared<std::vector<math::Vec3>>();
+        if (authoredNormals)
+            *normals = *snapshot_->normals;
+        if (const auto &morphs = snapshot_->morphs) {
+            morphWeights_ = morphs->defaultWeights;
+            if (animationIndex_ >= 0 && animator_.clip()) {
+                const auto &slots = (*snapshot_->animations)[animationIndex_].morphSlots;
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    if (slots[i] < morphWeights_.size()) {
+                        auto &weight = morphWeights_[slots[i]];
+                        weight = animator_.clip()->sample_curve(i, animator_.time(), weight);
+                    }
+                }
+            }
+            bool normalsChanged = false;
+            for (const auto &target : morphs->targets) {
+                if (target.weight >= morphWeights_.size() || target.vertexOffset > points->size() ||
+                    target.positionDeltas.size() > points->size() - target.vertexOffset ||
+                    target.normalDeltas.size() > points->size() - target.vertexOffset)
+                    continue;
+                const float weight = morphWeights_[target.weight];
+                if (weight == 0 || !math::IsFinite(weight))
+                    continue;
+                for (std::size_t i = 0; i < target.positionDeltas.size(); ++i)
+                    (*points)[target.vertexOffset + i] += target.positionDeltas[i] * weight;
+                if (authoredNormals && !target.normalDeltas.empty()) {
+                    normalsChanged = true;
+                    for (std::size_t i = 0; i < target.normalDeltas.size(); ++i)
+                        (*normals)[target.vertexOffset + i] += target.normalDeltas[i] * weight;
+                }
+            }
+            // All morphs precede skinning. Cancellation of opposing normals
+            // falls back to the authored normal, preserving valid lighting.
+            if (normalsChanged) {
+                for (std::size_t i = 0; i < normals->size(); ++i) {
+                    const auto n = math::Normalize((*normals)[i]);
+                    (*normals)[i] = math::LengthSquared(n) > 0 ? n : (*snapshot_->normals)[i];
+                }
+            }
         }
-        return vertices[index];
-    };
-    for (std::size_t index = 0; index < vertices.size(); ++index)
-        (*transformedVertices)[index] = transform_point(index);
-    transformedVertices_ = std::move(transformedVertices);
+        const auto deform = [&](std::size_t i, const animation::SkinWeights &weights,
+                                const animation::SkinMatrix *palette) {
+            const auto vertex = render::deform_pbr_vertex(
+                {(*points)[i], {}, (*normals)[i]}, weights, palette);
+            (*points)[i] = vertex.position;
+            (*normals)[i] = vertex.normal;
+        };
+        if (const auto &skin = snapshot_->skin) {
+            skinPalette_.resize(skin->joint_count());
+            if (skin->vertex_count() == points->size() &&
+                skin->build_palette(animator_.pose(), {skinPalette_.data(), skinPalette_.size()})) {
+                if (authoredNormals) {
+                    for (std::size_t i = 0; i < points->size(); ++i)
+                        if (skin->weights()[i].count)
+                            deform(i, skin->weights()[i], skinPalette_.data());
+                } else {
+                    skin->skin_positions({skinPalette_.data(), skinPalette_.size()},
+                                         {points->data(), points->size()}, {points->data(), points->size()});
+                }
+            }
+        }
+        const auto &model = animator_.pose().model;
+        if (const auto &bones = snapshot_->vertexBones) {
+            const auto count = std::min(vertices.size(), bones->size());
+            animation::SkinWeights rigid{};
+            rigid.count = 1;
+            rigid.weights[0] = 1;
+            animation::SkinMatrix matrix{};
+            auto previous = animation::InvalidBone;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto bone = (*bones)[i];
+                if (bone >= model.size())
+                    continue;
+                if (!authoredNormals) {
+                    (*points)[i] = math::TransformPoint(model[bone], (*points)[i]);
+                    continue;
+                }
+                // A rigid mesh is a one-joint skin. Share the PBR inverse
+                // transpose policy, including nonuniform and mirrored scales.
+                if (previous != bone) {
+                    const auto &m = model[bone];
+                    for (int r = 0; r < 3; ++r)
+                        matrix.rows[r] = {m(r, 0), m(r, 1), m(r, 2), m(r, 3)};
+                    previous = bone;
+                }
+                deform(i, rigid, &matrix);
+            }
+        }
+        if (!authoredNormals)
+            derive_normals(*points, indices, *normals);
+        transformedVertices_ = std::move(points);
+        transformedNormals_ = std::move(normals);
+        transformedRevision_ = animationRevision_;
+    }
     const auto transformed = [&](std::size_t index) {
         return index < transformedVertices_->size() ? (*transformedVertices_)[index] : math::Vec3{};
     };
@@ -240,6 +359,7 @@ std::shared_ptr<const EditorModelPreviewSceneState> EditorModelPreviewScene::sta
     result->camera = camera_;
     result->wireSegments = wireSegments_;
     result->transformedVertices = transformedVertices_;
+    result->transformedNormals = transformedNormals_;
     result->animationIndex = animationIndex_;
     result->animationTime = animator_.clip() ? animator_.time() : 0.0f;
     result->animationDuration = animator_.clip() ? animator_.clip()->duration() : 0.0f;

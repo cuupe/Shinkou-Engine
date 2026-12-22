@@ -21,6 +21,7 @@ class NullBackend final : public IRenderBackend {
         capabilities_.supportsCompute = api != BackendApi::Null;
         capabilities_.supportsMultiDrawIndirect =
             api == BackendApi::DirectX12 || api == BackendApi::Vulkan;
+        capabilities_.supportsIndirectFirstInstance = api == BackendApi::Null;
         capabilities_.supportsBindless = false;
         capabilities_.supportsDedicatedComputeQueue = false;
         capabilities_.supportsDedicatedCopyQueue = false;
@@ -200,6 +201,9 @@ class NullBackend final : public IRenderBackend {
     }
     std::string last_error() const override {
         return lastError_;
+    }
+    RenderPassCounters pass_counters() const noexcept override {
+        return {stats_.drawCalls, stats_.barriers};
     }
     RenderStats stats() const noexcept override {
         return stats_;

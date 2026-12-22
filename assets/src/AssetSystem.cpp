@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -24,7 +25,21 @@ constexpr std::uint32_t CacheVersion = 6;
 constexpr char CacheMagic[] = "SHINKOUAC1";
 constexpr std::uint64_t MaxAssetBytes = std::numeric_limits<std::uint32_t>::max() * 256ull;
 constexpr std::size_t MaxAssetMetadataBytes = 1u * 1024u * 1024u;
+constexpr std::size_t MinCachedDependencyBytes = 2 * sizeof(std::uint32_t) + sizeof(std::uint8_t) +
+                                                 2 * sizeof(std::uint64_t) + sizeof(std::uintmax_t);
 constexpr std::size_t InvalidSlot = static_cast<std::size_t>(-1);
+
+template <typename Callback>
+bool invoke_asset_callback(const char* operation, std::string& error, Callback&& callback) {
+    try {
+        return callback();
+    } catch (const std::exception& exception) {
+        error = std::string(operation) + ": " + exception.what();
+    } catch (...) {
+        error = std::string(operation) + ": unknown exception";
+    }
+    return false;
+}
 
 template <typename T>
 bool write_value(std::ofstream& stream, T value) {
@@ -63,18 +78,19 @@ bool read_file(const std::filesystem::path& path, std::vector<std::uint8_t>& byt
                std::string* error = nullptr) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
-        if (error) *error = "asset source could not be opened: " + path.string();
+        if (error) *error = "asset source could not be opened: " + core::path_to_utf8(path);
         return false;
     }
     const auto length = file.tellg();
-    if (length < 0 || static_cast<std::uint64_t>(length) > MaxAssetBytes) {
-        if (error) *error = "asset source is too large: " + path.string();
+    if (length < 0 || static_cast<std::uint64_t>(length) > MaxAssetBytes ||
+        static_cast<std::uint64_t>(length) > bytes.max_size()) {
+        if (error) *error = "asset source is too large: " + core::path_to_utf8(path);
         return false;
     }
     bytes.resize(static_cast<std::size_t>(length));
     file.seekg(0, std::ios::beg);
     if (!bytes.empty() && !file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        if (error) *error = "asset source read failed: " + path.string();
+        if (error) *error = "asset source read failed: " + core::path_to_utf8(path);
         bytes.clear();
         return false;
     }
@@ -331,11 +347,15 @@ class TypedSourceProcessor final : public IAssetProcessor {
 public:
     explicit TypedSourceProcessor(std::string format) : format_(std::move(format)) {}
 
-    bool process(const AssetProcessContext& context, AssetArtifact& output, std::string&) const override {
-        output.payload = context.sourceBytes;
+    void describe(const AssetProcessContext& context, AssetArtifact& output) const {
         output.format = format_;
         describe_typed_source(context, format_, output);
         output.dependencies.clear();
+    }
+
+    bool process(const AssetProcessContext& context, AssetArtifact& output, std::string&) const override {
+        output.payload = context.sourceBytes;
+        describe(context, output);
         return true;
     }
 };
@@ -379,6 +399,7 @@ struct AssetSystem::Record {
     std::size_t lruPrevious{InvalidSlot};
     std::size_t lruNext{InvalidSlot};
     bool inLru{false};
+    bool servingPrevious{false};
 };
 
 std::size_t AssetKeyHash::operator()(const AssetKey& key) const noexcept {
@@ -460,22 +481,12 @@ void AssetSystem::shutdown() {
             ++record.loadToken;
             transition_state_locked(record, AssetState::Failed);
             record.lastError = "asset system is shutting down";
-            if (record.future.valid()) {
-                // Queued work has not reached a worker, so its promise is still owned by the queue.
-                // It is resolved below while draining the unique queue entries.
-            }
+            record.pendingPromise->set_value({record.id, AssetState::Failed, {}, record.lastError,
+                                              {record.id, record.generation, record.key, slot}});
+            record.pendingPromise.reset();
+            record.future = {};
         }
-        while (!jobs_.empty()) {
-            auto job = jobs_.top();
-            jobs_.pop();
-            if (job.slot >= records_.size()) continue;
-            const auto& record = records_[job.slot];
-            if (job.token + 1 != record.loadToken || job.queueRevision != record.queueRevision ||
-                job.promise != record.pendingPromise) continue;
-            job.promise->set_value({record.id, AssetState::Failed, {}, record.lastError,
-                                    {record.id, record.generation, record.key, job.slot}});
-            records_[job.slot].pendingPromise.reset();
-        }
+        jobs_ = {};
     }
     workAvailable_.notify_all();
     watcherWakeup_.notify_all();
@@ -503,6 +514,80 @@ void AssetSystem::shutdown() {
 }
 
 bool AssetSystem::initialized() const noexcept { return initialized_.load(std::memory_order_acquire); }
+
+static std::string source_scheme(std::string_view name) {
+    if (name.empty() || name.size() > 63 || name.find_first_not_of(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string_view::npos)
+        return {};
+    std::string scheme(name);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    return scheme;
+}
+
+core::Status AssetSystem::mount_source(std::string_view name, std::shared_ptr<const IAssetSource> source) {
+    auto scheme = source_scheme(name);
+    if (scheme.empty() || !source)
+        return core::Error{core::ErrorCode::InvalidArgument, 0, "invalid asset source mount"};
+    const auto prefix = scheme + "://";
+    std::lock_guard lock(mutex_);
+    if (sourceMounts_.find(scheme) != sourceMounts_.end())
+        return core::Error{core::ErrorCode::AlreadyExists, 0, "asset source is already mounted"};
+    for (const auto &record : records_) {
+        if (record.key.uri.compare(0, prefix.size(), prefix) == 0)
+            return core::Error{core::ErrorCode::Conflict, 0, "mount asset source before requesting assets"};
+    }
+    sourceMounts_.emplace(scheme, std::move(source));
+    ++sourceRevision_;
+    return {};
+}
+
+core::Status AssetSystem::replace_source(std::string_view name, std::shared_ptr<const IAssetSource> source) {
+    const auto scheme = source_scheme(name);
+    if (scheme.empty() || !source)
+        return core::Error{core::ErrorCode::InvalidArgument, 0, "invalid asset source mount"};
+    const auto prefix = scheme + "://";
+    {
+        std::lock_guard lock(mutex_);
+        const auto mount = sourceMounts_.find(scheme);
+        if (mount == sourceMounts_.end())
+            return core::Error{core::ErrorCode::NotFound, 0, "asset source is not mounted"};
+        if (stopping_)
+            return core::Error{core::ErrorCode::InvalidState, 0, "asset system is shutting down"};
+        if (mount->second == source) return {};
+        // Keep the previous source alive until after releasing the asset lock.
+        mount->second.swap(source);
+        ++sourceRevision_;
+        const auto epoch = next_traversal_epoch_locked();
+        std::vector<std::uint32_t> affected;
+        const auto visit = [&](std::uint32_t slot) {
+            if (records_[slot].visitEpoch == epoch) return;
+            records_[slot].visitEpoch = epoch;
+            affected.push_back(slot);
+        };
+        for (std::uint32_t slot = 0; slot < records_.size(); ++slot) {
+            if (records_[slot].key.uri.compare(0, prefix.size(), prefix) == 0) visit(slot);
+        }
+        for (std::size_t i = 0; i < affected.size(); ++i) {
+            const auto slot = affected[i];
+            auto& record = records_[slot];
+            for (const auto dependent : record.dependentSlots) visit(dependent);
+            if (!record.data) continue;
+            record.servingPrevious = true;
+            request_locked(slot, {true, false, 0});
+        }
+    }
+    return {};
+}
+
+std::shared_ptr<const IAssetSource> AssetSystem::find_source(std::string_view uri) const {
+    const auto separator = uri.find("://");
+    if (separator == std::string_view::npos) return {};
+    std::shared_lock lock(mutex_);
+    if (sourceMounts_.empty()) return {};
+    const auto entry = sourceMounts_.find(std::string(uri.substr(0, separator)));
+    return entry == sourceMounts_.end() ? nullptr : entry->second;
+}
 
 void AssetSystem::add_mount(std::string virtualRoot, std::filesystem::path physicalRoot, bool readOnly) {
     virtualRoot = normalize_uri(virtualRoot);
@@ -623,34 +708,33 @@ AssetKey AssetSystem::canonicalize_key_locked(AssetKey key) const {
 std::filesystem::path AssetSystem::resolve_uri(std::string_view rawUri) const {
     const auto uri = normalize_uri(rawUri);
     const auto separator = uri.find("://");
-    if (separator == std::string::npos) {
-        const auto base = config_.projectRoot.lexically_normal();
-        const auto candidate = (base / uri).lexically_normal();
-        const auto relative = candidate.lexically_relative(base).generic_string();
-        if (relative.empty() || relative == ".." || relative.rfind("../", 0) == 0) return {};
-        return candidate;
+    const bool namedMount = separator != std::string::npos;
+    const auto* root = &config_.projectRoot;
+    if (namedMount) {
+        const auto scheme = std::string_view(uri).substr(0, separator);
+        const auto mount = std::find_if(mounts_.begin(), mounts_.end(), [scheme](const auto& candidate) {
+            return candidate.virtualRoot == scheme;
+        });
+        if (mount == mounts_.end()) return {};
+        root = &mount->physicalRoot;
     }
-    const auto root = uri.substr(0, separator);
-    const auto relative = std::string(uri.substr(separator + 3));
-    for (const auto& mount : mounts_) {
-        if (mount.virtualRoot != root) continue;
-        const auto base = mount.physicalRoot.lexically_normal();
-        const auto candidate = (base / relative).lexically_normal();
-        const auto lexicalRelative = candidate.lexically_relative(base).generic_string();
-        if (lexicalRelative.empty() || lexicalRelative == ".." || lexicalRelative.rfind("../", 0) == 0) return {};
+    const auto contained = [](const std::filesystem::path& path, const std::filesystem::path& base) {
+        const auto relative = path.lexically_relative(base);
+        return !relative.empty() && *relative.begin() != "..";
+    };
+    try {
+        const auto base = root->lexically_normal();
+        const auto uriPath = std::string_view(uri).substr(namedMount ? separator + 3 : 0);
+        const auto candidate = (base / core::path_from_utf8(uriPath)).lexically_normal();
+        if (!contained(candidate, base)) return {};
         std::error_code error;
         const auto resolved = std::filesystem::weakly_canonical(candidate, error);
-        if (!error) {
-            const auto canonicalBase = std::filesystem::weakly_canonical(base, error);
-            if (!error) {
-                const auto canonicalRelative = resolved.lexically_relative(canonicalBase).generic_string();
-                if (canonicalRelative == ".." || canonicalRelative.rfind("../", 0) == 0) return {};
-                return resolved;
-            }
-        }
-        return candidate;
+        if (error) return {};
+        const auto canonicalBase = std::filesystem::weakly_canonical(base, error);
+        return !error && contained(resolved, canonicalBase) ? resolved : std::filesystem::path{};
+    } catch (const std::filesystem::filesystem_error&) {
+        return {};
     }
-    return {};
 }
 
 std::uint32_t AssetSystem::find_or_create_locked(const AssetKey& key) {
@@ -676,6 +760,10 @@ AssetFuture AssetSystem::request(AssetKey key, AssetLoadOptions options) {
         return unavailable.get_future().share();
     }
     const auto slot = find_or_create_locked(key);
+    return request_locked(slot, options);
+}
+
+AssetFuture AssetSystem::request_locked(std::uint32_t slot, AssetLoadOptions options) {
     auto& record = records_[slot];
     if (options.pin) ++record.pinCount;
     record.lastUse = ++accessCounter_;
@@ -840,7 +928,8 @@ void AssetSystem::add_lru_locked(std::uint32_t slot) {
 
 void AssetSystem::touch_lru_locked(std::uint32_t slot) {
     auto& record = records_[slot];
-    if (record.state != AssetState::Ready || record.pinCount != 0 || !record.data) return;
+    if ((record.state != AssetState::Ready && record.state != AssetState::Stale) ||
+        record.pinCount != 0 || !record.data) return;
     add_lru_locked(slot);
 }
 
@@ -866,6 +955,7 @@ void AssetSystem::worker_loop() {
 void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<AssetLoadResult>> promise,
                           std::uint64_t token) {
     AssetKey key;
+    std::uint64_t sourceRevision;
     {
         std::lock_guard lock(mutex_);
         if (slot >= records_.size() || records_[slot].loadToken != token) {
@@ -877,23 +967,45 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
             return;
         }
         key = records_[slot].key;
+        sourceRevision = sourceRevision_;
     }
 
-    const auto sourcePath = resolve_source(key.uri);
+    const auto mountedSource = find_source(key.uri);
+    const auto sourcePath = mountedSource ? std::filesystem::path{} : resolve_source(key.uri);
+    const auto relativeUri = mountedSource ? std::string_view(key.uri).substr(key.uri.find("://") + 3)
+                                           : std::string_view{};
+    std::filesystem::path importPath = sourcePath;
     std::vector<std::uint8_t> sourceBytes;
     std::string error;
     std::uint64_t sourceTimestamp = 0;
     std::uintmax_t sourceSize = 0;
-    if (sourcePath.empty()) {
+    if (mountedSource) {
+        invoke_asset_callback("reading mounted asset source failed", error, [&] {
+            auto content = mountedSource->read(relativeUri, MaxAssetBytes);
+            if (!content) {
+                error = content.error().describe();
+                return false;
+            }
+            if (content->size() > MaxAssetBytes) {
+                error = "mounted asset exceeds the size limit";
+                return false;
+            }
+            sourceBytes = std::move(content).value();
+            sourceSize = sourceBytes.size();
+            importPath = core::path_from_utf8(relativeUri);
+            return true;
+        });
+    } else if (sourcePath.empty()) {
         error = "asset URI could not be resolved: " + key.uri;
     } else {
         std::error_code sourceError;
         sourceTimestamp = file_timestamp(sourcePath);
         sourceSize = std::filesystem::file_size(sourcePath, sourceError);
-        if (sourceError) error = "asset source could not be opened: " + sourcePath.string();
-        else if (static_cast<std::uint64_t>(sourceSize) > MaxAssetBytes) error = "asset source is too large: " + sourcePath.string();
+        if (sourceError) error = "asset source could not be opened: " + core::path_to_utf8(sourcePath);
+        else if (static_cast<std::uint64_t>(sourceSize) > MaxAssetBytes)
+            error = "asset source is too large: " + core::path_to_utf8(sourcePath);
     }
-    std::uint64_t sourceHash = 0;
+    std::uint64_t sourceHash = mountedSource && error.empty() ? hash_bytes(sourceBytes) : 0;
 
     std::shared_ptr<IAssetProcessor> processor;
     std::shared_ptr<IAssetLoader> loader;
@@ -902,23 +1014,28 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
     {
         std::lock_guard lock(mutex_);
         const auto processorIt = processors_.find(key.type);
-        if (processorIt != processors_.end()) {
-            processor = processorIt->second;
-            processorVersion = processor->version();
-        }
+        if (processorIt != processors_.end()) processor = processorIt->second;
         const auto loaderIt = loaders_.find(key.type);
         if (loaderIt != loaders_.end()) loader = loaderIt->second;
         else if (const auto rawIt = loaders_.find("raw"); rawIt != loaders_.end()) loader = rawIt->second;
-        if (loader) loaderVersion = loader->version();
     }
-    const bool needCacheMetadata = config_.enableDiskCache;
+    const bool needCacheMetadata = config_.enableDiskCache && !mountedSource;
+    if (error.empty() && needCacheMetadata) {
+        invoke_asset_callback("asset cache version callback failed", error, [&] {
+            if (processor) processorVersion = processor->version();
+            if (loader) loaderVersion = loader->version();
+            return true;
+        });
+    }
     const auto processorHash = needCacheMetadata ? hash_string(processorVersion) : 0;
     const auto loaderHash = needCacheMetadata ? hash_string(loaderVersion) : 0;
     const auto cachePath = config_.cacheRoot / (std::to_string(make_id(key)) + ".wac");
     AssetArtifact artifact;
     bool cacheHit = false;
-    if (error.empty() && config_.enableDiskCache) {
-        std::ifstream cache(cachePath, std::ios::binary);
+    if (error.empty() && needCacheMetadata) {
+        std::ifstream cache(cachePath, std::ios::binary | std::ios::ate);
+        const auto cacheEnd = cache.tellg();
+        if (cache) cache.seekg(0);
         char magic[sizeof(CacheMagic)]{};
         std::uint32_t version = 0;
         std::string cachedUri;
@@ -950,26 +1067,34 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
             read_string(cache, metadataFormat) && read_string(cache, metadata) &&
             metadata.size() <= MaxAssetMetadataBytes &&
             cachedSourceTimestamp == sourceTimestamp && cachedSourceSize == sourceSize) {
-            bool sourceValid = true;
+            const auto remaining = cacheEnd - cache.tellg();
+            bool valid = remaining >= 0 && payloadSize <= artifact.payload.max_size() &&
+                         payloadSize <= static_cast<std::uint64_t>(remaining) &&
+                         dependencyCount <= (static_cast<std::uint64_t>(remaining) - payloadSize) /
+                                                MinCachedDependencyBytes;
             if (config_.verifyCacheByContentHash) {
-                sourceValid = read_file(sourcePath, sourceBytes) && hash_bytes(sourceBytes) == cachedSourceHash;
-                if (sourceValid) sourceHash = cachedSourceHash;
+                valid = valid && read_file(sourcePath, sourceBytes) && hash_bytes(sourceBytes) == cachedSourceHash;
             }
-            dependencies.reserve(dependencyCount);
-            for (std::uint32_t index = 0; index < dependencyCount; ++index) {
+            if (valid) dependencies.reserve(dependencyCount);
+            for (std::uint32_t index = 0; valid && index < dependencyCount; ++index) {
                 CachedDependency dependency;
                 std::uint8_t hard = 0;
                 if (!read_string(cache, dependency.dependency.key.uri) || !read_string(cache, dependency.dependency.key.type) ||
                     !read_value(cache, hard) || !read_value(cache, dependency.hash) ||
                     !read_value(cache, dependency.timestamp) || !read_value(cache, dependency.size)) {
-                    dependencies.clear();
+                    valid = false;
                     break;
                 }
                 dependency.dependency.hard = hard != 0;
                 dependencies.push_back(std::move(dependency));
             }
-            bool valid = sourceValid && cache && dependencies.size() == dependencyCount;
+            valid = valid && cacheEnd - cache.tellg() == static_cast<std::streamoff>(payloadSize);
             for (const auto& dependency : dependencies) {
+                if (!valid) break;
+                if (find_source(dependency.dependency.key.uri)) {
+                    valid = false;
+                    break;
+                }
                 const auto dependencyPath = resolve_source(dependency.dependency.key.uri);
                 std::error_code dependencyError;
                 const auto currentTimestamp = file_timestamp(dependencyPath);
@@ -987,20 +1112,26 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
                     valid = false;
                     break;
                 }
-                artifact.dependencies.push_back(dependency.dependency);
             }
             if (valid) {
-                artifact.payload.resize(static_cast<std::size_t>(payloadSize));
-                if (payloadSize != 0) cache.read(reinterpret_cast<char*>(artifact.payload.data()), static_cast<std::streamsize>(payloadSize));
-                cacheHit = cache.good() || cache.eof();
-                artifact.format = std::move(format);
-                artifact.metadataFormat = std::move(metadataFormat);
-                artifact.metadata = std::move(metadata);
-                sourceHash = cachedSourceHash;
+                std::vector<std::uint8_t> payload(static_cast<std::size_t>(payloadSize));
+                cacheHit = payload.empty() ||
+                           static_cast<bool>(cache.read(reinterpret_cast<char*>(payload.data()),
+                                                        static_cast<std::streamsize>(payload.size())));
+                if (cacheHit) {
+                    artifact.payload = std::move(payload);
+                    artifact.format = std::move(format);
+                    artifact.metadataFormat = std::move(metadataFormat);
+                    artifact.metadata = std::move(metadata);
+                    artifact.dependencies.reserve(dependencies.size());
+                    for (auto& dependency : dependencies)
+                        artifact.dependencies.push_back(std::move(dependency.dependency));
+                    sourceHash = cachedSourceHash;
+                }
             }
         }
     }
-    if (error.empty() && !cacheHit) {
+    if (error.empty() && !cacheHit && !mountedSource) {
         if (!read_file(sourcePath, sourceBytes, &error)) {
             // read_file provides the actionable source error.
         } else {
@@ -1015,7 +1146,15 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
         if (rawFastPath) {
             artifact.payload = std::move(sourceBytes);
             artifact.format = "raw";
-        } else if (!processor || !processor->process({key, sourcePath, sourceBytes}, artifact, error)) {
+        } else if (!processor || !invoke_asset_callback("asset processor threw", error, [&] {
+                       const AssetProcessContext context{key, importPath, sourceBytes};
+                       if (const auto* typed = dynamic_cast<const TypedSourceProcessor*>(processor.get())) {
+                           typed->describe(context, artifact);
+                           artifact.payload = std::move(sourceBytes);
+                           return true;
+                       }
+                       return processor->process(context, artifact, error);
+                   })) {
             if (error.empty()) error = "no processor registered for asset type: " + key.type;
         }
     }
@@ -1024,15 +1163,29 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
         for (auto& dependency : artifact.dependencies) dependency.key = canonicalize_key_locked(std::move(dependency.key));
     }
     std::vector<DependencyFingerprint> dependencyFingerprints;
+    bool writeCache = needCacheMetadata;
     if (error.empty()) {
         dependencyFingerprints.reserve(artifact.dependencies.size());
         for (const auto& dependency : artifact.dependencies) {
+            if (auto source = find_source(dependency.key.uri)) {
+                writeCache = false;
+                const auto relative = std::string_view(dependency.key.uri).substr(dependency.key.uri.find("://") + 3);
+                const bool exists = invoke_asset_callback("checking mounted asset dependency failed", error, [&] {
+                    return source->contains(relative);
+                });
+                if (!error.empty()) break;
+                if (dependency.hard && !exists) {
+                    error = "hard asset dependency could not be loaded: " + dependency.key.uri;
+                    break;
+                }
+                continue;
+            }
             const auto dependencyPath = resolve_source(dependency.key.uri);
             std::error_code dependencyError;
             const auto timestamp = file_timestamp(dependencyPath);
             const auto size = std::filesystem::file_size(dependencyPath, dependencyError);
             std::vector<std::uint8_t> dependencyBytes;
-            const bool needHash = config_.enableDiskCache;
+            const bool needHash = needCacheMetadata;
             bool exists = false;
             if (needHash) {
                 exists = read_file(dependencyPath, dependencyBytes);
@@ -1052,12 +1205,14 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
     AssetLoadResult result;
     result.id = make_id(key);
     if (error.empty()) {
-        if (!cacheHit && config_.enableDiskCache) {
+        if (!cacheHit && writeCache) {
             write_cache_atomically(cachePath, key, sourceHash, sourceTimestamp, sourceSize,
                                    processorHash, loaderHash, artifact, dependencyFingerprints);
         }
         AssetData loaded;
-        if (!loader || !loader->load({key, sourcePath, artifact}, loaded, error)) {
+        if (!loader || !invoke_asset_callback("asset loader threw", error, [&] {
+                return loader->load({key, importPath, artifact}, loaded, error);
+            })) {
             if (error.empty()) error = "no loader registered for asset type: " + key.type;
         } else {
             loaded.sourcePath = sourcePath;
@@ -1067,12 +1222,13 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
             bool committed = false;
             {
                 std::lock_guard lock(mutex_);
+                if (retry_source_change_locked(slot, token, sourceRevision)) return;
                 if (slot < records_.size() && records_[slot].loadToken == token) {
                     auto& record = records_[slot];
                     const auto event = record.data ? AssetEventType::Reloaded : AssetEventType::Loaded;
                     if (record.data) stats_.memoryBytes -= record.data->size();
                     remove_lru_locked(slot);
-                    record.generation = record.generation == 0 ? 1 : record.generation + 1;
+                    record.generation = ++generationCounter_;
                     data->generation = record.generation;
                     record.data = std::move(data);
                     record.sourcePath = sourcePath;
@@ -1080,12 +1236,14 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
                     record.sourceTimestamp = sourceTimestamp;
                     record.sourceSize = sourceSize;
                     record.lastError.clear();
+                    record.servingPrevious = false;
                     transition_state_locked(record, AssetState::Ready);
                     record.lastUse = ++accessCounter_;
                     stats_.memoryBytes += record.data->size();
                     if (record.pinCount == 0) add_lru_locked(slot);
                     if (cacheHit) ++stats_.cacheHits; else ++stats_.cacheMisses;
                     record.pendingPromise.reset();
+                    record.future = {};
                     update_dependency_graph_locked(slot, artifact.dependencies);
                     result = make_result_locked(records_[slot]);
                     queue_event_locked(slot, event);
@@ -1101,8 +1259,10 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
     }
     if (!error.empty()) {
         std::lock_guard lock(mutex_);
+        if (retry_source_change_locked(slot, token, sourceRevision)) return;
         if (slot < records_.size() && records_[slot].loadToken == token) {
             auto& record = records_[slot];
+            record.servingPrevious = false;
             transition_state_locked(record, record.data ? AssetState::Ready : AssetState::Failed);
             record.sourcePath = sourcePath;
             record.lastError = error;
@@ -1112,6 +1272,7 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
             result.handle = {record.id, record.generation, record.key, slot};
             ++stats_.failed;
             record.pendingPromise.reset();
+            record.future = {};
             if (record.data && record.pinCount == 0) add_lru_locked(slot);
             queue_event_locked(slot, AssetEventType::Failed);
         } else {
@@ -1120,6 +1281,18 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
         }
     }
     promise->set_value(std::move(result));
+}
+
+bool AssetSystem::retry_source_change_locked(std::uint32_t slot, std::uint64_t token, std::uint64_t revision) {
+    if (revision == sourceRevision_ || stopping_ || slot >= records_.size()) return false;
+    auto& record = records_[slot];
+    if (record.loadToken != token) return false;
+    // This job may have discovered a cross-mount dependency only after the
+    // switch. Retry against the new snapshot using the original future.
+    transition_state_locked(record, AssetState::Queued);
+    jobs_.push({slot, token, record.queuedPriority, ++jobSerial_, ++record.queueRevision, record.pendingPromise});
+    workAvailable_.notify_one();
+    return true;
 }
 
 void AssetSystem::invalidate_locked(std::uint32_t root, bool includeDependents,
@@ -1133,14 +1306,16 @@ void AssetSystem::invalidate_locked(std::uint32_t root, bool includeDependents,
         records_[slot].visitEpoch = epoch;
         auto& record = records_[slot];
         if (record.state != AssetState::Stale) {
+            record.servingPrevious = false;
             if (record.state == AssetState::Queued && record.pendingPromise) {
                 record.pendingPromise->set_value({record.id, AssetState::Failed, {}, "asset load invalidated",
                                                   {record.id, record.generation, record.key, slot}});
-                record.pendingPromise.reset();
             }
+            record.pendingPromise.reset();
+            record.future = {};
             transition_state_locked(record, AssetState::Stale);
             ++record.loadToken;
-            remove_lru_locked(slot);
+            if (!record.inLru) touch_lru_locked(slot);
             output.emplace_back(slot, slot == root ? AssetEventType::Invalidated : AssetEventType::DependencyInvalidated);
         }
         if (!includeDependents) continue;
@@ -1261,14 +1436,15 @@ void AssetSystem::trim() {
     while (stats_.memoryBytes > config_.memoryBudgetBytes && lruTail_ != InvalidSlot) {
         const auto slot = static_cast<std::uint32_t>(lruTail_);
         auto& record = records_[slot];
-        if (!record.data || record.pinCount != 0 || record.state != AssetState::Ready) {
+        if (!record.data || record.pinCount != 0 ||
+            (record.state != AssetState::Ready && record.state != AssetState::Stale)) {
             remove_lru_locked(slot);
             continue;
         }
         stats_.memoryBytes -= record.data->size();
         remove_lru_locked(slot);
         record.data.reset();
-        transition_state_locked(record, AssetState::Unloaded);
+        if (record.state == AssetState::Ready) transition_state_locked(record, AssetState::Unloaded);
         ++stats_.evictions;
         queue_event_locked(slot, AssetEventType::Evicted);
     }
@@ -1322,7 +1498,7 @@ bool AssetSystem::is_valid(const AssetHandle& handle) const {
     }
     const auto& record = records_[slot];
     return record.id == handle.id && record.key == handle.key && record.generation == handle.generation &&
-           record.state == AssetState::Ready && record.data != nullptr;
+           (record.state == AssetState::Ready || record.servingPrevious) && record.data != nullptr;
 }
 
 std::shared_ptr<const AssetData> AssetSystem::get(const AssetHandle& handle) const {
@@ -1336,7 +1512,7 @@ std::shared_ptr<const AssetData> AssetSystem::get(const AssetHandle& handle) con
     }
     const auto& record = records_[slot];
     if (record.id != handle.id || !(record.key == handle.key) || record.generation != handle.generation ||
-        record.state != AssetState::Ready) return {};
+        (record.state != AssetState::Ready && !record.servingPrevious)) return {};
     return record.data;
 }
 
@@ -1405,8 +1581,10 @@ std::vector<AssetManifestEntry> AssetSystem::scan_sources() const {
         if (!std::filesystem::exists(mount.physicalRoot, error)) continue;
         for (std::filesystem::recursive_directory_iterator iterator(mount.physicalRoot, error), end;
              iterator != end && !error; iterator.increment(error)) {
-            const auto relative = std::filesystem::relative(iterator->path(), mount.physicalRoot, error).generic_string();
+            const auto relativePath = std::filesystem::relative(iterator->path(), mount.physicalRoot, error);
             if (error) continue;
+            if (relativePath.empty() || *relativePath.begin() == "..") continue;
+            const auto relative = core::path_to_utf8(relativePath);
             if (is_editor_metadata_path(relative)) {
                 if (iterator->is_directory(error)) iterator.disable_recursion_pending();
                 continue;

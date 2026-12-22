@@ -22,6 +22,10 @@ Record（稳定 AssetId、当前 generation、状态）
 
 同一个 key 的并发请求共享同一个 future，避免重复 IO 和重复导入。processor 负责把源文件转换为平台无关 artifact，loader 负责把 artifact 变成运行时数据；GPU、音频、脚本等模块应分别注册自己的 processor/loader，而不是各自维护第二套文件缓存。
 
+Windows 发布流程可将这些源数据打成分块压缩资产包。`AssetSystem::mount_source()` 将只读包接入相同的异步请求、处理器和加载器。见 [Windows 游戏资产打包](../engine/docs/AssetPacks.md)。
+
+配置 `EngineConfig::assetUpdates` 后，Windows 游戏客户端可从 HTTPS 下载已签名的兼容资源包，并在运行中沿用原 URI 热重载。见 [Windows 在线更新与签名发布](../engine/docs/AssetPacks.md#windows-客户端在线更新)。
+
 ## 版本、热重载与失败策略
 
 - `AssetId` 对 key 稳定；每次成功发布都会递增 `AssetGeneration`。

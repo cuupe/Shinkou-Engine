@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace shinkou::editor {
@@ -425,7 +426,9 @@ EditorModelPreviewRenderState EditorModelPreviewRenderer::render(
     state.geometryRevision = snapshot.revision;
     state.projectionRevision = scene.projectionRevision;
 
-    if (!snapshot.valid() || !scene.valid()) {
+    if (!snapshot.valid() || !scene.valid() || scene.geometryRevision != snapshot.revision ||
+        (scene.transformedVertices && scene.transformedVertices->size() != snapshot.vertexCount) ||
+        (scene.transformedNormals && scene.transformedNormals->size() != snapshot.vertexCount)) {
         state.status = "GPU model preview unavailable: model geometry or camera state is invalid";
         return state;
     }
@@ -520,100 +523,95 @@ EditorModelPreviewRenderState EditorModelPreviewRenderer::render(
 
     if (snapshot.vertices->size() > kMaxPreviewVertices ||
         snapshot.indices->size() > kMaxPreviewIndices ||
-        snapshot.vertices->size() > std::numeric_limits<std::size_t>::max() / sizeof(math::Vec3) ||
+        snapshot.vertices->size() > std::numeric_limits<std::size_t>::max() / sizeof(PreviewVertex) ||
         snapshot.indices->size() >
             std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) {
         state.status = "GPU model preview rejected: geometry exceeds the bounded upload limit";
         return state;
     }
-    for (const auto &vertex : *snapshot.vertices) {
-        if (!finite_vec3(vertex)) {
-            state.status = "GPU model preview rejected: geometry contains non-finite vertices";
-            return state;
-        }
-    }
-    for (const auto index : *snapshot.indices) {
-        if (index >= snapshot.vertices->size()) {
-            state.status =
-                "GPU model preview rejected: index buffer references a vertex outside the snapshot";
-            return state;
+    const auto vertexBytes = snapshot.vertexCount * sizeof(PreviewVertex);
+    const auto indexBytes = snapshot.indices->size() * sizeof(std::uint32_t);
+    const bool createVertices =
+        !valid_buffer_description(renderer, vertexBuffer_, vertexBytes, true, false);
+    const bool createIndices =
+        !valid_buffer_description(renderer, indexBuffer_, indexBytes, false, true);
+    const bool geometryChanged = geometryRevision_ != snapshot.revision;
+    if (createIndices || geometryChanged) {
+        for (const auto index : *snapshot.indices) {
+            if (index >= snapshot.vertexCount) {
+                state.status = "GPU model preview rejected: index references an invalid vertex";
+                return state;
+            }
         }
     }
 
-    std::vector<PreviewVertex> previewVertices;
-    previewVertices.reserve(snapshot.vertices->size());
     const bool hasTextureCoordinates =
         snapshot.textureCoordinates &&
         snapshot.textureCoordinates->size() == snapshot.vertices->size();
-    const bool hasNormals =
-        snapshot.normals && snapshot.normals->size() == snapshot.vertices->size();
-    const auto &positions =
-        scene.transformedVertices && scene.transformedVertices->size() == snapshot.vertices->size()
-            ? *scene.transformedVertices
-            : *snapshot.vertices;
-    for (std::size_t index = 0; index < positions.size(); ++index) {
-        const auto &position = positions[index];
-        if (!finite_vec3(position)) {
-            state.status =
-                "GPU model preview rejected: animated vertices contain non-finite values";
-            return state;
+    const auto &normals = scene.transformedNormals ? scene.transformedNormals : snapshot.normals;
+    const bool hasNormals = normals && normals->size() == snapshot.vertexCount;
+    // A pose change never invalidates the index stream. Orbit, zoom and
+    // material changes do not require rebuilding either CPU upload buffer.
+    if (createVertices || geometryChanged || vertexAnimationRevision_ != scene.animationRevision) {
+        const auto &positions = scene.transformedVertices ? *scene.transformedVertices : *snapshot.vertices;
+        std::vector<std::uint8_t> vertexData(vertexBytes);
+        for (std::size_t index = 0; index < positions.size(); ++index) {
+            const auto &position = positions[index];
+            const auto &rest = (*snapshot.vertices)[index];
+            if (!finite_vec3(position) || !finite_vec3(rest)) {
+                state.status = "GPU model preview rejected: geometry contains non-finite vertices";
+                return state;
+            }
+            // Derive fallback UVs in bind space to prevent sliding during animation.
+            const auto coordinate = hasTextureCoordinates
+                ? (*snapshot.textureCoordinates)[index]
+                : math::Vec2{rest.x * 0.5f + 0.5f, rest.y * 0.5f + 0.5f};
+            if (!math::IsFinite(coordinate.x) || !math::IsFinite(coordinate.y)) {
+                state.status = "GPU model preview rejected: texture coordinates contain a non-finite value";
+                return state;
+            }
+            const auto normal = hasNormals ? (*normals)[index] : math::Vec3{0.0f, 0.0f, 1.0f};
+            const auto length2 = math::LengthSquared(normal);
+            if (!math::IsFinite(length2) || length2 <= math::Epsilon) {
+                state.status = "GPU model preview rejected: normals contain an invalid vector";
+                return state;
+            }
+            const PreviewVertex vertex{position, coordinate, normal * (1.f / std::sqrt(length2))};
+            std::memcpy(vertexData.data() + index * sizeof(vertex), &vertex, sizeof(vertex));
         }
-        const auto fallback = math::Vec2{position.x * 0.5f + 0.5f, position.y * 0.5f + 0.5f};
-        const auto coordinate =
-            hasTextureCoordinates ? (*snapshot.textureCoordinates)[index] : fallback;
-        if (!math::IsFinite(coordinate.x) || !math::IsFinite(coordinate.y)) {
-            state.status =
-                "GPU model preview rejected: texture coordinates contain a non-finite value";
-            return state;
-        }
-        const auto normal = hasNormals ? (*snapshot.normals)[index] : math::Vec3{0.0f, 0.0f, 1.0f};
-        if (!math::IsFinite(normal.x) || !math::IsFinite(normal.y) || !math::IsFinite(normal.z) ||
-            math::LengthSquared(normal) <= math::Epsilon) {
-            state.status = "GPU model preview rejected: normals contain an invalid vector";
-            return state;
-        }
-        previewVertices.push_back({position, coordinate, math::Normalize(normal)});
-    }
-    const auto vertexBytes = previewVertices.size() * sizeof(PreviewVertex);
-    const auto indexBytes = snapshot.indices->size() * sizeof(std::uint32_t);
-    const auto vertexData = copy_bytes(previewVertices.data(), vertexBytes);
-    const auto indexData = copy_bytes(snapshot.indices->data(), indexBytes);
-    if (!valid_buffer_description(renderer, vertexBuffer_, vertexBytes, true, false)) {
-        if (vertexBuffer_)
-            renderer.destroy_resource(vertexBuffer_);
-        render::BufferDesc description;
-        description.size = vertexBytes;
-        description.stride = sizeof(PreviewVertex);
-        description.vertexBuffer = true;
-        description.initialData = vertexData;
-        vertexBuffer_ = renderer.create_buffer(description);
-        vertexBytes_ = vertexBuffer_ ? vertexBytes : 0;
-        geometryRevision_ = 0;
-        vertexAnimationRevision_ = 0;
-    } else if (geometryRevision_ != snapshot.revision ||
-               vertexAnimationRevision_ != scene.animationRevision) {
-        if (!renderer.update_buffer({vertexBuffer_, 0, vertexData})) {
+        if (createVertices) {
+            if (vertexBuffer_)
+                renderer.destroy_resource(vertexBuffer_);
+            render::BufferDesc description;
+            description.size = vertexBytes;
+            description.stride = sizeof(PreviewVertex);
+            description.vertexBuffer = true;
+            description.initialData = std::move(vertexData);
+            vertexBuffer_ = renderer.create_buffer(description);
+            vertexBytes_ = vertexBuffer_ ? vertexBytes : 0;
+        } else if (!renderer.update_buffer({vertexBuffer_, 0, std::move(vertexData)})) {
             state.status = "GPU model preview upload failed for vertices: " + renderer.last_error();
             return state;
         }
+        geometryRevision_ = 0; // Re-validate both streams if index upload subsequently fails.
     }
     if (!vertexBuffer_) {
         state.status = "GPU model preview upload failed for vertices: " + renderer.last_error();
         return state;
     }
-    if (!valid_buffer_description(renderer, indexBuffer_, indexBytes, false, true)) {
+    if (createIndices) {
         if (indexBuffer_)
             renderer.destroy_resource(indexBuffer_);
         render::BufferDesc description;
         description.size = indexBytes;
         description.stride = sizeof(std::uint32_t);
         description.indexBuffer = true;
-        description.initialData = indexData;
+        description.initialData = copy_bytes(snapshot.indices->data(), indexBytes);
         indexBuffer_ = renderer.create_buffer(description);
         indexBytes_ = indexBuffer_ ? indexBytes : 0;
         geometryRevision_ = 0;
-    } else if (geometryRevision_ != snapshot.revision) {
-        if (!renderer.update_buffer({indexBuffer_, 0, indexData})) {
+    } else if (geometryChanged) {
+        if (!renderer.update_buffer({indexBuffer_, 0, copy_bytes(snapshot.indices->data(), indexBytes)})) {
             state.status = "GPU model preview upload failed for indices: " + renderer.last_error();
             return state;
         }
@@ -628,7 +626,6 @@ EditorModelPreviewRenderState EditorModelPreviewRenderer::render(
     state.textureCoordinatesApplied = hasTextureCoordinates;
     state.normalsApplied = hasNormals;
 
-    const auto sceneFrame = make_scene_frame(snapshot, scene, viewport);
     const bool hasMaterial = snapshot.materials && materialIndex >= 0 &&
                              static_cast<std::size_t>(materialIndex) < snapshot.materials->size();
     const bool hasTextureSnapshot = textureSnapshot && textureSnapshot->valid() &&
@@ -644,23 +641,23 @@ EditorModelPreviewRenderState EditorModelPreviewRenderer::render(
     materialFrame.normalMapEnabled = useNormalTexture ? 1.0f : 0.0f;
     materialFrame.metallicRoughnessTextureEnabled = useMetallicRoughnessTexture ? 1.0f : 0.0f;
     const auto projectionKey = projection_key(snapshot, scene, viewport);
-    if (!valid_buffer_description(renderer, sceneBuffer_, sizeof(sceneFrame), false, false)) {
-        if (sceneBuffer_)
-            renderer.destroy_resource(sceneBuffer_);
-        render::BufferDesc description;
-        description.size = sizeof(sceneFrame);
-        description.uniformBuffer = true;
-        description.initialData = copy_bytes(&sceneFrame, sizeof(sceneFrame));
-        sceneBuffer_ = renderer.create_buffer(description);
-        projectionKey_ = 0;
-    }
-    if (!sceneBuffer_) {
-        state.status = "GPU model preview upload failed for camera frame: " + renderer.last_error();
-        return state;
-    }
-    if (projectionKey_ != projectionKey) {
-        if (!renderer.update_buffer(
-                {sceneBuffer_, 0, copy_bytes(&sceneFrame, sizeof(sceneFrame))})) {
+    const bool createScene =
+        !valid_buffer_description(renderer, sceneBuffer_, sizeof(PreviewSceneFrame), false, false);
+    if (createScene || projectionKey_ != projectionKey) {
+        const auto sceneFrame = make_scene_frame(snapshot, scene, viewport);
+        if (createScene) {
+            if (sceneBuffer_)
+                renderer.destroy_resource(sceneBuffer_);
+            render::BufferDesc description;
+            description.size = sizeof(sceneFrame);
+            description.uniformBuffer = true;
+            description.initialData = copy_bytes(&sceneFrame, sizeof(sceneFrame));
+            sceneBuffer_ = renderer.create_buffer(description);
+            if (!sceneBuffer_) {
+                state.status = "GPU model preview upload failed for camera frame: " + renderer.last_error();
+                return state;
+            }
+        } else if (!renderer.update_buffer({sceneBuffer_, 0, copy_bytes(&sceneFrame, sizeof(sceneFrame))})) {
             state.status =
                 "GPU model preview upload failed for camera frame: " + renderer.last_error();
             return state;

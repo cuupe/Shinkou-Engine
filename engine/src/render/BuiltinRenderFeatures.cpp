@@ -1,6 +1,10 @@
 #include "shinkou/render/BuiltinRenderFeatures.h"
+#include "../../shaders/third_party/smaa/AreaTex.h"
+#include "../../shaders/third_party/smaa/SearchTex.h"
 #include "BuiltinShaderSources.h"
+#include "backends/DxrLighting.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 
@@ -39,8 +43,11 @@ ShaderDesc image_shader(BackendApi api, ShaderStage stage, const char *define) {
         shader.sourceKind = ShaderSourceKind::SpirV;
     } else
         shader.source = std::string("#define SHINKOU_") + define + " 1\n" +
-                        std::string(stage == ShaderStage::Compute ? detail::histogramSource
-                                                                  : detail::postSource);
+                        std::string((std::string_view(define) == "FXAA" ||
+                                     std::string_view(define).substr(0, 5) == "SMAA_")
+                                        ? detail::aaSource
+                                    : stage == ShaderStage::Compute ? detail::histogramSource
+                                                                    : detail::postSource);
     return shader;
 }
 BufferDesc uniform(const ImageParameters &values) {
@@ -62,7 +69,8 @@ ShaderDesc builtin_fullscreen_vertex_shader(BackendApi api) {
     return image_shader(api, ShaderStage::Vertex, "VERTEX");
 }
 
-bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentationFormat) {
+bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentationFormat,
+                                       DisplayEncoding encoding, AntiAliasingSettings aa) {
     release(renderer);
     error_.clear();
     const auto own = [&](ResourceHandle handle) {
@@ -72,6 +80,8 @@ bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentat
             error_ = renderer.last_error();
         return handle;
     };
+    aa_ = aa;
+    auto layouts = std::make_shared<ProgramLayouts>();
     samplerDescription_.addressU = samplerDescription_.addressV = samplerDescription_.addressW =
         "clamp";
     sampler_ = own(renderer.create_sampler(samplerDescription_));
@@ -79,10 +89,10 @@ bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentat
     whiteDescription_.initialData = {255, 255, 255, 255};
     black_ = own(renderer.create_texture(blackDescription_));
     white_ = own(renderer.create_texture(whiteDescription_));
-    const auto vertex = own(renderer.create_shader(
+    const auto vertex = own(renderer.acquire_shader(
         image_shader(renderer.capabilities().api, ShaderStage::Vertex, "VERTEX")));
     const auto program = [&](const char *define, PipelineDesc &desc, bool mrt) {
-        const auto fragment = own(renderer.create_shader(
+        const auto fragment = own(renderer.acquire_shader(
             image_shader(renderer.capabilities().api, ShaderStage::Fragment, define)));
         desc.name = std::string("builtin_") + define;
         desc.vertexShader = vertex.id;
@@ -92,26 +102,69 @@ bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentat
         desc.cullMode = "none";
         if (mrt)
             desc.colorFormats = {"rgba16f", "rgba16f"};
-        return fragment ? own(renderer.create_pipeline(desc)) : ResourceHandle{};
+        return fragment ? own(renderer.acquire_pipeline(desc)) : ResourceHandle{};
     };
     if (!vertex || !sampler_ || !black_ || !white_) {
         release(renderer);
         return false;
     }
     for (std::size_t i = 0; i < pipelines_.size(); ++i) {
-        auto &desc = pipelineDescriptions_[i];
+        auto &desc = layouts->base[i];
         desc = {};
-        desc.colorFormat = i == 0 || i == 5 ? "rgba8" : "rgba16f";
+        desc.colorFormat = imageStages[i] == Stage::SSAO || (imageStages[i] == Stage::ToneMap &&
+                                                             encoding == DisplayEncoding::SDR)
+                               ? "rgba8"
+                               : "rgba16f";
         if (imageStages[i] == Stage::Present)
             desc.colorFormat = presentationFormat;
-        pipelines_[i] = program(imageDefines[i], desc, imageStages[i] == Stage::TAA);
+        const char *variant = imageDefines[i];
+        if (imageStages[i] == Stage::Present) {
+            if (aa.mode == AntiAliasing::FXAA)
+                variant = "FXAA";
+            if (aa.mode == AntiAliasing::SMAA)
+                variant = "SMAA_BLEND";
+        }
+        pipelines_[i] = program(variant, desc, imageStages[i] == Stage::TAA);
         if (!pipelines_[i]) {
             release(renderer);
             return false;
         }
     }
+    if (aa.mode == AntiAliasing::SMAA) {
+        for (unsigned i = 0; i < 2; ++i) {
+            auto &layout = layouts->lookup[i];
+            layout.width = i ? SEARCHTEX_WIDTH : AREATEX_WIDTH;
+            layout.height = i ? SEARCHTEX_HEIGHT : AREATEX_HEIGHT;
+            layout.initialData.resize(layout.width * layout.height * 4, 0);
+            for (unsigned j = 0; j < layout.width * layout.height; ++j) {
+                layout.initialData[j * 4] = i ? searchTexBytes[j] : areaTexBytes[j * 2];
+                if (!i)
+                    layout.initialData[j * 4 + 1] = areaTexBytes[j * 2 + 1];
+            }
+            lookup_[i] = own(renderer.create_texture(layout));
+            // Initial data belongs to the persistent resource, not every frame graph.
+            layout = texture_metadata(layout);
+            layouts->aa[i].colorFormat = "rgba8";
+            aaPipelines_[i] = program(i ? "SMAA_WEIGHTS" : "SMAA_EDGES", layouts->aa[i], false);
+            if (!aaPipelines_[i] || !lookup_[i]) {
+                release(renderer);
+                return false;
+            }
+        }
+    }
+    if (renderer.capabilities().supportsDlss || aa.mode == AntiAliasing::FSR ||
+        aa.mode == AntiAliasing::XeSS) {
+        motionPackDesc_ = layouts->base[6];
+        motionPackDesc_.colorFormat = "rg16f";
+        motionPackDesc_.name = "upscale_pack_motion";
+        motionPack_ = own(renderer.acquire_pipeline(motionPackDesc_));
+        if (!motionPack_) {
+            release(renderer);
+            return false;
+        }
+    }
     for (std::size_t i = 0; i < expandedPipelines_.size(); ++i) {
-        auto &desc = expandedDescriptions_[i];
+        auto &desc = layouts->expanded[i];
         desc = {};
         desc.colorFormat = "rgba16f";
         expandedPipelines_[i] = program(expandedDefines[i], desc, i == 3 || i == 5);
@@ -122,40 +175,305 @@ bool BuiltinRenderFeatures::initialize(Renderer &renderer, std::string presentat
     }
     if (renderer.capabilities().supportsCompute)
         for (std::size_t i = 0; i < histogramPipelines_.size(); ++i) {
-            auto &desc = histogramDescriptions_[i];
+            auto &desc = layouts->histogram[i];
             desc = {};
             desc.name = i == 0 ? "HISTOGRAM_CLEAR" : "HISTOGRAM_BUILD";
-            const auto compute = own(renderer.create_shader(image_shader(
+            const auto compute = own(renderer.acquire_shader(image_shader(
                 renderer.capabilities().api, ShaderStage::Compute, desc.name.c_str())));
             desc.computeShader = compute.id;
             desc.depthTest = desc.depthWrite = false;
             desc.depthFormat = "none";
             histogramPipelines_[i] =
-                compute ? own(renderer.create_pipeline(desc)) : ResourceHandle{};
+                compute ? own(renderer.acquire_pipeline(desc)) : ResourceHandle{};
             if (!histogramPipelines_[i]) {
                 release(renderer);
                 return false;
             }
         }
+    layouts_ = std::move(layouts);
     return true;
 }
 void BuiltinRenderFeatures::release(Renderer &renderer) {
+    layouts_.reset();
     for (const auto kind : {ResourceKind::Material, ResourceKind::Pipeline, ResourceKind::Texture2D,
                             ResourceKind::Sampler, ResourceKind::Shader})
         for (auto it = owned_.rbegin(); it != owned_.rend(); ++it)
             if (it->kind == kind)
-                renderer.destroy_resource(*it);
+                renderer.release_resource(*it);
     owned_.clear();
     pipelines_ = {};
     expandedPipelines_ = {};
     histogramPipelines_ = {};
-    sampler_ = black_ = white_ = {};
+    fogIntegral_ = fogResolve_ = rayComposite_ = sampler_ = black_ = white_ = motionPack_ = {};
+    aaPipelines_ = {};
+    lookup_ = {};
+}
+
+ResourceHandle BuiltinRenderFeatures::pack_motion(RenderGraph &graph, ResourceHandle motion,
+                                                  std::uint32_t width, std::uint32_t height) const {
+    // TAA needs Z/W for disocclusion. NGX accepts only RG velocity.
+    if (!motionPack_)
+        return {};
+    graph.import_resource(motionPack_, motionPackDesc_);
+    graph.import_resource(sampler_, samplerDescription_);
+    TextureDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.format = "rg16f";
+    desc.renderTarget = true;
+    const auto target = graph.create_texture(desc);
+    const auto material =
+        graph.create_material({"upscale_motion",
+                               motionPack_,
+                               {{"Source", motion, DescriptorType::Texture, 0},
+                                {"LinearClamp", sampler_, DescriptorType::Sampler, 1}},
+                               false});
+    const char *name = aa_.mode == AntiAliasing::FSR    ? "fsr/pack_motion"
+                       : aa_.mode == AntiAliasing::XeSS ? "xess/pack_motion"
+                                                        : "dlss/pack_motion";
+    graph.add_pass(name,
+                   {{target, ResourceUsage::ColorAttachment},
+                    {motion, ResourceUsage::ShaderRead},
+                    {motionPack_, ResourceUsage::ShaderRead},
+                    {material, ResourceUsage::ShaderRead},
+                    {sampler_, ResourceUsage::ShaderRead}},
+                   [material](auto &backend, const auto &) {
+                       backend.bind_material(material);
+                       backend.draw_sprite({});
+                   });
+    return target;
+}
+
+bool BuiltinRenderFeatures::install_fog(Renderer &renderer, RenderFeatureGraphDesc &frame,
+                                        const ForwardRenderer &forward, std::size_t lightCount,
+                                        bool halfResolution) {
+    if (!layouts_) return false;
+    auto program = [&](ResourceHandle &handle, ShaderDesc shader) {
+        const auto fragment = renderer.acquire_shader(shader);
+        if (!fragment) return false;
+        owned_.push_back(fragment);
+        auto desc = layouts_->base[1];
+        desc.name = shader.name;
+        desc.fragmentShader = fragment.id;
+        handle = renderer.acquire_pipeline(desc);
+        if (handle) owned_.push_back(handle);
+        return bool(handle);
+    };
+    const auto api = renderer.capabilities().api;
+    if (!fogIntegral_ && !program(fogIntegral_, builtin_fog_shader(api))) return false;
+    if (halfResolution && !fogResolve_ &&
+        !program(fogResolve_, image_shader(api, ShaderStage::Fragment, "FOG_RESOLVE"))) return false;
+
+    const auto integralDesc = std::get<PipelineDesc>(*renderer.resource_description(fogIntegral_));
+    PipelineDesc resolveDesc;
+    if (halfResolution)
+        resolveDesc = std::get<PipelineDesc>(*renderer.resource_description(fogResolve_));
+    const auto &view = frame.view;
+    ImageParameters values;
+    struct alignas(16) FogCamera {
+        math::Mat4 inverseVP;
+        math::Vec4 grid{};
+    } fogCamera{};
+    static_assert(sizeof(FogCamera) == 80);
+    fogCamera.grid.x = halfResolution ? 2.f : 1.f;
+    if (!math::Inverse(view.viewProjection, fogCamera.inverseVP) ||
+        (halfResolution && !math::Inverse(view.projectionMatrix, values.inverseProjection)))
+        return false;
+    values.viewport = {1.f/frame.width,1.f/frame.height,float(frame.width),float(frame.height)};
+    const auto eye = view.transform.position;
+    SceneFrameData camera;
+    camera.viewProjection = view.viewProjection;
+    camera.cameraPositionAndFlags[0] = eye.x;
+    camera.cameraPositionAndFlags[1] = eye.y;
+    camera.cameraPositionAndFlags[2] = eye.z;
+    camera.cameraPositionAndFlags[3] = 1;
+    camera.lightingParameters[0] = float(lightCount);
+    camera.lightingParameters[2] = view.fog.density;
+    camera.lightingParameters[3] = std::isfinite(view.fog.timeSeconds) ? view.fog.timeSeconds : 0.f;
+
+    RenderPipelineStage stage;
+    stage.name = halfResolution ? "fog_resolve" : "fog_full";
+    stage.inputs.push_back({"depth", "depth"});
+    frame.stages.insert(std::find_if(frame.stages.begin(),frame.stages.end(),
+                                    [](const auto &s) { return s.stage == Stage::SSAO; }),stage);
+    RenderFeatureGraphExecutor executor;
+    executor.stage = Stage::Custom;
+    executor.name = stage.name;
+    executor.prepare = [this, &forward, camera, fogCamera, halfResolution, values, integralDesc, resolveDesc,
+                        atlas = frame.shadowTarget](RenderGraph &graph,
+                                                 const RenderFeatureGraphStageDesc &contract) {
+        const auto constants = [&](const auto &v) {
+            BufferDesc buffer;
+            buffer.size = sizeof(v);
+            buffer.stride = 16;
+            buffer.uniformBuffer = true;
+            buffer.initialData.resize(sizeof(v));
+            std::memcpy(buffer.initialData.data(), &v, sizeof(v));
+            return graph.create_buffer(buffer);
+        };
+        const auto depth = contract.inputs.at(1).handle;
+        const auto lights = forward.light_buffer();
+        const auto scene = constants(camera);
+        const auto world = constants(fogCamera);
+        auto shadow = forward.shadow_frame(graph);
+        auto map = atlas;
+        if (!shadow || !map) {
+            shadow = constants(ShadowFrameData{});
+            graph.import_texture(white_,whiteDescription_);
+            map = white_;
+        }
+        graph.import_resource(sampler_,samplerDescription_);
+        graph.import_resource(fogIntegral_,integralDesc);
+        const auto source = contract.inputs.at(0).handle;
+        const auto material = graph.create_material(
+            {halfResolution ? "fog_integrate" : "fog_full", fogIntegral_,
+             {{"BaseColor", depth, DescriptorType::Texture, 0},
+              {"MaterialSampler", sampler_, DescriptorType::Sampler, 1},
+              {"SceneFrame", scene, DescriptorType::UniformBuffer, 2},
+              {"FogCamera", world, DescriptorType::UniformBuffer, 3},
+              {"lights", lights, DescriptorType::StructuredBuffer, 5},
+              {"FogColor", source, DescriptorType::Texture, 6},
+              {"ShadowFrame", shadow, DescriptorType::UniformBuffer, 13},
+              {"ShadowAtlas", map, DescriptorType::Texture, 14}}, false});
+        RenderFeatureGraphCommands result;
+        result.accesses = {{map, ResourceUsage::ShaderRead}, {lights, ResourceUsage::ShaderRead},
+                           {sampler_, ResourceUsage::ShaderRead}, {scene, ResourceUsage::UniformBuffer},
+                           {world, ResourceUsage::UniformBuffer}, {shadow, ResourceUsage::UniformBuffer},
+                           {fogIntegral_, ResourceUsage::ShaderRead}, {material, ResourceUsage::ShaderRead}};
+        if (!halfResolution) {
+            // The stage contract already declares the source, depth and output.
+            result.record = [material](auto &backend, const auto &) {
+                backend.bind_material(material);
+                backend.draw_sprite({});
+            };
+            return result;
+        }
+
+        graph.import_resource(fogResolve_, resolveDesc);
+        TextureDesc field;
+        field.width = (unsigned(values.viewport.z)+1)/2;
+        field.height = (unsigned(values.viewport.w)+1)/2;
+        field.format = "rgba16f";
+        field.renderTarget = field.hdr = true;
+        const auto grid = graph.create_texture(field);
+        result.accesses.push_back({grid, ResourceUsage::ColorAttachment});
+        result.accesses.push_back({depth, ResourceUsage::ShaderRead});
+        result.accesses.push_back({source, ResourceUsage::ShaderRead});
+        const auto index = graph.add_pass("fog_integrate", std::move(result.accesses), {},
+                                          RenderQueue::Graphics, false);
+        graph.set_command_recorder(index, [material](auto &cmd, const auto &) {
+            cmd.bind_material(material);
+            cmd.draw_sprite({});
+        });
+        const auto params = graph.create_buffer(uniform(values));
+        const auto resolve = graph.create_material(
+            {"fog_resolve",fogResolve_,
+             {{"Source",contract.inputs.at(0).handle,DescriptorType::Texture,0},
+              {"Depth",depth,DescriptorType::Texture,2},
+              {"Secondary",grid,DescriptorType::Texture,3},
+              {"Parameters",params,DescriptorType::UniformBuffer,4}},false});
+        result.expandedPasses.push_back(index);
+        result.accesses = {{params,ResourceUsage::UniformBuffer},{grid,ResourceUsage::ShaderRead},
+                           {fogResolve_,ResourceUsage::ShaderRead},{resolve,ResourceUsage::ShaderRead}};
+        result.record = [resolve](auto &backend,const auto &) {
+            backend.bind_material(resolve);
+            backend.draw_sprite({});
+        };
+        return result;
+    };
+    frame.executors.push_back(std::move(executor));
+    return true;
+}
+
+bool BuiltinRenderFeatures::install_ray_lighting(Renderer &renderer, RenderFeatureGraphDesc &frame,
+                                                 TextureDesc lighting, bool spatialFilter,
+                                                 std::shared_ptr<DxrLighting> transfer) {
+    if (!layouts_)
+        return false;
+    if (!rayComposite_) {
+        auto shader = renderer.acquire_shader(
+            image_shader(renderer.capabilities().api, ShaderStage::Fragment, "RAY_COMPOSITE"));
+        if (!shader)
+            return false;
+        owned_.push_back(shader);
+        rayCompositeDesc_ = layouts_->base[1];
+        rayCompositeDesc_.name = "builtin_ray_composite";
+        rayCompositeDesc_.fragmentShader = shader.id;
+        rayComposite_ = renderer.acquire_pipeline(rayCompositeDesc_);
+        if (!rayComposite_)
+            return false;
+        owned_.push_back(rayComposite_);
+    }
+    RenderPipelineStage stage;
+    stage.name = "ray_lighting";
+    stage.inputs.push_back({"depth", "depth"});
+    frame.stages.insert(std::find_if(frame.stages.begin(), frame.stages.end(),
+                                     [](const auto &s) { return s.stage == Stage::SSAO; }),
+                        stage);
+    ImageParameters values;
+    if (!math::Inverse(frame.view.projectionMatrix, values.inverseProjection))
+        return false;
+    const bool native = lighting.width==frame.width && lighting.height==frame.height;
+    values.settings = {float(lighting.width),float(lighting.height),spatialFilter ? 1.f : 0.f,
+                       native ? 1.f : 0.f};
+    RenderFeatureGraphExecutor executor;
+    executor.stage = Stage::Custom;
+    executor.name = stage.name;
+    executor.prepare = [this, values, data = std::move(lighting), transfer](
+                           RenderGraph &graph, const RenderFeatureGraphStageDesc &contract) {
+        graph.import_resource(rayComposite_, rayCompositeDesc_);
+        graph.import_resource(sampler_, samplerDescription_);
+        auto params = graph.create_buffer(uniform(values));
+        auto indirect = graph.create_texture(data);
+        // Explicit transfer dependency. Vulkan copies must be outside a render
+        // pass and both backends need a copy destination before shader reads.
+        const bool nativeCopy = transfer && transfer->native_transfer();
+        if (nativeCopy) {
+            graph.add_pass("ray_lighting_transfer", {{indirect, ResourceUsage::CopyDestination}},
+                           [transfer, indirect](IRenderBackend &backend, const auto &) {
+                               transfer->copy_to(backend, indirect);
+                           }, RenderQueue::Graphics, false);
+        }
+        auto material = graph.create_material(
+            {"ray_composite",
+             rayComposite_,
+             {{"Source", contract.inputs.at(0).handle, DescriptorType::Texture, 0},
+              {"LinearClamp", sampler_, DescriptorType::Sampler, 1},
+              {"Depth", contract.inputs.at(1).handle, DescriptorType::Texture, 2},
+              {"Secondary", indirect, DescriptorType::Texture, 3},
+              {"Parameters", params, DescriptorType::UniformBuffer, 4}},
+             false});
+        RenderFeatureGraphCommands commands;
+        commands.accesses = {{params, ResourceUsage::UniformBuffer},
+                             {indirect, ResourceUsage::ShaderRead},
+                             {rayComposite_, ResourceUsage::ShaderRead},
+                             {sampler_, ResourceUsage::ShaderRead},
+                             {material, ResourceUsage::ShaderRead}};
+        commands.record = [material, transfer = nativeCopy ? nullptr : transfer, indirect](auto &backend, const auto &) {
+            if (transfer)
+                transfer->copy_to(backend,indirect);
+            backend.bind_material(material);
+            backend.draw_sprite({});
+        };
+        return commands;
+    };
+    frame.executors.push_back(std::move(executor));
+    return true;
 }
 
 bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
-    if (!pipelines_[6])
+    if (!pipelines_[6] || !layouts_)
         return false;
     description.preferComputePostProcess = false;
+    ImageParameters frame;
+    frame.projection = description.view.projectionMatrix;
+    math::Mat4 inverseViewProjection;
+    const bool validCamera = math::Inverse(frame.projection, frame.inverseProjection) &&
+                             math::Inverse(description.view.viewProjection, inverseViewProjection);
+    if (validCamera)
+        frame.reprojection = math::Multiply(description.previousViewProjection, inverseViewProjection);
+    frame.temporal.x = description.deltaSeconds;
+    description.executors.reserve(description.executors.size() + pipelines_.size());
     for (std::size_t i = 0; i < pipelines_.size(); ++i) {
         if (std::any_of(description.executors.begin(), description.executors.end(),
                         [&](const auto &existing) {
@@ -165,17 +483,16 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
         RenderFeatureGraphExecutor executor;
         executor.stage = imageStages[i];
         executor.prepare = [stage = imageStages[i], basePipeline = pipelines_[i],
-                            baseDescription = pipelineDescriptions_[i], extra = expandedPipelines_,
-                            extraDescriptions = expandedDescriptions_, sampler = sampler_,
-                            samplerDescription = samplerDescription_,
-                            histograms = histogramPipelines_,
-                            histogramDescriptions = histogramDescriptions_, black = black_,
+                            layouts = layouts_, i, extra = expandedPipelines_, sampler = sampler_,
+                            samplerDescription = samplerDescription_, histograms = histogramPipelines_,
+                            black = black_,
                             blackDescription = blackDescription_, white = white_,
-                            whiteDescription = whiteDescription_, view = description.view,
-                            previous = description.previousViewProjection,
+                            whiteDescription = whiteDescription_, frame, validCamera,
                             historyValid = description.historyValid,
                             exposureValid = description.exposureHistoryValid,
-                            delta = description.deltaSeconds](
+                            display = description.display, encoding = description.encoding,
+                            jitter = description.jitterUV, aa = aa_, aaPrograms = aaPipelines_,
+                            tables = lookup_](
                                RenderGraph &graph, const RenderFeatureGraphStageDesc &contract) {
             RenderFeatureGraphCommands commands;
             if (contract.inputs.empty()) {
@@ -185,26 +502,24 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
             const auto &config = contract.postProcess;
             if (!validate_post_process_parameters(config, commands.error))
                 return commands;
-            graph.import_resource(sampler, samplerDescription);
-            graph.import_texture(black, blackDescription);
-            graph.import_texture(white, whiteDescription);
+            if (!graph.contains_resource(sampler))
+                graph.import_resource(sampler, samplerDescription);
+            if (!graph.contains_resource(black))
+                graph.import_texture(black, blackDescription);
+            if (!graph.contains_resource(white))
+                graph.import_texture(white, whiteDescription);
             auto pipeline = basePipeline;
-            auto pipelineDescription = baseDescription;
+            const auto *pipelineDescription = &layouts->base[i];
             auto source = contract.inputs.front().handle;
             auto sourceDesc = std::get<TextureDesc>(contract.inputs.front().description);
-            ImageParameters values;
+            auto values = frame;
             ResourceHandle histogram;
             values.viewport = {1.0f / sourceDesc.width, 1.0f / sourceDesc.height,
                                historyValid ? 1.0f : 0.0f, 0};
-            values.temporal.x = delta;
-            values.projection = view.projectionMatrix;
-            math::Mat4 inverseViewProjection;
-            if (!math::Inverse(view.projectionMatrix, values.inverseProjection) ||
-                !math::Inverse(view.viewProjection, inverseViewProjection)) {
+            if (!validCamera) {
                 commands.error = "image stage camera matrices are singular";
                 return commands;
             }
-            values.reprojection = math::Multiply(previous, inverseViewProjection);
             const auto input = [&](const char *name, ResourceHandle fallback) {
                 const auto found =
                     std::find_if(contract.inputs.begin(), contract.inputs.end(),
@@ -233,6 +548,7 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
             } else if (stage == Stage::TAA) {
                 const auto *configured = std::get_if<TaaStageParameters>(&config.parameters);
                 const auto p = configured ? *configured : TaaStageParameters{};
+                values.tuning = jitter;
                 values.settings = {p.feedback, p.sharpness, p.motionRejection, p.depthRejection};
             } else if (stage == Stage::MotionBlur) {
                 const auto *configured = std::get_if<MotionBlurStageParameters>(&config.parameters);
@@ -253,7 +569,7 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                 values.viewport.z = exposureValid ? 1.0f : 0.0f;
                 if (p.adaptationRate > 0) {
                     pipeline = extra[3];
-                    pipelineDescription = extraDescriptions[3];
+                    pipelineDescription = &layouts->expanded[3];
                 }
                 if (p.metering == ExposureMetering::Histogram) {
                     if (!histograms[0] || !histograms[1]) {
@@ -269,7 +585,7 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                     histogram = graph.create_buffer(bins);
                     const auto parameters = graph.create_buffer(uniform(values));
                     for (std::size_t step = 0; step < 2; ++step) {
-                        graph.import_resource(histograms[step], histogramDescriptions[step]);
+                        graph.import_resource(histograms[step], layouts->histogram[step]);
                         std::vector<DescriptorBinding> bindings{
                             {"HistogramOutput", histogram, DescriptorType::StorageBuffer, 0}};
                         std::vector<ResourceAccess> accesses{
@@ -300,23 +616,33 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                     }
                     const auto index = p.adaptationRate > 0 ? 5u : 4u;
                     pipeline = extra[index];
-                    pipelineDescription = extraDescriptions[index];
+                    pipelineDescription = &layouts->expanded[index];
                 }
-            } else if (stage == Stage::ToneMap)
-                values.settings.x = config.exposure;
-            else if (stage == Stage::Bloom) {
+            } else if (stage == Stage::ToneMap) {
+                if (aa.mode == AntiAliasing::SSAA) {
+                    const auto &target = std::get<TextureDesc>(contract.outputs.at(0).description);
+                    values.metering = {float(sourceDesc.width) / target.width,
+                                       float(sourceDesc.height) / target.height, 0, 0};
+                }
+                values.settings = {config.exposure, static_cast<float>(display.toneMapper),
+                                   display.contrast, display.saturation};
+                values.tuning = {static_cast<float>(encoding), display.paperWhiteNits,
+                                 display.peakNits, display.sharpness};
+            } else if (stage == Stage::Bloom) {
                 const auto *configured = std::get_if<BloomStageParameters>(&config.parameters);
                 const auto p = configured ? *configured : BloomStageParameters{};
                 values.settings = {p.threshold, p.knee, p.intensity,
                                    static_cast<float>(p.mipLevels)};
                 values.tuning.x = p.scatter;
                 std::vector<ResourceHandle> levels;
-                std::vector<TextureDesc> layouts;
+                std::vector<TextureDesc> bloomLayouts;
+                levels.reserve(p.mipLevels);
+                bloomLayouts.reserve(p.mipLevels);
                 const auto add_bloom_pass = [&](const std::string &name, ResourceHandle target,
                                                 ResourceHandle high, ResourceHandle low,
                                                 std::size_t program,
                                                 const TextureDesc &inputLayout) {
-                    graph.import_resource(extra[program], extraDescriptions[program]);
+                    graph.import_resource(extra[program], layouts->expanded[program]);
                     auto params = values;
                     params.viewport.x = 1.0f / inputLayout.width;
                     params.viewport.y = 1.0f / inputLayout.height;
@@ -364,18 +690,18 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                     add_bloom_pass(contract.name + "/down_" + std::to_string(level), target, high,
                                    {}, level == 0 ? 0 : 1, inputLayout);
                     levels.push_back(target);
-                    layouts.push_back(layout);
+                    bloomLayouts.push_back(layout);
                     high = target;
                     inputLayout = layout;
                     if (layout.width == 1 && layout.height == 1)
                         break;
                 }
                 for (std::size_t level = levels.size(); level > 1; --level) {
-                    const auto target = graph.create_texture(layouts[level - 2]);
+                    const auto target = graph.create_texture(bloomLayouts[level - 2]);
                     add_bloom_pass(contract.name + "/up_" + std::to_string(level - 2), target,
                                    levels[level - 2], high, 2, inputLayout);
                     high = target;
-                    inputLayout = layouts[level - 2];
+                    inputLayout = bloomLayouts[level - 2];
                 }
                 source = high;
                 sourceDesc = inputLayout;
@@ -390,9 +716,9 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                 }
                 const auto attachment = static_cast<unsigned>(output.usage) -
                                         static_cast<unsigned>(ResourceUsage::ColorAttachment);
-                const auto &formats = pipelineDescription.colorFormats;
+                const auto &formats = pipelineDescription->colorFormats;
                 const auto expected = attachment < formats.size() ? formats[attachment]
-                                                                  : pipelineDescription.colorFormat;
+                                                                  : pipelineDescription->colorFormat;
                 if (texture->format != expected ||
                     (stage == Stage::Exposure && (texture->width != 1 || texture->height != 1))) {
                     commands.error =
@@ -400,7 +726,7 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                     return commands;
                 }
             }
-            graph.import_resource(pipeline, pipelineDescription);
+            graph.import_resource(pipeline, *pipelineDescription);
             commands.accesses = {{pipeline, ResourceUsage::ShaderRead},
                                  {sampler, ResourceUsage::ShaderRead}};
             const auto declare = [&](ResourceHandle handle, ResourceUsage usage) {
@@ -440,7 +766,57 @@ bool BuiltinRenderFeatures::install(RenderFeatureGraphDesc &description) const {
                 texture("Exposure", input("exposure", white), 6);
                 texture("AmbientOcclusion", input("ssao", white), 7);
             }
-            if (stage != Stage::Present) {
+            if (stage == Stage::Present &&
+                (aa.mode == AntiAliasing::FXAA || aa.mode == AntiAliasing::SMAA)) {
+                values.settings = {aa.fxaaThreshold, aa.fxaaMinThreshold, aa.smaaThreshold, 0};
+                values.viewport.z = float(sourceDesc.width);
+                values.viewport.w = float(sourceDesc.height);
+                if (aa.mode == AntiAliasing::SMAA) {
+                    const auto params = graph.create_buffer(uniform(values));
+                    ResourceHandle previousImage = source;
+                    for (unsigned j = 0; j < 2; ++j) {
+                        graph.import_resource(aaPrograms[j], layouts->aa[j]);
+                        TextureDesc layout;
+                        layout.width = sourceDesc.width;
+                        layout.height = sourceDesc.height;
+                        layout.renderTarget = true;
+                        const auto target = graph.create_texture(layout);
+                        std::vector<DescriptorBinding> inputs{
+                            {"Source", previousImage, DescriptorType::Texture, 0},
+                            {"LinearClamp", sampler, DescriptorType::Sampler, 1},
+                            {"Parameters", params, DescriptorType::UniformBuffer, 4}};
+                        std::vector<ResourceAccess> reads{
+                            {target, ResourceUsage::ColorAttachment},
+                            {previousImage, ResourceUsage::ShaderRead},
+                            {sampler, ResourceUsage::ShaderRead},
+                            {params, ResourceUsage::UniformBuffer},
+                            {aaPrograms[j], ResourceUsage::ShaderRead}};
+                        if (j) {
+                            for (unsigned k = 0; k < 2; ++k) {
+                                graph.import_texture(tables[k], layouts->lookup[k]);
+                                inputs.push_back({k ? "Search" : "Area", tables[k],
+                                                  DescriptorType::Texture, 2 + k});
+                                reads.push_back({tables[k], ResourceUsage::ShaderRead});
+                            }
+                        }
+                        const auto name = contract.name + (j ? "/smaa_weights" : "/smaa_edges");
+                        const auto mat =
+                            graph.create_material({name, aaPrograms[j], std::move(inputs), false});
+                        reads.push_back({mat, ResourceUsage::ShaderRead});
+                        const auto index = graph.add_pass(name, std::move(reads), {},
+                                                          RenderQueue::Graphics, false);
+                        graph.set_command_recorder(index, [mat](auto &list, const auto &) {
+                            list.bind_material(mat);
+                            list.draw_sprite({});
+                        });
+                        commands.expandedPasses.push_back(index);
+                        previousImage = target;
+                    }
+                    texture("Weights", previousImage, 2);
+                }
+            }
+            if (stage != Stage::Present || aa.mode == AntiAliasing::FXAA ||
+                aa.mode == AntiAliasing::SMAA) {
                 const auto buffer = graph.create_buffer(uniform(values));
                 bindings.push_back({"Parameters", buffer, DescriptorType::UniformBuffer, 4});
                 commands.accesses.push_back({buffer, ResourceUsage::UniformBuffer});
@@ -483,9 +859,9 @@ bool TemporalRenderHistory::resize(Renderer &renderer, std::uint32_t width, std:
     const auto second = renderer.create_texture(description);
     if (!first || !second) {
         if (first)
-            renderer.destroy_resource(first);
+            renderer.release_resource(first);
         if (second)
-            renderer.destroy_resource(second);
+            renderer.release_resource(second);
         return false;
     }
     release(renderer);
@@ -496,7 +872,7 @@ bool TemporalRenderHistory::resize(Renderer &renderer, std::uint32_t width, std:
 void TemporalRenderHistory::release(Renderer &renderer) {
     for (const auto texture : textures_)
         if (texture)
-            renderer.destroy_resource(texture);
+            renderer.release_resource(texture);
     textures_ = {};
     valid_ = false;
     readIndex_ = 0;

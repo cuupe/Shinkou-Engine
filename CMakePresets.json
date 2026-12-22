@@ -68,6 +68,30 @@
         "SHINKOU_ENABLE_CSHARP": "OFF",
         "SHINKOU_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "linux-vulkan",
+      "displayName": "Linux Vulkan runtime",
+      "inherits": "linux-debug",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "SHINKOU_BUILD_SAMPLE": "ON",
+        "SHINKOU_ENABLE_SDL3_INPUT": "ON",
+        "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+        "SHINKOU_REQUIRE_VULKAN_RUNTIME": "ON"
+      }
+    },
+    {
+      "name": "macos-vulkan",
+      "displayName": "macOS Vulkan runtime",
+      "inherits": "macos-debug",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "SHINKOU_BUILD_SAMPLE": "ON",
+        "SHINKOU_ENABLE_SDL3_INPUT": "ON",
+        "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+        "SHINKOU_REQUIRE_VULKAN_RUNTIME": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -87,6 +111,56 @@
     {
       "name": "macos-debug",
       "configurePreset": "macos-debug"
+    },
+    {
+      "name": "linux-vulkan",
+      "configurePreset": "linux-vulkan",
+      "targets": [
+        "shinkou_engine_sample",
+        "shinkou_render_pipeline_execution_tests",
+        "shinkou_environment_exposure_tests"
+      ]
+    },
+    {
+      "name": "macos-vulkan",
+      "configurePreset": "macos-vulkan",
+      "targets": [
+        "shinkou_engine_sample",
+        "shinkou_render_pipeline_execution_tests",
+        "shinkou_environment_exposure_tests"
+      ]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-vulkan",
+      "configurePreset": "linux-vulkan",
+      "filter": {
+        "include": {
+          "name": "^shinkou_(render_pipeline|environment_exposure)_vulkan_tests$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "macos-vulkan",
+      "configurePreset": "macos-vulkan",
+      "filter": {
+        "include": {
+          "name": "^shinkou_(render_pipeline|environment_exposure)_vulkan_tests$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
     }
   ]
 }

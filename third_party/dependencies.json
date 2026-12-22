@@ -39,10 +39,10 @@
       ]
     },
     "miniz": {
-      "version": "3.1.1",
-      "revision": "d10b03cc73475af673df40f06e5cefd1d5f940d9",
-      "url": "https://codeload.github.com/richgel999/miniz/zip/d10b03cc73475af673df40f06e5cefd1d5f940d9",
-      "sha256": "cb32a09ac06d85c3547556924f78834b82795233a4ad94bf80635cbe527e984f",
+      "version": "3.1.2",
+      "revision": "77d0dce8627735138c51770d1799a1ef48f2117d",
+      "url": "https://codeload.github.com/richgel999/miniz/zip/77d0dce8627735138c51770d1799a1ef48f2117d",
+      "sha256": "dafc25ba2b722970ca9b41f8103bf04a61d23dcc7a082905138946a318ff0bfb",
       "licenses": [
         "LICENSE"
       ]
@@ -55,6 +55,13 @@
       "licenses": [
         "LICENSE.md"
       ]
+    },
+    "lz4": {
+      "version": "1.11.1",
+      "revision": "aa4647fad575d01a874aaaadcdbe8e6a40e072f5",
+      "url": "https://codeload.github.com/lz4/lz4/zip/aa4647fad575d01a874aaaadcdbe8e6a40e072f5",
+      "sha256": "4bba8fcd3d0f069fed985c52f0dd54714ebba6661358f13fd746e3aed70dde74",
+      "licenses": ["lib/LICENSE"]
     },
     "imgui": {
       "version": "1.91.9b-docking",

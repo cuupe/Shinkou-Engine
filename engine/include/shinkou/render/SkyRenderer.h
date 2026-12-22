@@ -24,7 +24,7 @@ class SkyRenderer {
     std::string error_;
 
   public:
-    bool initialize(Renderer &renderer, std::string colorFormat = "rgba16f");
+    bool initialize(Renderer &renderer, std::string colorFormat = "rgba16f", unsigned samples = 1);
     bool record(Renderer &renderer, RenderGraph &graph, const RenderView &view,
                 const SkySettings &settings, ResourceHandle color, ResourceHandle depth);
     void release(Renderer &renderer);

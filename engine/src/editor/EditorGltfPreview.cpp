@@ -14,6 +14,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,9 @@ constexpr std::size_t kMaxWireSegments = 8192;
 constexpr std::size_t kMaxBufferBytes = 128u * 1024u * 1024u;
 constexpr std::size_t kMaxModelMetadataEntries = 4096;
 constexpr std::size_t kMaxAnimationKeys = 65536;
+// Many channels can share the same source accessors. Bound decoded tracks,
+// keys and tangents independently of the glTF buffer byte limit.
+constexpr std::size_t kMaxAnimationBytes = 64u * 1024u * 1024u;
 constexpr float kMaxAnimationDuration = 3600.0f;
 constexpr std::size_t kMaxImageArtifactBytes = 32u * 1024u * 1024u;
 constexpr std::size_t kMaxImageArtifactTotalBytes = 64u * 1024u * 1024u;
@@ -50,6 +54,7 @@ struct AccessorDesc {
     std::size_t count{0};
     std::uint32_t componentType{0};
     std::string type;
+    bool normalized{false};
 };
 
 struct Geometry {
@@ -550,6 +555,12 @@ bool parse_accessor(const JsonValue &value, AccessorDesc &output, std::string &e
         error = "glTF accessor is missing a supported descriptor";
         return false;
     }
+    if (const auto *normalized = member(value, "normalized")) {
+        if (!boolean_value(normalized, output.normalized)) {
+            error = "glTF accessor normalized flag is invalid";
+            return false;
+        }
+    }
     if (const auto *offset = member(value, "byteOffset")) {
         if (!number_to_size(offset, kMaxBufferBytes, output.byteOffset)) {
             error = "glTF accessor byteOffset is invalid";
@@ -585,8 +596,8 @@ bool read_position_accessor(const AccessorDesc &accessor, const BufferViewDesc &
                             const std::vector<std::vector<std::uint8_t>> &buffers,
                             const std::atomic_bool *cancel, std::vector<math::Vec3> &output,
                             std::string &error) {
-    if (accessor.type != "VEC3" || accessor.componentType != 5126u || accessor.count == 0 ||
-        accessor.count > kMaxVertices || view.buffer >= buffers.size()) {
+    if (accessor.type != "VEC3" || accessor.componentType != 5126u || accessor.normalized ||
+        accessor.count == 0 || accessor.count > kMaxVertices || view.buffer >= buffers.size()) {
         error = "glTF POSITION accessor is not a float VEC3";
         return false;
     }
@@ -609,7 +620,11 @@ bool read_position_accessor(const AccessorDesc &accessor, const BufferViewDesc &
         error = "glTF POSITION accessor exceeds its bufferView";
         return false;
     }
-    output.reserve(output.size() + accessor.count);
+    // Repeated small mesh instances append to the same flattened buffer.
+    // Preserve geometric growth instead of reallocating for each primitive.
+    if (output.size() + accessor.count > output.capacity())
+        output.reserve(std::max(output.size() + accessor.count,
+                                std::min(kMaxVertices, output.capacity() * 2)));
     for (std::size_t index = 0; index < accessor.count; ++index) {
         if (cancel && cancel->load(std::memory_order_relaxed)) {
             error = "model preview cancelled";
@@ -792,20 +807,153 @@ bool read_index_accessor(const AccessorDesc &accessor, const BufferViewDesc &vie
     return true;
 }
 
+float read_animation_component(const std::uint8_t *bytes, std::uint32_t type) noexcept {
+    if (type == 5126u)
+        return read_f32_le(bytes);
+    // Decode signed BYTE/SHORT explicitly, including their asymmetric minimum.
+    const bool wide = type == 5122u || type == 5123u;
+    const std::int32_t raw =
+        bytes[0] | (wide ? static_cast<std::int32_t>(bytes[1]) << 8 : 0);
+    const std::int32_t sign = wide ? 32768 : 128;
+    if (type == 5121u || type == 5123u)
+        return static_cast<float>(raw) / static_cast<float>(2 * sign - 1);
+    const auto value = raw >= sign ? raw - 2 * sign : raw;
+    return std::max(-1.0f, static_cast<float>(value) / static_cast<float>(sign - 1));
+}
+
+struct JointRange {
+    std::size_t first{}, count{};
+};
+
+struct MeshInstance {
+    std::size_t mesh{};
+    animation::BoneIndex bone{animation::InvalidBone};
+    JointRange skin{}, morph{};
+};
+
+struct SkinReader {
+    const std::vector<AccessorDesc> &accessors;
+    const std::vector<BufferViewDesc> &views;
+    const std::vector<std::vector<std::uint8_t>> &buffers;
+    const std::atomic_bool *cancel;
+
+    const AccessorDesc *lookup(const JsonValue *index) const {
+        std::size_t i;
+        return !accessors.empty() && number_to_size(index, accessors.size() - 1, i)
+                   ? &accessors[i] : nullptr;
+    }
+
+    const std::uint8_t *data(const AccessorDesc &a, std::size_t bytes, std::size_t &stride) const {
+        const auto &view = views[a.bufferView];
+        stride = view.byteStride ? view.byteStride : bytes;
+        std::size_t span = 0;
+        if (!a.count || stride < bytes || !safe_mul(a.count - 1, stride, span) ||
+            !safe_add(span, bytes, span) || !in_range(a.byteOffset, span, view.byteLength))
+            return nullptr;
+        // Each complete view was range-checked against its buffer when parsing the table.
+        return buffers[view.buffer].data() + view.byteOffset + a.byteOffset;
+    }
+
+    bool read_joints(const JsonValue &skin, const std::vector<EditorModelNodePreview> &nodes,
+                     std::vector<animation::SkinJoint> &output, JointRange &range) const {
+        const auto *list = member(skin, "joints");
+        if (nodes.empty() || !list || list->kind() != JsonValue::Kind::Array ||
+            list->array_items().empty() || list->array_items().size() > nodes.size() ||
+            output.size() + list->array_items().size() > animation::InvalidBone)
+            return false;
+        range = {output.size(), list->array_items().size()};
+        const std::uint8_t *matrices = nullptr;
+        std::size_t stride = 0;
+        if (const auto *index = member(skin, "inverseBindMatrices")) {
+            const auto *a = lookup(index);
+            if (!a || a->type != "MAT4" || a->componentType != 5126u || a->normalized ||
+                a->count < range.count || !(matrices = data(*a, 64, stride)))
+                return false;
+        }
+        std::vector<bool> used(nodes.size());
+        for (std::size_t i = 0; i < range.count; ++i) {
+            std::size_t node;
+            if (!number_to_size(&list->array_items()[i], nodes.size() - 1, node) || used[node])
+                return false;
+            used[node] = true;
+            animation::SkinJoint joint;
+            joint.bone = nodes[node].bone;
+            if (matrices) {
+                for (std::size_t k = 0; k < 16; ++k) {
+                    const float v = read_f32_le(matrices + i * stride + k * 4);
+                    // Basis conversion S * inverseBind * S, S = diag(1, 1, -1, 1).
+                    joint.inverseBind.m[k] = ((k % 4 == 2) != (k / 4 == 2)) ? -v : v;
+                }
+            }
+            output.push_back(joint);
+        }
+        return true;
+    }
+
+    bool read_weights(const JsonValue &attributes, JointRange range, std::size_t offset,
+                      std::size_t count, std::vector<animation::SkinWeights> &output) const {
+        if (member(attributes, "JOINTS_2") || member(attributes, "WEIGHTS_2"))
+            return false;
+        for (std::size_t set = 0; set < 2; ++set) {
+            const auto *ji = member(attributes, set ? "JOINTS_1" : "JOINTS_0");
+            const auto *wi = member(attributes, set ? "WEIGHTS_1" : "WEIGHTS_0");
+            if (set && !ji && !wi)
+                break;
+            const auto *j = lookup(ji);
+            const auto *w = lookup(wi);
+            if (!j || !w || j->count != count || w->count != count || j->type != "VEC4" ||
+                w->type != "VEC4" || j->normalized ||
+                (j->componentType != 5121 && j->componentType != 5123) ||
+                !(w->componentType == 5126 ? !w->normalized :
+                  w->normalized && (w->componentType == 5121 || w->componentType == 5123)))
+                return false;
+            const auto jBytes = j->componentType == 5121 ? 1u : 2u;
+            const auto wBytes = w->componentType == 5126 ? 4u : w->componentType == 5121 ? 1u : 2u;
+            std::size_t jStride, wStride;
+            const auto *indices = data(*j, jBytes * 4, jStride);
+            const auto *weights = data(*w, wBytes * 4, wStride);
+            if (!indices || !weights)
+                return false;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (cancel && cancel->load(std::memory_order_relaxed))
+                    return false;
+                auto &v = output[offset + i];
+                for (std::size_t k = 0; k < 4; ++k) {
+                    const auto *p = indices + i * jStride + k * jBytes;
+                    const std::size_t index = p[0] | (jBytes == 2 ? p[1] << 8 : 0);
+                    if (index >= range.count)
+                        return false;
+                    v.joints[v.count] = static_cast<animation::BoneIndex>(range.first + index);
+                    v.weights[v.count++] = read_animation_component(
+                        weights + i * wStride + k * wBytes, w->componentType);
+                }
+            }
+        }
+        return true;
+    }
+};
+
 bool read_float_accessor(const AccessorDesc &accessor, const BufferViewDesc &view,
                          const std::vector<std::vector<std::uint8_t>> &buffers,
                          const std::atomic_bool *cancel, std::size_t components,
-                         std::vector<float> &output, std::string &error) {
-    if (accessor.componentType != 5126u || accessor.count == 0 ||
-        accessor.count > kMaxAnimationKeys || view.buffer >= buffers.size() ||
+                         std::vector<float> &output, std::string &error, bool weights = false) {
+    const auto elementLimit = weights ? kMaxVertices * 3 : components == 1u ? kMaxAnimationKeys
+                                                                            : 3u * kMaxAnimationKeys;
+    const auto type = accessor.componentType;
+    const bool floatData = type == 5126u && !accessor.normalized;
+    const bool packed =
+        (components == 4u || weights) && accessor.normalized && type >= 5120u && type <= 5123u;
+    if ((!floatData && !packed) || accessor.count == 0 ||
+        accessor.count > elementLimit || view.buffer >= buffers.size() ||
         (accessor.type == "SCALAR" && components != 1u) ||
         (accessor.type == "VEC3" && components != 3u) ||
         (accessor.type == "VEC4" && components != 4u) ||
         (accessor.type != "SCALAR" && accessor.type != "VEC3" && accessor.type != "VEC4")) {
-        error = "glTF animation accessor is not a supported float vector";
+        error = "glTF animation accessor has an unsupported component type or shape";
         return false;
     }
-    const std::size_t elementBytes = components * sizeof(float);
+    const std::size_t componentBytes = floatData ? sizeof(float) : (type <= 5121u ? 1u : 2u);
+    const std::size_t elementBytes = components * componentBytes;
     const auto stride = view.byteStride == 0 ? elementBytes : view.byteStride;
     if (stride < elementBytes) {
         error = "glTF animation byteStride is too small";
@@ -823,7 +971,7 @@ bool read_float_accessor(const AccessorDesc &accessor, const BufferViewDesc &vie
     }
     std::size_t outputCount = 0;
     if (!safe_mul(accessor.count, components, outputCount) ||
-        outputCount > kMaxAnimationKeys * 4u) {
+        outputCount > elementLimit * 4u) {
         error = "glTF animation accessor exceeds the preview key limit";
         return false;
     }
@@ -839,7 +987,8 @@ bool read_float_accessor(const AccessorDesc &accessor, const BufferViewDesc &vie
             return false;
         }
         for (std::size_t component = 0; component < components; ++component) {
-            const auto value = read_f32_le(buffer.data() + offset + component * sizeof(float));
+            const auto value =
+                read_animation_component(buffer.data() + offset + component * componentBytes, type);
             if (!std::isfinite(value)) {
                 error = "glTF animation accessor contains a non-finite value";
                 return false;
@@ -848,6 +997,62 @@ bool read_float_accessor(const AccessorDesc &accessor, const BufferViewDesc &vie
         }
     }
     return true;
+}
+
+template <class Key, class Convert>
+bool decode_animation_keys(const std::vector<float> &times, const std::vector<float> &values,
+                           animation::Interpolation mode, std::vector<Key> &keys,
+                           std::vector<animation::Tangents<typename Key::value_type>> &tangents,
+                           Convert convert, std::string &error) {
+    constexpr bool rotation = std::is_same_v<Key, animation::QuatKey>;
+    constexpr std::size_t components = rotation ? 4u : 3u;
+    const bool cubic = mode == animation::Interpolation::CubicSpline;
+    if (!keys.empty()) {
+        error = "glTF animation contains duplicate channels for one node and path";
+        return false;
+    }
+    keys.reserve(times.size());
+    if (cubic)
+        tangents.reserve(times.size());
+    for (std::size_t i = 0; i < times.size(); ++i) {
+        // Cubic output consists of [in tangent, value, out tangent] triples.
+        // Derivatives follow the same basis change, but must retain magnitude.
+        const auto *value = values.data() + (cubic ? 3u * i + 1u : i) * components;
+        auto converted = convert(value);
+        if constexpr (rotation) {
+            const auto norm2 = math::LengthSquared(converted);
+            if (!std::isfinite(norm2) || norm2 <= math::Epsilon * math::Epsilon) {
+                error = "glTF animation contains a degenerate rotation key";
+                return false;
+            }
+            converted = math::Normalize(converted);
+        }
+        keys.push_back({times[i], converted});
+        if (cubic)
+            tangents.push_back({convert(value - components), convert(value + components)});
+    }
+    return true;
+}
+
+bool decode_animation_channel(animation::BoneTrack &track, std::string_view path,
+                              animation::Interpolation mode, const std::vector<float> &times,
+                              const std::vector<float> &values, std::string &error) {
+    if (path == "rotation") {
+        track.rotationInterpolation = mode;
+        return decode_animation_keys(
+            times, values, mode, track.rotations, track.rotationTangents,
+            [](const float *v) { return math::Quat{-v[0], -v[1], v[2], v[3]}; }, error);
+    }
+    if (path == "translation") {
+        track.positionInterpolation = mode;
+        return decode_animation_keys(
+            times, values, mode, track.positions, track.positionTangents,
+            [](const float *v) { return math::Vec3{v[0], v[1], -v[2]}; }, error);
+    }
+    track.scaleInterpolation = mode;
+    return decode_animation_keys(
+        times, values, mode, track.scales, track.scaleTangents,
+        [](const float *v) { return math::Vec3{v[0], v[1], v[2]}; }, error);
 }
 
 bool parse_float_array(const JsonValue *value, std::size_t count, float minimum, float maximum,
@@ -1048,7 +1253,16 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
 
     std::vector<EditorModelNodePreview> nodeMetadata;
     std::vector<math::Transform> nodeBindPose;
-    std::vector<animation::BoneIndex> meshBones(meshesValue->array_items().size(), animation::InvalidBone);
+    // Keep the original mesh order (including unreferenced assets), appending
+    // additional instances in node order. Their skins and morph curves can differ.
+    std::vector<MeshInstance> instances(meshesValue->array_items().size());
+    std::vector<std::size_t> instanceCounts(instances.size(), 1);
+    std::vector<std::size_t> nodeInstances;
+    for (std::size_t i = 0; i < instances.size(); ++i)
+        instances[i].mesh = i;
+    std::vector<animation::SkinJoint> skinJoints;
+    std::vector<animation::SkinWeights> skinWeights;
+    const SkinReader skinReader{accessors, views, buffers, cancel};
     std::shared_ptr<animation::Skeleton> animationSkeleton;
     if (const auto *nodesValue = member(root, "nodes")) {
         if (nodesValue->kind() != JsonValue::Kind::Array ||
@@ -1143,23 +1357,24 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         std::vector<std::uint8_t> visitState(nodeMetadata.size(), 0);
         std::vector<std::size_t> order;
         order.reserve(nodeMetadata.size());
-        const auto visit = [&](auto &&self, std::size_t nodeIndex) -> bool {
-            if (visitState[nodeIndex] == 1u)
-                return false;
-            if (visitState[nodeIndex] == 2u)
-                return true;
-            visitState[nodeIndex] = 1u;
-            const auto parent = nodeMetadata[nodeIndex].parent;
-            if (parent >= 0 && !self(self, static_cast<std::size_t>(parent)))
-                return false;
-            visitState[nodeIndex] = 2u;
-            order.push_back(nodeIndex);
-            return true;
-        };
+        // Walk parent links iteratively, preserving node order without using the call stack.
         for (std::size_t index = 0; index < nodeMetadata.size(); ++index) {
-            if (!visit(visit, index))
-                return failed(path, generation, sourceStamp,
-                              "glTF node hierarchy contains a cycle");
+            if (visitState[index] == 2)
+                continue;
+            const auto first = order.size();
+            for (auto i = index; visitState[i] != 2;) {
+                if (visitState[i] == 1)
+                    return failed(path, generation, sourceStamp, "glTF node hierarchy contains a cycle");
+                visitState[i] = 1;
+                order.push_back(i);
+                const auto parent = nodeMetadata[i].parent;
+                if (parent < 0)
+                    break;
+                i = static_cast<std::size_t>(parent);
+            }
+            std::reverse(order.begin() + static_cast<std::ptrdiff_t>(first), order.end());
+            for (auto k = first; k < order.size(); ++k)
+                visitState[order[k]] = 2;
         }
         animationSkeleton = std::make_shared<animation::Skeleton>();
         std::vector<animation::BoneIndex> nodeBones(nodeMetadata.size(), animation::InvalidBone);
@@ -1178,10 +1393,44 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         if (!animationSkeleton->valid())
             return failed(path, generation, sourceStamp,
                           "glTF node hierarchy is not a valid preview skeleton");
-        for (const auto &node : nodeMetadata) {
-            if (node.mesh >= 0 && static_cast<std::size_t>(node.mesh) < meshBones.size() &&
-                meshBones[static_cast<std::size_t>(node.mesh)] == animation::InvalidBone)
-                meshBones[static_cast<std::size_t>(node.mesh)] = node.bone;
+        const auto *skins = member(root, "skins");
+        std::vector<JointRange> ranges;
+        if (skins) {
+            if (skins->kind() != JsonValue::Kind::Array ||
+                skins->array_items().size() > kMaxModelMetadataEntries)
+                return failed(path, generation, sourceStamp, "glTF skin table is invalid");
+            ranges.resize(skins->array_items().size());
+        }
+        nodeInstances.resize(nodeMetadata.size());
+        for (std::size_t i = 0; i < nodeMetadata.size(); ++i) {
+            const auto &node = nodeMetadata[i];
+            if (node.mesh < 0)
+                continue;
+            const auto mesh = static_cast<std::size_t>(node.mesh);
+            if (mesh >= instanceCounts.size())
+                return failed(path, generation, sourceStamp, "glTF node mesh index is invalid");
+            if (instances[mesh].bone == animation::InvalidBone) {
+                nodeInstances[i] = mesh;
+            } else {
+                if (instances.size() >= kMaxModelMetadataEntries)
+                    return failed(path, generation, sourceStamp,
+                                  "glTF mesh instances exceed the preview limit");
+                nodeInstances[i] = instances.size();
+                instances.push_back({mesh});
+                ++instanceCounts[mesh];
+            }
+            auto &instance = instances[nodeInstances[i]];
+            instance.bone = node.bone;
+            if (const auto *index = member(nodesValue->array_items()[i], "skin")) {
+                std::size_t skin;
+                if (ranges.empty() || !number_to_size(index, ranges.size() - 1, skin))
+                    return failed(path, generation, sourceStamp, "glTF skin index is invalid");
+                auto &range = ranges[skin];
+                if (!range.count && !skinReader.read_joints(skins->array_items()[skin],
+                                                             nodeMetadata, skinJoints, range))
+                    return failed(path, generation, sourceStamp, "glTF skin joint table is invalid");
+                instance.skin = range;
+            }
         }
     }
 
@@ -1254,6 +1503,43 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         }
     }
 
+    auto morphs = std::make_shared<EditorModelMorphs>();
+    std::size_t remainingAnimationBytes = kMaxAnimationBytes;
+    for (auto &instance : instances) {
+        const auto &source = meshesValue->array_items()[instance.mesh];
+        const auto *primitives = member(source, "primitives");
+        if (!primitives || primitives->kind() != JsonValue::Kind::Array || primitives->array_items().empty())
+            continue;
+        const auto *targets = member(primitives->array_items().front(), "targets");
+        if (!targets)
+            continue;
+        const auto first = morphs->defaultWeights.size();
+        if (targets->kind() != JsonValue::Kind::Array || targets->array_items().empty() ||
+            targets->array_items().size() > kMaxModelMetadataEntries - first)
+            return failed(path, generation, sourceStamp, "glTF morph table exceeds preview limit");
+        const auto count = targets->array_items().size();
+        instance.morph = {first, count};
+        morphs->defaultWeights.resize(first + count);
+        if (const auto *weights = member(source, "weights")) {
+            if (!parse_float_array(weights, count, -1e6f, 1e6f,
+                                   morphs->defaultWeights.data() + first, error, "mesh weights"))
+                return failed(path, generation, sourceStamp, error);
+        }
+    }
+    for (std::size_t i = 0; i < nodeMetadata.size(); ++i) {
+        const auto &node = nodeMetadata[i];
+        if (node.mesh < 0)
+            continue;
+        const auto range = instances[nodeInstances[i]].morph;
+        if (!range.count)
+            continue;
+        const auto *weights = member(member(root, "nodes")->array_items()[i], "weights");
+        if (weights && !parse_float_array(weights, range.count, -1e6f, 1e6f,
+                                          morphs->defaultWeights.data() + range.first, error,
+                                          "node weights"))
+            return failed(path, generation, sourceStamp, error);
+    }
+
     std::vector<EditorModelAnimationPreview> animationMetadata;
     if (const auto *animationsValue = member(root, "animations")) {
         if (animationsValue->kind() != JsonValue::Kind::Array ||
@@ -1261,6 +1547,8 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             return failed(path, generation, sourceStamp,
                           "glTF animation table exceeds the preview limit");
         animationMetadata.reserve(animationsValue->array_items().size());
+        std::size_t lastInputIndex = accessors.size();
+        std::vector<float> times, values;
         for (std::size_t index = 0; index < animationsValue->array_items().size(); ++index) {
             const auto &value = animationsValue->array_items()[index];
             const auto *samplers = member(value, "samplers");
@@ -1281,115 +1569,148 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             animation.channelCount = channels->array_items().size();
             bool fullySupported = !channels->array_items().empty() && animationSkeleton != nullptr;
             std::shared_ptr<animation::AnimationClip> clip;
-            if (animationSkeleton)
-                clip = std::make_shared<animation::AnimationClip>(animationSkeleton->bone_count());
-            if (clip)
-                clip->set_name(animation.name);
             for (const auto &channel : channels->array_items()) {
                 if (channel.kind() != JsonValue::Kind::Object)
                     return failed(path, generation, sourceStamp,
                                   "glTF animation channel is not an object");
                 std::size_t samplerIndex = 0;
-                if (!number_to_size(member(channel, "sampler"),
-                                    animation.samplerCount == 0 ? 0 : animation.samplerCount - 1u,
+                if (animation.samplerCount == 0 ||
+                    !number_to_size(member(channel, "sampler"), animation.samplerCount - 1u,
                                     samplerIndex))
                     return failed(path, generation, sourceStamp,
                                   "glTF animation channel sampler index is invalid");
                 const auto &sampler = samplers->array_items()[samplerIndex];
-                if (sampler.kind() != JsonValue::Kind::Object) {
+                if (!member(sampler, "input") || !member(sampler, "output")) {
+                    // Keep incomplete, metadata-only animation records readable.
                     fullySupported = false;
                     continue;
                 }
                 std::size_t inputIndex = 0;
                 std::size_t outputIndex = 0;
-                if (!number_to_size(member(sampler, "input"),
-                                    accessors.size() ? accessors.size() - 1u : 0, inputIndex) ||
-                    !number_to_size(member(sampler, "output"),
-                                    accessors.size() ? accessors.size() - 1u : 0, outputIndex)) {
-                    // Keep metadata-only animation records readable for older
-                    // fixtures and partially authored assets. They are not
-                    // exposed as CPU-playable clips without real accessors.
-                    fullySupported = false;
-                    continue;
-                }
+                if (accessors.empty() ||
+                    !number_to_size(member(sampler, "input"), accessors.size() - 1u, inputIndex) ||
+                    !number_to_size(member(sampler, "output"), accessors.size() - 1u, outputIndex))
+                    return failed(path, generation, sourceStamp,
+                                  "glTF animation accessor index is invalid");
                 std::string interpolation = "LINEAR";
                 if (!optional_string(sampler, "interpolation", interpolation, error))
                     return failed(path, generation, sourceStamp, error);
-                if (interpolation != "LINEAR")
+                auto mode = animation::Interpolation::Linear;
+                if (interpolation == "STEP")
+                    mode = animation::Interpolation::Step;
+                else if (interpolation == "CUBICSPLINE")
+                    mode = animation::Interpolation::CubicSpline;
+                else if (interpolation != "LINEAR") {
                     fullySupported = false;
+                    continue;
+                }
                 const auto *target = member(channel, "target");
                 std::size_t nodeIndex = 0;
                 std::string targetPath;
-                if (!target || target->kind() != JsonValue::Kind::Object ||
-                    !number_to_size(member(*target, "node"),
-                                    nodeMetadata.size() ? nodeMetadata.size() - 1u : 0,
-                                    nodeIndex) ||
+                if (!target || nodeMetadata.empty() || !animationSkeleton ||
+                    !number_to_size(member(*target, "node"), nodeMetadata.size() - 1u, nodeIndex) ||
+                    nodeMetadata[nodeIndex].bone == animation::InvalidBone ||
                     !string_value(member(*target, "path"), targetPath)) {
                     fullySupported = false;
                     continue;
                 }
-                if (targetPath != "translation" && targetPath != "rotation" &&
+                const bool weights = targetPath == "weights";
+                const auto &node = nodeMetadata[nodeIndex];
+                JointRange morphRange;
+                if (weights && node.mesh >= 0)
+                    morphRange = instances[nodeInstances[nodeIndex]].morph;
+                if (!morphRange.count && targetPath != "translation" && targetPath != "rotation" &&
                     targetPath != "scale") {
                     fullySupported = false;
                     continue;
                 }
-                std::vector<float> times;
-                if (!read_float_accessor(accessors[inputIndex],
-                                         views[accessors[inputIndex].bufferView], buffers, cancel,
-                                         1u, times, error))
-                    return failed(path, generation, sourceStamp, error);
-                if (times.empty() || times.size() > kMaxAnimationKeys) {
-                    fullySupported = false;
-                    continue;
-                }
-                for (std::size_t timeIndex = 0; timeIndex < times.size(); ++timeIndex) {
-                    if (times[timeIndex] < 0.0f || times[timeIndex] > kMaxAnimationDuration ||
-                        (timeIndex != 0 && times[timeIndex] < times[timeIndex - 1u])) {
+                const auto &input = accessors[inputIndex];
+                const auto &output = accessors[outputIndex];
+                const bool cubic = mode == animation::Interpolation::CubicSpline;
+                const bool rotation = targetPath == "rotation";
+                if (input.count < (cubic ? 2u : 1u) || input.count > kMaxAnimationKeys ||
+                    output.count != input.count * (cubic ? 3u : 1u) * (weights ? morphRange.count : 1))
+                    return failed(path, generation, sourceStamp,
+                                  "glTF animation key count does not match interpolation");
+                if (!clip) {
+                    const auto bones = animationSkeleton->bone_count();
+                    if (bones > remainingAnimationBytes / sizeof(animation::BoneTrack))
                         return failed(path, generation, sourceStamp,
-                                      "glTF animation input times are invalid");
+                                      "glTF animation tracks exceed the preview budget");
+                    remainingAnimationBytes -= bones * sizeof(animation::BoneTrack);
+                    clip = std::make_shared<animation::AnimationClip>(bones);
+                    clip->set_name(animation.name);
+                }
+                std::size_t keyBytes =
+                    rotation ? sizeof(animation::QuatKey) : sizeof(animation::Vec3Key);
+                if (cubic)
+                    keyBytes += rotation ? sizeof(animation::Tangents<math::Quat>)
+                                         : sizeof(animation::Tangents<math::Vec3>);
+                if (weights) {
+                    keyBytes = sizeof(animation::FloatKey) + (cubic ? sizeof(animation::Tangents<float>) : 0);
+                    const auto overhead = morphRange.count * (sizeof(animation::FloatCurve) + sizeof(std::size_t));
+                    if (overhead > remainingAnimationBytes)
+                        return failed(path, generation, sourceStamp, "glTF morph curves exceed preview budget");
+                    remainingAnimationBytes -= overhead;
+                    keyBytes *= morphRange.count;
+                }
+                if (input.count > remainingAnimationBytes / keyBytes)
+                    return failed(path, generation, sourceStamp,
+                                  "glTF animation keys exceed the preview budget");
+                remainingAnimationBytes -= input.count * keyBytes;
+                // Exporters commonly reference one time stream across all bones.
+                if (inputIndex != lastInputIndex) {
+                    times.clear();
+                    if (!read_float_accessor(input, views[input.bufferView], buffers, cancel, 1u,
+                                             times, error))
+                        return failed(path, generation, sourceStamp, error);
+                    float previous = -1.0f;
+                    for (float time : times) {
+                        if (time < 0.0f || time > kMaxAnimationDuration || time <= previous)
+                            return failed(path, generation, sourceStamp,
+                                          "glTF animation input times are invalid");
+                        previous = time;
                     }
+                    lastInputIndex = inputIndex;
                 }
                 animation.duration = std::max(animation.duration, times.back());
-                if (!clip || nodeMetadata[nodeIndex].bone == animation::InvalidBone ||
-                    interpolation != "LINEAR")
-                    continue;
-                const std::size_t components = targetPath == "rotation" ? 4u : 3u;
-                std::vector<float> values;
-                if (!read_float_accessor(accessors[outputIndex],
-                                         views[accessors[outputIndex].bufferView], buffers, cancel,
-                                         components, values, error))
-                    return failed(path, generation, sourceStamp, error);
-                if (values.size() != times.size() * components) {
-                    fullySupported = false;
-                    continue;
-                }
                 auto &track = clip->track(nodeMetadata[nodeIndex].bone);
-                for (std::size_t key = 0; key < times.size(); ++key) {
-                    const auto offset = key * components;
-                    if (targetPath == "translation") {
-                        track.positions.push_back(
-                            {times[key],
-                             {values[offset], values[offset + 1u], -values[offset + 2u]}});
-                    } else if (targetPath == "scale") {
-                        track.scales.push_back(
-                            {times[key],
-                             {values[offset], values[offset + 1u], values[offset + 2u]}});
-                    } else {
-                        track.rotations.push_back(animation::QuatKey{
-                            times[key],
-                            math::Normalize(math::Quat{-values[offset], -values[offset + 1u],
-                                                       values[offset + 2u], values[offset + 3u]})});
+                values.clear();
+                if (!read_float_accessor(output, views[output.bufferView], buffers, cancel,
+                                         weights ? 1u : rotation ? 4u : 3u, values, error, weights))
+                    return failed(path, generation, sourceStamp, error);
+                if (weights) {
+                    auto &slots = animation.morphSlots;
+                    if (std::find(slots.begin(), slots.end(), morphRange.first) != slots.end())
+                        return failed(path, generation, sourceStamp, "glTF duplicate morph channel");
+                    const auto width = morphRange.count;
+                    for (std::size_t j = 0; j < width; ++j) {
+                        slots.push_back(morphRange.first + j);
+                        auto &curve = clip->curves.emplace_back();
+                        curve.name = "weights/" + std::to_string(nodeIndex) + "/" + std::to_string(j);
+                        curve.interpolation = mode;
+                        curve.keys.reserve(times.size());
+                        if (cubic)
+                            curve.tangents.reserve(times.size());
+                        for (std::size_t k = 0; k < times.size(); ++k) {
+                            const auto pos = (cubic ? k * 3 + 1 : k) * width + j;
+                            curve.keys.push_back({times[k], values[pos]});
+                            if (cubic)
+                                curve.tangents.push_back({values[pos - width], values[pos + width]});
+                        }
                     }
-                }
+                } else if (!decode_animation_channel(track, targetPath, mode, times, values, error))
+                    return failed(path, generation, sourceStamp, error);
                 ++animation.playableChannelCount;
             }
             animation.cpuPlayable =
-                fullySupported && animation.playableChannelCount > 0 && animation.duration >= 0.0f;
+                fullySupported && animation.playableChannelCount == animation.channelCount;
             if (animation.cpuPlayable && clip) {
                 clip->set_duration(animation.duration);
-                if (clip->valid_for(*animationSkeleton))
+                if (clip->valid_for(*animationSkeleton)) {
+                    clip->compact_constant_keys();
                     animation.cpuClip = std::move(clip);
-                else
+                } else
                     animation.cpuPlayable = false;
             }
             animationMetadata.push_back(std::move(animation));
@@ -1398,8 +1719,10 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
 
     Geometry geometry;
     std::size_t primitiveCount = 0;
-    for (std::size_t meshIndex = 0; meshIndex < meshesValue->array_items().size(); ++meshIndex) {
-        const auto &mesh = meshesValue->array_items()[meshIndex];
+    std::size_t remainingVertices = kMaxVertices, remainingIndices = kMaxTriangles * 3;
+    for (std::size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex) {
+        const auto &instance = instances[instanceIndex];
+        const auto &mesh = meshesValue->array_items()[instance.mesh];
         const auto *primitives = member(mesh, "primitives");
         if (!primitives || primitives->kind() != JsonValue::Kind::Array || primitives->array_items().empty())
             return failed(path, generation, sourceStamp, "glTF mesh has no primitives");
@@ -1427,16 +1750,81 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
                               "glTF POSITION accessor index is outside the accessor table");
             const auto &positionAccessor = accessors[positionAccessorIndex];
             const auto &positionView = views[positionAccessor.bufferView];
+            const auto *indexValue = member(primitive, "indices");
+            const auto *indexAccessor = indexValue ? skinReader.lookup(indexValue) : nullptr;
+            if (indexValue && !indexAccessor)
+                return failed(path, generation, sourceStamp, "glTF indices accessor is invalid");
+            // Charge every copy on the first encounter, before decoding a
+            // potentially large accessor or duplicating any per-instance data.
+            const auto copies = instanceIndex == instance.mesh ? instanceCounts[instance.mesh] : 0u;
+            if (copies) {
+                const auto indexCount = indexAccessor ? indexAccessor->count : positionAccessor.count;
+                if (positionAccessor.count > remainingVertices / copies ||
+                    indexCount > remainingIndices / copies)
+                    return failed(path, generation, sourceStamp,
+                                  "glTF expanded geometry exceeds the preview limit");
+                remainingVertices -= positionAccessor.count * copies;
+                remainingIndices -= indexCount * copies;
+            }
             const std::size_t vertexOffset = geometry.vertices.size();
-            if (vertexOffset > kMaxVertices - positionAccessor.count)
+            if (positionAccessor.count > kMaxVertices - vertexOffset)
                 return failed(path, generation, sourceStamp,
                               "glTF vertex count exceeds the preview limit");
             if (!read_position_accessor(positionAccessor, positionView, buffers, cancel,
                                         geometry.vertices, error))
                 return failed(path, generation, sourceStamp, error);
+            const auto range = instance.skin;
+            const auto *targets = member(primitive, "targets");
+            const auto morph = instance.morph;
+            if (targets ? targets->kind() != JsonValue::Kind::Array ||
+                          targets->array_items().size() != morph.count : morph.count != 0)
+                return failed(path, generation, sourceStamp, "glTF inconsistent morph target count");
+            for (std::size_t j = 0; j < morph.count; ++j) {
+                const auto &sourceTarget = targets->array_items()[j];
+                const auto *position = member(sourceTarget, "POSITION");
+                const auto *normal = member(sourceTarget, "NORMAL");
+                if (normal && !member(*attributes, "NORMAL"))
+                    return failed(path, generation, sourceStamp, "glTF morph NORMAL requires base normals");
+                if (!position && !normal)
+                    continue;
+                const auto arrays = (position ? 1u : 0u) + (normal ? 1u : 0u);
+                const auto bytes = sizeof(EditorModelMorphs::Target) +
+                                   arrays * positionAccessor.count * sizeof(math::Vec3);
+                if (copies && bytes > remainingAnimationBytes / copies)
+                    return failed(path, generation, sourceStamp, "glTF invalid or oversized morph target");
+                remainingAnimationBytes -= bytes * copies;
+                auto &target = morphs->targets.emplace_back();
+                target.vertexOffset = vertexOffset;
+                target.weight = morph.first + j;
+                // Both attributes are unnormalized vectors. In particular a zero
+                // NORMAL delta is valid, unlike a base normal of length zero.
+                const auto readDeltas = [&](const JsonValue *index, std::vector<math::Vec3> &out) {
+                    if (!index)
+                        return true;
+                    const auto *a = skinReader.lookup(index);
+                    if (!a || a->count != positionAccessor.count) {
+                        error = "glTF morph delta count must match POSITION";
+                        return false;
+                    }
+                    if (!read_position_accessor(*a, views[a->bufferView], buffers, cancel, out, error))
+                        return false;
+                    for (auto &delta : out)
+                        delta.z = -delta.z;
+                    return true;
+                };
+                if (!readDeltas(position, target.positionDeltas) ||
+                    !readDeltas(normal, target.normalDeltas))
+                    return failed(path, generation, sourceStamp, error);
+            }
+            if (!skinJoints.empty()) {
+                skinWeights.resize(geometry.vertices.size());
+                if (range.count && !skinReader.read_weights(*attributes, range, vertexOffset,
+                                                            positionAccessor.count, skinWeights))
+                    return failed(path, generation, sourceStamp,
+                                  "glTF skin has invalid or unsupported JOINTS/WEIGHTS");
+            }
             geometry.vertexBones.insert(geometry.vertexBones.end(), positionAccessor.count,
-                                        meshIndex < meshBones.size() ? meshBones[meshIndex]
-                                                                     : animation::InvalidBone);
+                                        range.count ? animation::InvalidBone : instance.bone);
             std::vector<math::Vec2> localTextureCoordinates;
             const auto *textureCoordinateIndex =
                 attributes ? member(*attributes, "TEXCOORD_0") : nullptr;
@@ -1484,19 +1872,9 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             }
             geometry.normals.insert(geometry.normals.end(), localNormals.begin(),
                                     localNormals.end());
-            const auto *indexValue = member(primitive, "indices");
-            std::size_t indexAccessorIndex = 0;
-            if (indexValue) {
-                if (!number_to_size(indexValue, accessors.size() ? accessors.size() - 1 : 0,
-                                    indexAccessorIndex))
-                    return failed(path, generation, sourceStamp,
-                                  "glTF indices accessor is invalid");
-                if (indexAccessorIndex >= accessors.size())
-                    return failed(path, generation, sourceStamp,
-                                  "glTF indices accessor index is outside the accessor table");
+            if (indexAccessor) {
                 std::vector<std::uint32_t> localIndices;
-                const auto &indexAccessor = accessors[indexAccessorIndex];
-                if (!read_index_accessor(indexAccessor, views[indexAccessor.bufferView], buffers,
+                if (!read_index_accessor(*indexAccessor, views[indexAccessor->bufferView], buffers,
                                          cancel, positionAccessor.count, localIndices, error))
                     return failed(path, generation, sourceStamp, error);
                 if (localIndices.size() % 3u != 0u)
@@ -1526,13 +1904,22 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
                                   geometry.indices.size() / 3u, snapshot->sourceFormat);
     snapshot->vertexCount = geometry.vertices.size();
     snapshot->triangleCount = geometry.indices.size() / 3u;
-    snapshot->objectCount = meshesValue->array_items().size();
+    snapshot->objectCount = instances.size();
     snapshot->meshCount = meshesValue->array_items().size();
     snapshot->primitiveCount = primitiveCount;
     snapshot->materialCount = materialMetadata.size();
     snapshot->textureCount = textureMetadata.size();
     snapshot->imageCount = imageMetadata.size();
     snapshot->animationCount = animationMetadata.size();
+    if (!morphs->targets.empty())
+        snapshot->morphs = std::move(morphs);
+    if (!skinJoints.empty()) {
+        auto skin = std::make_shared<animation::SkinBinding>();
+        if (!skin->bind(*animationSkeleton, std::move(skinJoints), std::move(skinWeights)))
+            return failed(path, generation, sourceStamp,
+                          "glTF skin has invalid inverse bind matrices or vertex weights");
+        snapshot->skin = std::move(skin);
+    }
     for (auto &vertex : geometry.vertices)
         vertex.z = -vertex.z;
     for (auto &normal : geometry.normals)

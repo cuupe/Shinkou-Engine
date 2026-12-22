@@ -1,5 +1,9 @@
 #include "shinkou/audio/AudioSystem.h"
 #include "shinkou/audio/AudioCodec.h"
+#include "AudioEffectsChecks.h"
+#include "AudioCodecChecks.h"
+#include "AudioPresetChecks.h"
+#include "AudioPipelineChecks.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -130,6 +134,10 @@ public:
 }
 
 int main() {
+    check_audio_effects();
+    check_audio_codec();
+    check_audio_preset();
+    check_audio_pipeline();
     shinkou::audio::AudioPcmBuffer pcm;
     pcm.format.channels = 1;
     pcm.format.layout = shinkou::audio::AudioChannelLayout::Mono;
@@ -144,6 +152,9 @@ int main() {
     shinkou::audio::AudioPcmBuffer resampled;
     assert(shinkou::audio::resample_linear(stereo, resampled, 48000));
     assert(resampled.frame_count() == 8);
+    auto inPlace = stereo;
+    assert(shinkou::audio::resample_linear(inPlace, inPlace, 48000));
+    assert(inPlace.samples == resampled.samples);
     shinkou::audio::AudioEffectChain effects(resampled.format);
     effects.add({shinkou::audio::AudioEffectType::Gain, 0.5f});
     effects.add({shinkou::audio::AudioEffectType::Limiter});

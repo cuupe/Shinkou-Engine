@@ -121,31 +121,23 @@ AssetIdentityCheck validate_asset_identity(const components::AudioSourceComponen
 
 AudioAssetId AudioSceneSystem::acquire_clip(AudioSystem &audio, const std::string &path,
                                             bool streaming) {
-    const auto found = clips_.find(path);
-    if (found != clips_.end()) {
-        ++found->second.references;
-        return found->second.asset;
-    }
+    // The system already interns (path, streaming). Reference its handle so a
+    // streamed music bed and a decoded effect can share the same source file.
     const auto asset = audio.load(std::filesystem::u8path(path), streaming);
     if (asset == 0)
         return 0;
-    clips_.emplace(path, ClipBinding{asset, 1});
+    ++clips_[asset];
     return asset;
 }
 
-void AudioSceneSystem::release_clip(AudioSystem &audio, const std::string &path,
-                                    AudioAssetId asset) {
-    const auto found = clips_.find(path);
+void AudioSceneSystem::release_clip(AudioSystem &audio, AudioAssetId asset) {
+    const auto found = clips_.find(asset);
     if (found == clips_.end())
         return;
-    if (found->second.references > 1) {
-        --found->second.references;
+    if (--found->second)
         return;
-    }
-    const auto loaded = found->second.asset != 0 ? found->second.asset : asset;
     clips_.erase(found);
-    if (loaded != 0)
-        audio.unload(loaded);
+    audio.unload(asset);
 }
 
 void AudioSceneSystem::stop_source(AudioSystem &audio, SourceBinding &binding) {
@@ -154,7 +146,7 @@ void AudioSceneSystem::stop_source(AudioSystem &audio, SourceBinding &binding) {
     binding.voice = 0;
     binding.info = {};
     if (binding.asset != 0)
-        release_clip(audio, binding.path, binding.asset);
+        release_clip(audio, binding.asset);
     binding.asset = 0;
     binding.pending = false;
 }
@@ -202,9 +194,6 @@ bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceC
     binding.spatialized = source.spatialized;
     binding.volume = source.volume;
     binding.pitch = source.pitch;
-    binding.minDistance = normalized_min_distance(source.minDistance);
-    binding.maxDistance = normalized_max_distance(binding.minDistance, source.maxDistance);
-    binding.rolloff = normalized_rolloff(source.rolloff);
     binding.pending = false;
     const auto identity = validate_asset_identity(source, binding.path, assetSystem);
     if (identity.state != AssetIdentityState::Valid) {
@@ -231,7 +220,7 @@ bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceC
         diagnostics_.lastError = audio.last_error().empty()
                                      ? "AudioSource voice could not be created"
                                      : audio.last_error();
-        release_clip(audio, binding.path, binding.asset);
+        release_clip(audio, binding.asset);
         binding.asset = 0;
         binding.info = {};
         ++diagnostics_.failedSources;
@@ -275,19 +264,9 @@ void AudioSceneSystem::sync(World &world, AudioSystem &audio,
         const auto manifestRevision = assetSystem ? assetSystem->manifest_revision() : 0;
         const bool manifestChanged = source->assetId != 0 && !binding.pending &&
                                      binding.manifestRevision != manifestRevision;
-        const bool configChanged =
-            binding.bus != std::min(source->bus, kLastBus) ||
-            binding.streaming != source->streaming || binding.loop != source->loop ||
-            binding.spatialized != source->spatialized || binding.volume != source->volume ||
-            binding.pitch != source->pitch ||
-            binding.minDistance != normalized_min_distance(source->minDistance) ||
-            binding.maxDistance !=
-                normalized_max_distance(normalized_min_distance(source->minDistance),
-                                        source->maxDistance) ||
-            binding.rolloff != normalized_rolloff(source->rolloff) ||
-            binding.assetId != source->assetId;
+        const bool routeChanged = binding.bus != std::min(source->bus, kLastBus);
         if (pathChanged || identityChanged || manifestChanged ||
-            (configChanged && binding.voice != 0)) {
+            (routeChanged && binding.voice != 0)) {
             if (manifestChanged) {
                 ++diagnostics_.invalidatedSources;
                 diagnostics_.lastError =
@@ -324,8 +303,21 @@ void AudioSceneSystem::sync(World &world, AudioSystem &audio,
             if (binding.pending)
                 ++diagnostics_.pendingSources;
         }
-        if (binding.voice != 0 && source->spatialized)
-            audio.set_spatial(binding.voice, play_params(*source, object));
+        if (binding.voice != 0) {
+            const auto params = play_params(*source, object);
+            if (binding.volume != params.volume)
+                audio.set_volume(binding.voice, params.volume);
+            if (binding.pitch != params.pitch)
+                audio.set_pitch(binding.voice, params.pitch);
+            if (binding.loop != params.loop)
+                audio.set_loop(binding.voice, params.loop);
+            if (binding.spatialized || params.spatialized)
+                audio.set_spatial(binding.voice, params);
+            binding.volume = params.volume;
+            binding.pitch = params.pitch;
+            binding.loop = params.loop;
+            binding.spatialized = params.spatialized;
+        }
         if (binding.voice != 0 && audio.state(binding.voice) == AudioVoiceState::Playing)
             ++diagnostics_.playingSources;
     });
@@ -458,11 +450,8 @@ void AudioSceneSystem::shutdown(AudioSystem &audio) {
         stop_source(audio, binding);
     }
     sources_.clear();
-    for (auto &[path, binding] : clips_) {
-        (void)path;
-        if (binding.asset != 0)
-            audio.unload(binding.asset);
-    }
+    for (const auto &entry : clips_)
+        audio.unload(entry.first);
     clips_.clear();
     diagnostics_ = {};
 }

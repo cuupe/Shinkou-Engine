@@ -37,7 +37,8 @@ LONG WINAPI shinkou_unhandled_exception_filter(EXCEPTION_POINTERS *exception) {
 
     if (handler != nullptr) {
         StackFrame frames[64]{};
-        const USHORT count = CaptureStackBackTrace(0, 64, reinterpret_cast<PVOID *>(frames), nullptr);
+        const USHORT count =
+            CaptureStackBackTrace(0, 64, reinterpret_cast<PVOID *>(frames), nullptr);
         CrashReport report;
         report.code = exception != nullptr && exception->ExceptionRecord != nullptr
                           ? static_cast<std::uint32_t>(exception->ExceptionRecord->ExceptionCode)
@@ -86,8 +87,8 @@ std::size_t WindowsSystem::capture_stack_trace(StackFrame *frames, std::size_t c
         return 0;
     static_assert(sizeof(StackFrame) == sizeof(void *), "StackFrame must wrap one address");
     const DWORD skip_count = static_cast<DWORD>(skip + 1); // hide this function
-    const USHORT count = CaptureStackBackTrace(
-        skip_count, static_cast<DWORD>(capacity), reinterpret_cast<PVOID *>(frames), nullptr);
+    const USHORT count = CaptureStackBackTrace(skip_count, static_cast<DWORD>(capacity),
+                                               reinterpret_cast<PVOID *>(frames), nullptr);
     return count;
 }
 
@@ -99,7 +100,8 @@ Status WindowsSystem::install_crash_handler(CrashHandler handler, void *user_dat
         return make_error(ErrorCode::AlreadyExists, 0, "a crash handler is already installed");
     g_crash_state.handler = handler;
     g_crash_state.user_data = user_data;
-    g_crash_state.previous_filter = SetUnhandledExceptionFilter(&shinkou_unhandled_exception_filter);
+    g_crash_state.previous_filter =
+        SetUnhandledExceptionFilter(&shinkou_unhandled_exception_filter);
     g_crash_state.installed = true;
     return Status{};
 }

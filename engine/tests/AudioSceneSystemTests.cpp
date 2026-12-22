@@ -224,13 +224,15 @@ int main() {
            std::abs(backendSpy->last_play_params().rolloff - 0.6f) < 0.001f);
     assert(backendSpy->spatial_calls() > 0);
 
+    const auto stopsBeforeLiveEdit = backendSpy->stop_calls();
     firstSource->minDistance = 80.0f;
     firstSource->maxDistance = 20.0f;
     firstSource->rolloff = std::numeric_limits<float>::quiet_NaN();
     scene.sync(world, audio, &assetSystem);
-    assert(backendSpy->last_play_params().minDistance == 80.0f &&
-           backendSpy->last_play_params().maxDistance == 80.0f &&
-           backendSpy->last_play_params().rolloff == 1.0f);
+    assert(backendSpy->stop_calls() == stopsBeforeLiveEdit);
+    assert(backendSpy->last_spatial_params().minDistance == 80.0f &&
+           backendSpy->last_spatial_params().maxDistance == 80.0f &&
+           backendSpy->last_spatial_params().rolloff == 1.0f);
 
     cameraComponent.active = false;
     world.ecs().emplace_or_replace<render::CameraComponent>(camera, cameraComponent);
@@ -253,6 +255,12 @@ int main() {
     scene.sync(world, audio, &assetSystem);
     assert(scene.source_count() == 2 && scene.clip_count() == 1 && audio.asset_count() == 1);
     assert(scene.diagnostics().playingSources == 2);
+    secondSource->streaming = true;
+    scene.sync(world, audio, &assetSystem);
+    assert(scene.clip_count() == 2 && audio.asset_count() == 2);
+    secondSource->streaming = false;
+    scene.sync(world, audio, &assetSystem);
+    assert(scene.clip_count() == 1 && audio.asset_count() == 1);
 
     firstSource->set_enabled(false);
     scene.sync(world, audio, &assetSystem);

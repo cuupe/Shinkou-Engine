@@ -43,11 +43,18 @@ struct MotionVertex {
     float4 currentClip:TEXCOORD0;
     float4 previousClip:TEXCOORD1;
 };
-#ifdef SHINKOU_MOTION_VERTEX
+#if defined(SHINKOU_MOTION_VERTEX) || defined(SHINKOU_MOTION_SKINNED_VERTEX)
+#ifdef SHINKOU_MOTION_SKINNED_VERTEX
+MotionVertex main(float3 position:POSITION0, float3 previousPosition:POSITION1) {
+#else
 MotionVertex main(float3 position:POSITION) {
+    float3 previousPosition=position;
+#endif
     MotionVertex output;
-    output.currentClip=mul(currentViewProjection,mul(currentModel,float4(position,1)));
-    output.previousClip=mul(previousViewProjection,mul(previousModel,float4(position,1)));
+    // Match the PBR position calculation for the read-only equal depth test.
+    float3 worldPosition=mul(currentModel,float4(position,1)).xyz;
+    output.currentClip=mul(currentViewProjection,float4(worldPosition,1));
+    output.previousClip=mul(previousViewProjection,mul(previousModel,float4(previousPosition,1)));
     output.position=output.currentClip;
     return output;
 }

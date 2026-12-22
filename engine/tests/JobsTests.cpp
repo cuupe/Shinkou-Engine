@@ -14,6 +14,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -195,6 +196,27 @@ void test_exception_from_submit_is_captured() {
     system.wait_idle();
     const std::exception_ptr error = system.take_exception();
     CHECK(error != nullptr);
+    CHECK(system.take_exception() == nullptr);
+}
+
+void test_parallel_for_preserves_unrelated_job_exception() {
+    JobSystem system(2);
+    system.submit([] { throw std::runtime_error("unrelated job"); });
+    system.wait_idle();
+
+    bool caughtLoopError = false;
+    try {
+        system.parallel_for(32, 1, [](std::size_t index) {
+            if (index == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (index == 1)
+                throw std::runtime_error("loop body");
+        });
+    } catch (const std::runtime_error &error) {
+        caughtLoopError = std::string_view(error.what()) == "loop body";
+    }
+    CHECK(caughtLoopError);
+    CHECK(system.take_exception() != nullptr);
     CHECK(system.take_exception() == nullptr);
 }
 
@@ -635,6 +657,7 @@ int main(int argc, char** argv) {
         {"parallel_for_nested", test_parallel_for_nested},
         {"exception_propagation", test_exception_propagation},
         {"exception_from_submit_is_captured", test_exception_from_submit_is_captured},
+        {"parallel_for_preserves_unrelated_job_exception", test_parallel_for_preserves_unrelated_job_exception},
         {"submit_batch", test_submit_batch},
         {"submit_batch_repeated", test_submit_batch_repeated},
         {"submit_batch_larger_than_a_deque", test_submit_batch_larger_than_a_deque},

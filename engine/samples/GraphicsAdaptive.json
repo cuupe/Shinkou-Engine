@@ -1,0 +1,14 @@
+{
+  "quality": "medium",
+  "width": 1280,
+  "height": 720,
+  "frameLimit": 60,
+  "vsync": true,
+  "hdr": false,
+  "dlss": "off",
+  "antiAliasing": "taau",
+  "renderScale": 1.0,
+  "dynamicResolution": true,
+  "minRenderScale": 0.625,
+  "targetGpuMs": 15.0
+}

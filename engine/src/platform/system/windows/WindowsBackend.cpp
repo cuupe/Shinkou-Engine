@@ -34,8 +34,8 @@ void cpuid_call(int leaf, int subleaf, int registers[4]) noexcept {
     unsigned int ebx = 0;
     unsigned int ecx = 0;
     unsigned int edx = 0;
-    __cpuid_count(static_cast<unsigned int>(leaf), static_cast<unsigned int>(subleaf), eax, ebx, ecx,
-                  edx);
+    __cpuid_count(static_cast<unsigned int>(leaf), static_cast<unsigned int>(subleaf), eax, ebx,
+                  ecx, edx);
     registers[0] = static_cast<int>(eax);
     registers[1] = static_cast<int>(ebx);
     registers[2] = static_cast<int>(ecx);
@@ -211,8 +211,7 @@ CalendarTime calendar_from_systemtime(const SYSTEMTIME &time) {
     result.millisecond = time.wMilliseconds;
     result.day_of_week = time.wDayOfWeek;
     result.day_of_year =
-        days_from_civil(time.wYear, time.wMonth, time.wDay) -
-        days_from_civil(time.wYear, 1, 1) + 1;
+        days_from_civil(time.wYear, time.wMonth, time.wDay) - days_from_civil(time.wYear, 1, 1) + 1;
     return result;
 }
 
@@ -293,27 +292,21 @@ WindowsSystem::WindowsSystem() {
     info_.command_line = utf8_from_wide(GetCommandLineW());
     info_.process_id = GetCurrentProcessId();
 
-    std::uint32_t capabilities = capability_mask(Capability::VirtualMemory) |
-                                 capability_mask(Capability::LargePages) |
-                                 capability_mask(Capability::PageLock) |
-                                 capability_mask(Capability::FileMapping) |
-                                 capability_mask(Capability::SharedMemory) |
-                                 capability_mask(Capability::FileWatch) |
-                                 capability_mask(Capability::Fibers) |
-                                 capability_mask(Capability::ThreadAffinity) |
-                                 capability_mask(Capability::ThreadPriority) |
-                                 capability_mask(Capability::ThreadLocalStorage) |
-                                 capability_mask(Capability::NamedKernelObjects) |
-                                 capability_mask(Capability::ProcessSpawn) |
-                                 capability_mask(Capability::ProcessCapture) |
-                                 capability_mask(Capability::ProcessEnvironment) |
-                                 capability_mask(Capability::DynamicModules) |
-                                 capability_mask(Capability::ModuleEnumeration) |
-                                 capability_mask(Capability::StackTrace) |
-                                 capability_mask(Capability::CrashHandler) |
-                                 capability_mask(Capability::ConsoleColors) |
-                                 capability_mask(Capability::WallClockLocalTime);
-    if (info_.physical_cores > 0)
+    std::uint32_t capabilities =
+        capability_mask(Capability::VirtualMemory) | capability_mask(Capability::LargePages) |
+        capability_mask(Capability::PageLock) | capability_mask(Capability::FileMapping) |
+        capability_mask(Capability::SharedMemory) | capability_mask(Capability::FileWatch) |
+        capability_mask(Capability::Fibers) | capability_mask(Capability::ThreadAffinity) |
+        capability_mask(Capability::ThreadPriority) |
+        capability_mask(Capability::ThreadLocalStorage) |
+        capability_mask(Capability::NamedKernelObjects) |
+        capability_mask(Capability::ProcessSpawn) | capability_mask(Capability::ProcessCapture) |
+        capability_mask(Capability::ProcessEnvironment) |
+        capability_mask(Capability::DynamicModules) |
+        capability_mask(Capability::ModuleEnumeration) | capability_mask(Capability::StackTrace) |
+        capability_mask(Capability::CrashHandler) | capability_mask(Capability::ConsoleColors) |
+        capability_mask(Capability::WallClockLocalTime);
+    if (topology.physical_cores > 0)
         capabilities |= capability_mask(Capability::PhysicalCoreCount);
     if (!info_.cpu_brand.empty())
         capabilities |= capability_mask(Capability::CpuBrand);
@@ -367,6 +360,8 @@ CalendarTime WindowsSystem::calendar_time(bool local) const {
     else
         GetSystemTime(&time);
     CalendarTime result = calendar_from_systemtime(time);
+    if (!local)
+        return result;
 
     TIME_ZONE_INFORMATION time_zone{};
     const DWORD state = GetTimeZoneInformation(&time_zone);
@@ -377,6 +372,8 @@ CalendarTime WindowsSystem::calendar_time(bool local) const {
     LONG bias_minutes = time_zone.Bias;
     if (result.daylight_saving)
         bias_minutes += time_zone.DaylightBias;
+    else if (state == TIME_ZONE_ID_STANDARD)
+        bias_minutes += time_zone.StandardBias;
     result.utc_offset_seconds = -static_cast<std::int32_t>(bias_minutes) * 60;
     return result;
 }
@@ -391,15 +388,15 @@ void WindowsSystem::sleep_for(Nanoseconds duration) {
             yield_thread();
         return;
     }
-    const Nanoseconds deadline = monotonic_time() + duration;
+    const Nanoseconds start = monotonic_time();
     for (;;) {
-        const Nanoseconds remaining = deadline - monotonic_time();
+        const Nanoseconds remaining = duration - (monotonic_time() - start);
         if (remaining <= 0)
             return;
         if (remaining > kNanosecondsPerMillisecond) {
             const auto milliseconds = remaining / kNanosecondsPerMillisecond;
-            const DWORD capped = milliseconds > 0xFFFFFFFELL ? 0xFFFFFFFEu
-                                                             : static_cast<DWORD>(milliseconds);
+            const DWORD capped =
+                milliseconds > 0xFFFFFFFELL ? 0xFFFFFFFEu : static_cast<DWORD>(milliseconds);
             Sleep(capped == 0 ? 1 : capped);
         } else {
             Sleep(0);
@@ -447,8 +444,8 @@ MemoryStatus WindowsSystem::memory_status() const {
         return status;
     status.total_physical = memory.ullTotalPhys;
     status.available_physical = memory.ullAvailPhys;
-    status.total_virtual = memory.ullTotalPageFile;
-    status.available_virtual = memory.ullAvailPageFile;
+    status.total_virtual = memory.ullTotalVirtual;
+    status.available_virtual = memory.ullAvailVirtual;
     return status;
 }
 
@@ -456,7 +453,7 @@ MemoryStatus WindowsSystem::memory_status() const {
 // Threads
 // ---------------------------------------------------------------------------
 Result<std::unique_ptr<IThread>> WindowsSystem::create_thread(const ThreadDesc &desc,
-                                                             ThreadFunction function) {
+                                                              ThreadFunction function) {
     return make_windows_thread(desc, std::move(function));
 }
 
@@ -504,7 +501,8 @@ Result<std::unique_ptr<IConditionVariable>> WindowsSystem::create_condition_vari
     return make_windows_condition_variable();
 }
 
-Result<std::unique_ptr<ISemaphore>> WindowsSystem::create_semaphore(const SemaphoreOptions &options) {
+Result<std::unique_ptr<ISemaphore>>
+WindowsSystem::create_semaphore(const SemaphoreOptions &options) {
     return make_windows_semaphore(options);
 }
 

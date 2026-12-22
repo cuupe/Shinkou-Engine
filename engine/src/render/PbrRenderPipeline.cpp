@@ -39,6 +39,7 @@ RenderDescriptorValidationResult validate_pbr_material(const PbrMaterialDesc &ma
         if (!finite(value) || value < 0.0f)
             result.errors.emplace_back(std::string(name) + " must be finite and non-negative");
     };
+    non_negative(material.indirectDiffuseScale, "indirectDiffuseScale");
     non_negative(material.baseColorFactor.x, "baseColorFactor.r");
     non_negative(material.baseColorFactor.y, "baseColorFactor.g");
     non_negative(material.baseColorFactor.z, "baseColorFactor.b");

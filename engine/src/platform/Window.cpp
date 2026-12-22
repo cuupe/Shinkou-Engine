@@ -1,11 +1,18 @@
 #include "shinkou/platform/Window.h"
+#include "shinkou/platform/Platform.h"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#if defined(SHINKOU_WITH_INPUT) && !defined(SHINKOU_PLATFORM_WINDOWS)
+#include "shinkou_input/ShinkouInputApi.h"
+#endif
 #include <string>
 
 #if defined(SHINKOU_PLATFORM_WINDOWS)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 // Shell declarations depend on the core Win32 types; preserve this order.
 // clang-format off
 #include <windows.h>
@@ -51,26 +58,25 @@ LRESULT CALLBACK ShinkouWindowProc(HWND window, UINT message, WPARAM wParam, LPA
 #endif
     if (message == WM_NCCREATE) {
         const auto *create = reinterpret_cast<const CREATESTRUCTW *>(lParam);
-        SetWindowLongPtrA(window, GWLP_USERDATA,
-                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        SetLastError(ERROR_SUCCESS);
+        if (!SetWindowLongPtrW(window, GWLP_USERDATA,
+                               reinterpret_cast<LONG_PTR>(create->lpCreateParams)) &&
+            GetLastError() != ERROR_SUCCESS)
+            return FALSE;
     }
+    auto *owner =
+        reinterpret_cast<shinkou::platform::Window *>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_COMMAND && HIWORD(wParam) == 0) {
-        auto *owner =
-            reinterpret_cast<shinkou::platform::Window *>(GetWindowLongPtrA(window, GWLP_USERDATA));
         if (owner)
             owner->dispatch_menu_command(static_cast<std::uint32_t>(LOWORD(wParam)));
         return 0;
     }
     if (message == WM_SIZE) {
-        auto *owner =
-            reinterpret_cast<shinkou::platform::Window *>(GetWindowLongPtrA(window, GWLP_USERDATA));
         if (owner)
             owner->set_client_size(static_cast<std::uint32_t>(LOWORD(lParam)),
                                    static_cast<std::uint32_t>(HIWORD(lParam)));
     }
     if (message == WM_DROPFILES) {
-        auto *owner =
-            reinterpret_cast<shinkou::platform::Window *>(GetWindowLongPtrA(window, GWLP_USERDATA));
         const auto drop = reinterpret_cast<HDROP>(wParam);
         POINT point{};
         const bool hasPoint = drop != nullptr && DragQueryPoint(drop, &point) != FALSE;
@@ -88,6 +94,8 @@ LRESULT CALLBACK ShinkouWindowProc(HWND window, UINT message, WPARAM wParam, LPA
                     continue;
                 widePath.resize(length);
                 const auto path = utf8_from_wide(widePath);
+                if (GetWindowLongPtrW(window, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(owner))
+                    break;
                 if (!path.empty())
                     owner->dispatch_file_drop(path, point.x, point.y);
             }
@@ -112,15 +120,14 @@ LRESULT CALLBACK ShinkouWindowProc(HWND window, UINT message, WPARAM wParam, LPA
                      rect->bottom - rect->top, SWP_NOACTIVATE | SWP_NOZORDER);
         return 0;
     }
-    if (message == WM_CLOSE) {
-        auto *owner =
-            reinterpret_cast<shinkou::platform::Window *>(GetWindowLongPtrA(window, GWLP_USERDATA));
-        if (owner && !owner->request_close())
-            return 0;
-    }
-    if (message == WM_CLOSE || message == WM_DESTROY) {
-        PostQuitMessage(0);
+    if (message == WM_CLOSE && owner) {
+        owner->request_close();
         return 0;
+    }
+    if (message == WM_NCDESTROY) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        if (owner)
+            owner->notify_native_destroyed();
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
@@ -129,6 +136,10 @@ LRESULT CALLBACK ShinkouWindowProc(HWND window, UINT message, WPARAM wParam, LPA
 
 namespace shinkou::platform {
 bool Window::create(const WindowConfig &config) {
+    constexpr auto maxSize = static_cast<std::uint32_t>((std::numeric_limits<int>::max)());
+    if (open_ || nativeHandle_ || !config.width || !config.height || config.width > maxSize ||
+        config.height > maxSize || config.title.find('\0') != std::string::npos)
+        return false;
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     // Opt into the native per-monitor coordinate space before creating the
     // first HWND. Without this, Windows virtualizes GetClientRect/WM_SIZE on
@@ -146,31 +157,42 @@ bool Window::create(const WindowConfig &config) {
         }
     }
     static const wchar_t *className = L"ShinkouEngineWindow";
-    static bool registered = false;
-    if (!registered) {
+    static const bool registered = [] {
         WNDCLASSW windowClass{};
         windowClass.lpfnWndProc = ShinkouWindowProc;
-        windowClass.hInstance = GetModuleHandleA(nullptr);
+        windowClass.hInstance = GetModuleHandleW(nullptr);
         windowClass.lpszClassName = className;
-        windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-        if (!RegisterClassW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        if (RegisterClassW(&windowClass))
+            return true;
+        if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
             return false;
-        registered = true;
-    }
+        WNDCLASSW existing{};
+        return GetClassInfoW(windowClass.hInstance, className, &existing) &&
+               existing.lpfnWndProc == ShinkouWindowProc;
+    }();
+    if (!registered)
+        return false;
     const DWORD style = WS_OVERLAPPEDWINDOW;
-    RECT rect{0, 0, static_cast<LONG>(config.width), static_cast<LONG>(config.height)};
-    AdjustWindowRect(&rect, style, FALSE);
+    RECT frame{};
+    if (!AdjustWindowRect(&frame, style, FALSE))
+        return false;
+    const auto outerWidth = std::int64_t(config.width) + frame.right - frame.left;
+    const auto outerHeight = std::int64_t(config.height) + frame.bottom - frame.top;
+    if (outerWidth > maxSize || outerHeight > maxSize)
+        return false;
     const int titleSize =
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, config.title.c_str(), -1, nullptr, 0);
     if (titleSize <= 0)
         return false;
     std::wstring title(static_cast<std::size_t>(titleSize), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, config.title.c_str(), -1, title.data(),
-                        titleSize);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, config.title.c_str(), -1, title.data(),
+                            titleSize) != titleSize)
+        return false;
     HWND window = CreateWindowExW(0, className, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
-                                  rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr,
-                                  GetModuleHandleA(nullptr), this);
+                                  int(outerWidth), int(outerHeight), nullptr, nullptr,
+                                  GetModuleHandleW(nullptr), this);
     if (!window)
         return false;
     nativeHandle_ = window;
@@ -195,10 +217,22 @@ bool Window::create(const WindowConfig &config) {
     }
     return true;
 #else
-    (void)config;
+    if (config.vulkanSurface) {
+#if defined(SHINKOU_WITH_INPUT) && defined(SHINKOU_WITH_VULKAN)
+        nativeHandle_ = shinkou_window_create(config.title.c_str(), config.width, config.height,
+                                               config.visible, config.maximized);
+        if (!nativeHandle_)
+            return false;
+        open_ = true;
+        width_ = config.width;
+        height_ = config.height;
+        process_events();
+        return true;
+#else
+        return false;
+#endif
+    }
     nativeHandle_ = nullptr;
-    width_ = 0;
-    height_ = 0;
     open_ = true;
     width_ = config.width;
     height_ = config.height;
@@ -209,7 +243,7 @@ bool Window::create(const WindowConfig &config) {
 void Window::process_events() {
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     MSG message{};
-    while (PeekMessageA(&message, nullptr, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
 #if defined(SHINKOU_WITH_IMGUI)
         // Targeted QA drives every platform HWND through posted Win32 input.
         // Hardware leave events describe another foreground desktop in that
@@ -224,10 +258,20 @@ void Window::process_events() {
             (message.message == WM_MOUSELEAVE || message.message == WM_NCMOUSELEAVE))
             continue;
 #endif
-        if (message.message == WM_QUIT)
+        if (message.message == WM_QUIT) {
             open_ = false;
+            break;
+        }
         TranslateMessage(&message);
-        DispatchMessageA(&message);
+        DispatchMessageW(&message);
+    }
+#elif defined(SHINKOU_WITH_INPUT)
+    if (nativeHandle_) {
+        int w = static_cast<int>(width_), h = static_cast<int>(height_);
+        const bool closing = shinkou_window_poll(nativeHandle_, &w, &h) != 0;
+        set_client_size(std::max(w, 0), std::max(h, 0));
+        if (closing)
+            request_close();
     }
 #endif
 }
@@ -238,6 +282,9 @@ void Window::destroy() {
         DragAcceptFiles(static_cast<HWND>(nativeHandle_), FALSE);
         DestroyWindow(static_cast<HWND>(nativeHandle_));
     }
+#elif defined(SHINKOU_WITH_INPUT)
+    if (nativeHandle_)
+        shinkou_window_destroy(nativeHandle_);
 #endif
     nativeHandle_ = nullptr;
     width_ = 0;
@@ -259,10 +306,15 @@ float Window::dpi_scale() const noexcept {
             std::memcpy(&function, &address, sizeof(function));
             return function;
         }();
-        if (getDpi)
-            return std::max(0.25f,
-                            static_cast<float>(getDpi(static_cast<HWND>(nativeHandle_))) / 96.0f);
+        if (getDpi) {
+            const auto dpi = getDpi(static_cast<HWND>(nativeHandle_));
+            if (dpi)
+                return std::max(0.25f, static_cast<float>(dpi) / 96.0f);
+        }
     }
+#elif defined(SHINKOU_WITH_INPUT)
+    if (nativeHandle_)
+        return std::max(0.25f, shinkou_window_scale(nativeHandle_));
 #endif
     return 1.0f;
 }

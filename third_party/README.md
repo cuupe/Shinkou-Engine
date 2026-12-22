@@ -42,7 +42,8 @@ SDL3 也保留 `SHINKOU_INPUT_SDL3_SOURCE_DIR` 和 `SHINKOU_INPUT_FETCH_SDL3` �
 | spdlog | 1.16.0 | 根工程日志 |
 | nlohmann/json | 3.12.0 | Core，包括独立 Assets |
 | ufbx | 0.20.0 | 资产预览读取器 |
-| miniz | 3.1.1 | DOCX/ZIP 预览 |
+| miniz | 3.1.2 | DOCX/ZIP 预览、Windows VFS 资产包压缩 |
+| LZ4 | 1.11.1 | Windows VFS 快速资产块压缩，包含 XXH32 完整性校验 |
 | pugixml | 1.15 | OOXML 预览 |
 | miniaudio | 0.11.21 | 启用 miniaudio |
 | Dear ImGui | 1.91.9b-docking | 启用编辑器 UI |

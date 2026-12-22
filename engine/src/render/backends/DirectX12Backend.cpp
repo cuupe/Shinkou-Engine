@@ -1,7 +1,12 @@
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
+#include "Dx12RayTarget.h"
 #include <d3dcompiler.h>
+#if defined(USE_PIX) && __has_include(<pix3.h>)
+#include <pix3.h>
+#define SHINKOU_DX12_PIX_EVENTS 1
+#endif
 #if defined(SHINKOU_WITH_IMGUI)
 #include <backends/imgui_impl_dx12.h>
 #include <imgui.h>
@@ -10,11 +15,18 @@
 #include "DxgiPipelineState.h"
 #include "EditorGpuCapture.h"
 #include "NativeTextureCache.h"
+#include "DlssRuntime.h"
+#include "DxrQueries.h"
+#include "Dx12Upscalers.h"
 
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 namespace shinkou::render {
 namespace {
-class DirectX12Backend final : public IRenderBackend {
+class DirectX12Backend final : public IRenderBackend, public Dx12RayTarget {
+    // One stable pair of heaps for the whole device. Include room for frame
+    // uniforms and post effects alongside persistent textures and bindless tables.
+    static constexpr UINT resourceHeapCapacity = 8192;
+    static constexpr UINT samplerHeapCapacity = 256;
     static D3D12_CULL_MODE cull_mode(std::string_view mode) {
         if (mode == "front")
             return D3D12_CULL_MODE_FRONT;
@@ -281,6 +293,7 @@ class DirectX12Backend final : public IRenderBackend {
     std::vector<ResourceHandle> imguiTextures_;
     ID3D12DescriptorHeap *cpuSrvHeap_{nullptr};
     ID3D12DescriptorHeap *samplerHeap_{nullptr};
+    ID3D12DescriptorHeap *cpuSamplerHeap_{nullptr};
     ID3D12DescriptorHeap *dsvHeap_{nullptr};
     ID3D12Resource *depthBuffer_{nullptr};
     D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle_{};
@@ -464,12 +477,12 @@ class DirectX12Backend final : public IRenderBackend {
     }
     RenderStats stats_{};
     std::string lastError_;
-    std::unordered_map<std::uint32_t, std::string> debugNames_;
     ID3D12PipelineLibrary1 *pipelineLibrary_{nullptr};
     std::filesystem::path pipelineCachePath_{};
     // CreatePipelineLibrary borrows its initial blob for the library lifetime.
     std::vector<std::uint8_t> pipelineCacheData_;
     void read_timestamp_results() {
+        stats_.gpuPassNanoseconds.clear();
         if (!timestampReadback_ || submittedTimestampCount_ < 2 || timestampFrequency_ == 0)
             return;
         void *mapped = nullptr;
@@ -477,7 +490,6 @@ class DirectX12Backend final : public IRenderBackend {
         if (FAILED(timestampReadback_->Map(0, &range, &mapped)) || !mapped)
             return;
         const auto *values = static_cast<const UINT64 *>(mapped);
-        stats_.gpuPassNanoseconds.clear();
         stats_.gpuPassNanoseconds.reserve(submittedTimestampCount_ / 2);
         for (UINT i = 0; i + 1 < submittedTimestampCount_; i += 2) {
             const UINT64 ticks = values[i + 1] >= values[i] ? values[i + 1] - values[i] : 0;
@@ -608,7 +620,7 @@ class DirectX12Backend final : public IRenderBackend {
         if (byteOffset % backend->srvStride_ != 0)
             return;
         const auto slot = static_cast<UINT>(byteOffset / backend->srvStride_);
-        if (slot < 1024u)
+        if (slot < resourceHeapCapacity)
             backend->release_srv_slot(slot);
     }
 #endif
@@ -661,6 +673,8 @@ class DirectX12Backend final : public IRenderBackend {
             cpuSrvHeap_->Release();
         if (samplerHeap_)
             samplerHeap_->Release();
+        if (cpuSamplerHeap_)
+            cpuSamplerHeap_->Release();
         if (dsvHeap_)
             dsvHeap_->Release();
         if (commandList_)
@@ -677,8 +691,110 @@ class DirectX12Backend final : public IRenderBackend {
             if (heap.second)
                 heap.second->Release();
         gpuHeaps_.clear();
-        if (device_)
-            device_->Release();
+        dxr_.reset();
+        upscalers_.release();
+        dlss_.shutdown([device = device_] {
+            if (device)
+                device->Release();
+        });
+    }
+
+  private:
+    Dx12Upscalers upscalers_;
+    DlssRuntime dlss_;
+    std::unique_ptr<DxrQueries> dxr_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> rayCopies_;
+    ID3D12CommandQueue *ray_queue() const noexcept override { return queue_; }
+    std::shared_ptr<DxrLighting> create_ray_lighting() override {
+#ifdef SHINKOU_RAY_SHADERS
+        if (dxr_ && device_ && queue_ && !frameActive_)
+            return create_dx12_lighting(device_,queue_);
+#endif
+        throw std::runtime_error("DX12 lighting requires an enabled DXR 1.1 device outside a frame");
+    }
+    void copy_ray_buffer(ID3D12Resource *buffer, ResourceHandle target, unsigned width,
+                         unsigned height, unsigned pitch) override {
+        const auto it = resources_.find(target.id);
+        if (!frameActive_ || !commandList_ || !buffer || it==resources_.end() ||
+            !it->second.resource || target.kind!=ResourceKind::Texture2D)
+            throw std::runtime_error("DX12 ray transfer requires a live graph texture");
+        auto *texture = it->second.resource;
+        const auto &d = it->second.nativeDescription;
+        const auto state = resourceStates_.find(texture);
+        if (d.Width!=width || d.Height!=height || d.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            d.SampleDesc.Count!=1 || d.MipLevels!=1 || d.DepthOrArraySize!=1 ||
+            (state==resourceStates_.end() ? it->second.state : state->second)!=D3D12_RESOURCE_STATE_COPY_DEST)
+            throw std::runtime_error("Invalid DX12 ray transfer target or state");
+        // The producer submits on this same queue. Its buffer decays to COMMON
+        // and implicitly promotes to COPY_SOURCE. Keep it through frame completion.
+        rayCopies_.emplace_back(buffer);
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = buffer;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Footprint = {d.Format,width,height,1,pitch};
+        to.pResource = texture;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        commandList_->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+    }
+    bool trace_rays(const RayScene &scene, const std::vector<TraceRay> &rays,
+                    std::vector<RayHit> &hits, std::string &error) override {
+        if (!dxr_ || frameActive_) {
+            error = "DXR requires an enabled device outside the frame";
+            return false;
+        }
+        try {
+            dxr_->trace(queue_, scene, rays, hits);
+            return true;
+        } catch (const std::exception &e) {
+            error = e.what();
+            capabilities_.hardware.rayDiagnostic = error;
+            dxr_.reset();
+            capabilities_.supportsRayTracing = false;
+            capabilities_.hardware.rayApi = RayTracingApi::None;
+            return false;
+        }
+    }
+
+  public:
+    bool prepare_upscaler(AntiAliasing provider, UpscaleQuality quality, unsigned width,
+                          unsigned height, unsigned &w, unsigned &h, std::string &error) override {
+        if (frameActive_ || !device_)
+            return false;
+        wait_idle();
+        return upscalers_.prepare(device_, provider, quality, width, height, w, h, error);
+    }
+    bool evaluate_upscaler(const UpscaleFrame &f) override {
+        boundPipeline_ = nullptr;
+        boundMaterial_ = nullptr;
+        if (!upscalers_.evaluate(
+                commandList_, f,
+                [&](ResourceHandle handle) { return resources_.at(handle.id).resource; },
+                lastError_))
+            return false;
+        ++stats_.dispatchCalls;
+        return true;
+    }
+    bool dlss_resolution(DlssMode mode, unsigned width, unsigned height, unsigned &w,
+                         unsigned &h) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        wait_idle();
+        return dlss_.resolution(mode, width, height, w, h);
+    }
+    bool evaluate_dlss(const DlssFrame &frame) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        boundPipeline_ = nullptr;
+        boundMaterial_ = nullptr;
+        const bool success = dlss_.evaluate(frame, commandList_, [&](ResourceHandle handle) {
+            const auto &record = resources_.at(handle.id);
+            return ngx::Image{record.resource, nullptr, 0};
+        });
+        if (!success)
+            capabilities_.supportsDlss = false;
+        else
+            ++stats_.dispatchCalls;
+        return success;
     }
     RenderCapabilities capabilities() const noexcept override {
         return capabilities_;
@@ -768,20 +884,81 @@ class DirectX12Backend final : public IRenderBackend {
     }
 #endif
     bool initialize(const RenderBackendConfig &config) override {
-        if (std::getenv("SHINKOU_D3D12_DEBUG") != nullptr) {
+        if (config.enableValidation || std::getenv("SHINKOU_D3D12_DEBUG") != nullptr) {
             ID3D12Debug *debug = nullptr;
             if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))) && debug) {
                 debug->EnableDebugLayer();
                 debug->Release();
             }
         }
-        IDXGIAdapter1 *adapter = select_high_performance_adapter();
+        IDXGIAdapter1 *adapter = select_high_performance_adapter(config.adapter);
+        auto &hw = capabilities_.hardware;
+        if (!adapter && config.adapter.specified()) {
+            lastError_ = "requested DXGI adapter not found";
+            return false;
+        }
+        if (adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)))
+                hw.adapter = describe_adapter(desc);
+        }
         HRESULT deviceResult =
             D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
         if (adapter)
             adapter->Release();
         if (FAILED(deviceResult))
             return false;
+        // A debug layer may also have been enabled by the host process.
+        Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue;
+        capabilities_.supportsValidation = SUCCEEDED(
+            device_->QueryInterface(IID_PPV_ARGS(infoQueue.GetAddressOf())));
+        if (!hw.adapter.luid) {
+            const auto luid = device_->GetAdapterLuid();
+            const auto id = (std::uint64_t(std::uint32_t(luid.HighPart)) << 32) | luid.LowPart;
+            for (const auto &candidate : enumerate_windows_adapters())
+                if (candidate.luid == id)
+                    hw.adapter = candidate;
+        }
+        hw.maxAnisotropy = 16;
+        const auto samples = [&](DXGI_FORMAT format, UINT required) {
+            UINT mask = 1;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT formats{};
+            formats.Format = format;
+            if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formats,
+                                                       sizeof(formats))) &&
+                (formats.Support1 & required) == required)
+                for (UINT count : {2u, 4u, 8u}) {
+                    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{};
+                    q.Format = format;
+                    q.SampleCount = count;
+                    if (SUCCEEDED(device_->CheckFeatureSupport(
+                            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &q, sizeof(q))) &&
+                        q.NumQualityLevels)
+                        mask |= count;
+                }
+            return mask;
+        };
+        query_sample_masks(hw, [&](std::string_view format, bool depth) {
+            return samples(format_of(format),
+                           depth ? D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL
+                                 : (D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE |
+                                    D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET));
+        });
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 ray{};
+        if (SUCCEEDED(
+                device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &ray, sizeof(ray)))) {
+            hw.dxrTier = static_cast<unsigned>(ray.RaytracingTier);
+            hw.accelerationStructure = hw.rayPipeline = hw.dxrTier >= 10;
+        }
+        for (int model = 0x69; model >= 0x60; --model) {
+            D3D12_FEATURE_DATA_SHADER_MODEL sm{static_cast<D3D_SHADER_MODEL>(model)};
+            if (SUCCEEDED(
+                    device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
+                hw.shaderModel = (sm.HighestShaderModel >> 4) * 10 + (sm.HighestShaderModel & 15);
+                break;
+            }
+        }
+        hw.inlineRayQuery = hw.dxrTier>=11 && hw.shaderModel>=65;
         pipelineCachePath_ = pipeline_cache_path(device_);
         {
             auto &cacheData = pipelineCacheData_;
@@ -844,7 +1021,7 @@ class DirectX12Backend final : public IRenderBackend {
             }
         }
         D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
-        srvHeapDesc.NumDescriptors = 1024;
+        srvHeapDesc.NumDescriptors = resourceHeapCapacity;
         srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device_->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap_))))
@@ -856,10 +1033,14 @@ class DirectX12Backend final : public IRenderBackend {
             return false;
         cpuSrvStride_ = srvStride_;
         D3D12_DESCRIPTOR_HEAP_DESC samplerHeapDesc{};
-        samplerHeapDesc.NumDescriptors = 256;
+        samplerHeapDesc.NumDescriptors = samplerHeapCapacity;
         samplerHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
         samplerHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device_->CreateDescriptorHeap(&samplerHeapDesc, IID_PPV_ARGS(&samplerHeap_))))
+            return false;
+        // CopyDescriptorsSimple requires a non-shader-visible source for arrays.
+        samplerHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        if (FAILED(device_->CreateDescriptorHeap(&samplerHeapDesc, IID_PPV_ARGS(&cpuSamplerHeap_))))
             return false;
         samplerStride_ =
             device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -888,7 +1069,15 @@ class DirectX12Backend final : public IRenderBackend {
                 factory->Release();
             }
         }
+        if (config.nativeWindow && !swapChain_) {
+            lastError_ = "D3D12 swapchain creation failed";
+            return false;
+        }
         if (swapChain_) {
+            if (config.requestHDR && try_scrgb(swapChain_, config.width, config.height)) {
+                swapchainFormat_ = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                capabilities_.displayEncoding = DisplayEncoding::ScRGB;
+            }
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
             heapDesc.NumDescriptors = 64;
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -963,8 +1152,26 @@ class DirectX12Backend final : public IRenderBackend {
             if (!fenceEvent_)
                 return false;
         }
+#ifdef SHINKOU_RAY_SHADERS
+        hw.rayShaderAvailable = true;
+        if (config.enableRayTracing && hw.inlineRayQuery && hw.rayShaderAvailable) {
+            try {
+                dxr_ = std::make_unique<DxrQueries>();
+                dxr_->initialize(device_);
+                hw.rayApi = RayTracingApi::DXR11;
+                capabilities_.supportsRayTracing = true;
+            } catch (const std::exception &e) {
+                hw.rayDiagnostic = e.what();
+                std::fprintf(stderr, "DXR unavailable: %s\n", e.what());
+                dxr_.reset();
+            }
+        }
+#endif
         capabilities_.api = BackendApi::DirectX12;
         capabilities_.deviceReady = true;
+        upscalers_.probe(hw);
+        capabilities_.supportsDlss =
+            config.enableDlss && hw.adapter.vendor() == GpuVendor::Nvidia && dlss_.initialize(ngx::Api::D3D12, device_);
         capabilities_.deviceState = RenderDeviceState::Ready;
 #if defined(SHINKOU_WITH_IMGUI)
         capabilities_.supportsImGui = true;
@@ -976,12 +1183,14 @@ class DirectX12Backend final : public IRenderBackend {
         capabilities_.supportsEditorModelRendering = true;
         capabilities_.supportsTextureReadback = true;
         capabilities_.supportsCompute = true;
+        capabilities_.supportsComputeSkinning = true;
         D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
         const bool optionsAvailable = SUCCEEDED(
             device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
         capabilities_.supportsBindless =
             optionsAvailable && options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2;
         capabilities_.supportsMultiDrawIndirect = true;
+        capabilities_.supportsIndirectFirstInstance = true;
         capabilities_.supportsDedicatedComputeQueue = false;
         capabilities_.supportsDedicatedCopyQueue = false;
         capabilities_.supportsGpuMemoryAllocator = true;
@@ -1061,7 +1270,8 @@ class DirectX12Backend final : public IRenderBackend {
             return false;
         dsvHandle_ = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
         device_->CreateDepthStencilView(depthBuffer_, nullptr, dsvHandle_);
-        dsvCursor_ = 1;
+        // Slot zero belongs to the swapchain. Other live and cached depth
+        // targets keep their descriptors across ResizeBuffers.
         return true;
     }
     static DXGI_FORMAT format_of(std::string_view format) {
@@ -1069,6 +1279,10 @@ class DirectX12Backend final : public IRenderBackend {
             return DXGI_FORMAT_B8G8R8A8_UNORM;
         if (format == "rgba16f")
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (format == "rgb10a2")
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (format == "rg16f")
+            return DXGI_FORMAT_R16G16_FLOAT;
         if (format == "r32f")
             return DXGI_FORMAT_R32_FLOAT;
         if (format == "d24s8")
@@ -1092,13 +1306,28 @@ class DirectX12Backend final : public IRenderBackend {
                format == DXGI_FORMAT_BC5_UNORM || format == DXGI_FORMAT_BC6H_UF16 ||
                format == DXGI_FORMAT_BC7_UNORM;
     }
+    // Transients are created before begin_frame. Reclaim a matching idle
+    // descriptor under pressure without waiting for a still-running frame.
+    void reclaim_texture_slot(bool ResourceRecord::*valid, const std::vector<UINT> &freeSlots) {
+        if (frameActive_ || !fence_)
+            return;
+        collect_garbage();
+        if (!freeSlots.empty() || fence_->GetCompletedValue() < fenceValue_)
+            return;
+        if (transientTextures_.evict_one(
+                [valid](const ResourceRecord &record) { return record.*valid; },
+                [this](auto &old) { defer_release(old); }))
+            collect_garbage();
+    }
     bool take_srv_slot(UINT &slot) {
+        if (freeSrvSlots_.empty() && srvCursor_ >= resourceHeapCapacity)
+            reclaim_texture_slot(&ResourceRecord::srvValid, freeSrvSlots_);
         if (!freeSrvSlots_.empty()) {
             slot = freeSrvSlots_.back();
             freeSrvSlots_.pop_back();
             return true;
         }
-        if (srvCursor_ >= 1024)
+        if (srvCursor_ >= resourceHeapCapacity)
             return false;
         slot = srvCursor_++;
         return true;
@@ -1122,14 +1351,14 @@ class DirectX12Backend final : public IRenderBackend {
                                 freeSrvSlots_.begin() + static_cast<std::ptrdiff_t>(index + count));
             return true;
         }
-        if (count > 1024u - srvCursor_)
+        if (count > resourceHeapCapacity - srvCursor_)
             return false;
         base = srvCursor_;
         srvCursor_ += count;
         return true;
     }
     void release_srv_slot(UINT slot) {
-        if (slot < 1024)
+        if (slot < resourceHeapCapacity)
             freeSrvSlots_.push_back(slot);
     }
     bool take_sampler_slot(UINT &slot) {
@@ -1138,7 +1367,7 @@ class DirectX12Backend final : public IRenderBackend {
             freeSamplerSlots_.pop_back();
             return true;
         }
-        if (samplerCursor_ >= 256)
+        if (samplerCursor_ >= samplerHeapCapacity)
             return false;
         slot = samplerCursor_++;
         return true;
@@ -1163,14 +1392,14 @@ class DirectX12Backend final : public IRenderBackend {
                                         static_cast<std::ptrdiff_t>(index + count));
             return true;
         }
-        if (count > 256u - samplerCursor_)
+        if (count > samplerHeapCapacity - samplerCursor_)
             return false;
         base = samplerCursor_;
         samplerCursor_ += count;
         return true;
     }
     void release_sampler_slot(UINT slot) {
-        if (slot < 256)
+        if (slot < samplerHeapCapacity)
             freeSamplerSlots_.push_back(slot);
     }
     void release_sampler_range(const ResourceRecord::MaterialDescriptorRange &range) {
@@ -1189,9 +1418,15 @@ class DirectX12Backend final : public IRenderBackend {
         record.materialRanges.clear();
         record.materialRangesValid = false;
     }
+    // Recording may retire resources before end_frame signals the submission
+    // fence. Resolve that fence only after recording closes, including any
+    // intermediate signals for secondary viewports.
+    std::uint64_t retirement_fence() const noexcept {
+        return frameActive_ ? UINT64_MAX : fenceValue_;
+    }
     void defer_material_ranges(ResourceRecord &record) {
         if (!record.materialRanges.empty()) {
-            retiredMaterialRanges_.push_back({fenceValue_, std::move(record.materialRanges)});
+            retiredMaterialRanges_.push_back({retirement_fence(), std::move(record.materialRanges)});
         }
         record.materialRanges.clear();
         record.materialRangesValid = false;
@@ -1205,13 +1440,40 @@ class DirectX12Backend final : public IRenderBackend {
             return D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         return D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     }
+    struct DescriptorView {
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+    };
+    DescriptorView descriptor_view(ResourceHandle handle, D3D12_DESCRIPTOR_RANGE_TYPE type) const {
+        const auto it = resources_.find(handle.id);
+        if (it == resources_.end() || handle.kind != it->second.kind)
+            return {};
+        const auto &record = it->second;
+        switch (type) {
+        case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
+            if (record.cbvValid)
+                return {record.cbvCpu, record.cbvGpu};
+            break;
+        case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
+            if (record.uavValid)
+                return {record.uavCpu, record.uavGpu};
+            break;
+        case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
+            if (record.srvValid)
+                return {record.srvCpu, record.srvGpu};
+            break;
+        case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
+            if (record.samplerValid)
+                return {record.samplerCpu, record.samplerGpu};
+            break;
+        }
+        return {};
+    }
     bool build_material_descriptor_ranges(ResourceRecord &material, ResourceRecord &pipeline) {
         release_material_ranges(material);
         for (const auto &binding : material.material.bindings) {
-            const auto handles = binding.resources.empty()
-                                     ? std::vector<ResourceHandle>{binding.resource}
-                                     : binding.resources;
-            if (handles.empty() || (handles.size() == 1 && !handles.front())) {
+            const auto count = descriptor_binding_resource_count(binding);
+            if (!count) {
                 lastError_ = "D3D12 material binding '" + binding.name + "' has no resources";
                 release_material_ranges(material);
                 return false;
@@ -1224,8 +1486,13 @@ class DirectX12Backend final : public IRenderBackend {
                 release_material_ranges(material);
                 return false;
             }
+            // Each root parameter contains one range. A scalar is already
+            // contiguous in its resource's permanently assigned GPU slot.
+            // Only arrays require owned copies and subsequent range retirement.
+            if (count == 1)
+                continue;
             ResourceRecord::MaterialDescriptorRange range{};
-            range.count = static_cast<UINT>(handles.size());
+            range.count = count;
             range.samplerHeap = rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             const bool allocated = range.samplerHeap ? take_sampler_range(range.count, range.base)
                                                      : take_srv_range(range.count, range.base);
@@ -1238,49 +1505,10 @@ class DirectX12Backend final : public IRenderBackend {
             }
             material.materialRanges[key] = range;
             for (UINT index = 0; index < range.count; ++index) {
-                const auto resource = resources_.find(handles[index].id);
-                if (resource == resources_.end()) {
-                    lastError_ = "D3D12 material binding '" + binding.name +
-                                 "' contains an invalid resource";
-                    release_material_ranges(material);
-                    return false;
-                }
-                D3D12_CPU_DESCRIPTOR_HANDLE source{};
-                if (binding.type == DescriptorType::Sampler) {
-                    if (!resource->second.samplerValid) {
-                        lastError_ = "D3D12 sampler binding '" + binding.name +
-                                     "' contains an invalid sampler";
-                        release_material_ranges(material);
-                        return false;
-                    }
-                    source = resource->second.samplerCpu;
-                } else if (binding.type == DescriptorType::UniformBuffer) {
-                    if (!resource->second.cbvValid) {
-                        lastError_ = "D3D12 uniform buffer binding '" + binding.name +
-                                     "' contains an invalid buffer";
-                        release_material_ranges(material);
-                        return false;
-                    }
-                    source = resource->second.cbvCpu;
-                } else if (binding.type == DescriptorType::StorageBuffer ||
-                           binding.type == DescriptorType::StorageTexture) {
-                    if (!resource->second.uavValid) {
-                        lastError_ = "D3D12 storage binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        release_material_ranges(material);
-                        return false;
-                    }
-                    source = resource->second.uavCpu;
-                } else {
-                    if (!resource->second.srvValid) {
-                        lastError_ = "D3D12 shader resource binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        release_material_ranges(material);
-                        return false;
-                    }
-                    source = resource->second.srvCpu;
-                }
+                const auto source = descriptor_view(binding.resources[index], rangeType).cpu;
                 if (!source.ptr) {
+                    lastError_ = "D3D12 material binding '" + binding.name +
+                                 "' contains an invalid descriptor at index " + std::to_string(index);
                     release_material_ranges(material);
                     return false;
                 }
@@ -1307,6 +1535,8 @@ class DirectX12Backend final : public IRenderBackend {
         return gpu;
     }
     bool take_rtv_slot(UINT &slot) {
+        if (freeRtvSlots_.empty() && rtvCursor_ >= 64)
+            reclaim_texture_slot(&ResourceRecord::rtvValid, freeRtvSlots_);
         if (!freeRtvSlots_.empty()) {
             slot = freeRtvSlots_.back();
             freeRtvSlots_.pop_back();
@@ -1322,6 +1552,8 @@ class DirectX12Backend final : public IRenderBackend {
             freeRtvSlots_.push_back(slot);
     }
     bool take_dsv_slot(UINT &slot) {
+        if (freeDsvSlots_.empty() && dsvCursor_ >= 64)
+            reclaim_texture_slot(&ResourceRecord::dsvValid, freeDsvSlots_);
         if (!freeDsvSlots_.empty()) {
             slot = freeDsvSlots_.back();
             freeDsvSlots_.pop_back();
@@ -1436,7 +1668,13 @@ class DirectX12Backend final : public IRenderBackend {
         if (capacity == 0)
             return nullptr;
         D3D12_HEAP_DESC description{};
-        description.SizeInBytes = capacity;
+        // A shared block may receive MSAA textures after ordinary resources.
+        // The native heap and the suballocation must both satisfy alignment.
+        constexpr UINT64 alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+        if (capacity > UINT64_MAX - (alignment - 1))
+            return nullptr;
+        description.Alignment = alignment;
+        description.SizeInBytes = (UINT64(capacity) + alignment - 1) & ~(alignment - 1);
         description.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         description.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
         description.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
@@ -1460,6 +1698,9 @@ class DirectX12Backend final : public IRenderBackend {
         const auto allocationInfo = device_->GetResourceAllocationInfo(0, 1, &native);
         if (allocationInfo.SizeInBytes == 0 || allocationInfo.SizeInBytes == UINT64_MAX)
             return false;
+        if (native.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+            record.size = static_cast<std::size_t>(
+                std::min<UINT64>(allocationInfo.SizeInBytes, SIZE_MAX));
         const auto allocation = gpuMemoryAllocator_.allocate(
             static_cast<std::size_t>(allocationInfo.SizeInBytes),
             static_cast<std::size_t>(allocationInfo.Alignment), 0, GpuMemoryLifetime::Persistent);
@@ -1497,7 +1738,13 @@ class DirectX12Backend final : public IRenderBackend {
         record.gpuAllocation = {};
         record.placedResource = false;
     }
-    NativeTextureCache<ResourceRecord> transientTextures_;
+    // Keep room in the 64-slot RTV and DSV heaps for live render targets.
+    NativeTextureCache<ResourceRecord> transientTextures_{32};
+    void defer_release(ResourceRecord &record) {
+        if (!record.alias && record.resource)
+            resourceStates_.erase(record.resource);
+        retiredResources_.emplace_back(retirement_fence(), std::move(record));
+    }
     bool create_transient_resource(ResourceHandle handle,
                                    const ResourceDesc &description) override {
         if (auto reused = transientTextures_.take(handle, description)) {
@@ -1508,13 +1755,15 @@ class DirectX12Backend final : public IRenderBackend {
         }
         if (!create_resource(handle, description))
             return false;
-        transientTextures_.track(handle, description);
+        if (std::holds_alternative<TextureDesc>(description))
+            transientTextures_.track(handle, description, resources_.at(handle.id).size);
         return true;
     }
     void retire_transient_resource(ResourceHandle handle, bool reusable) override {
         const auto found = resources_.find(handle.id);
         if (reusable && found != resources_.end() && !found->second.alias &&
-            transientTextures_.recycle(handle, found->second)) {
+            transientTextures_.recycle(handle, found->second,
+                                       [this](auto &old) { defer_release(old); })) {
             resources_.erase(found);
             return;
         }
@@ -1539,7 +1788,7 @@ class DirectX12Backend final : public IRenderBackend {
                 using T = std::decay_t<decltype(desc)>;
                 if constexpr (std::is_same_v<T, TextureDesc>) {
                     TexturePhysicalImagePlan plan;
-                    if (!prepare_backend_texture(desc, BackendApi::DirectX12, plan, lastError_))
+                    if (!prepare_backend_texture(desc, BackendApi::DirectX12, capabilities_.hardware, plan, lastError_))
                         return;
                     D3D12_RESOURCE_DESC native{};
                     native.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1657,7 +1906,7 @@ class DirectX12Backend final : public IRenderBackend {
                         record.dsvValid = true;
                     }
                 } else if constexpr (std::is_same_v<T, SamplerDesc>) {
-                    if (!samplerHeap_) {
+                    if (!samplerHeap_ || !cpuSamplerHeap_) {
                         resourceCreationFailed = true;
                         return;
                     }
@@ -1675,14 +1924,23 @@ class DirectX12Backend final : public IRenderBackend {
                                                                 : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
                     sampler.AddressW = desc.addressW == "clamp" ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP
                                                                 : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                    sampler.MaxAnisotropy = static_cast<UINT>(std::max(1.0f, desc.maxAnisotropy));
+                    sampler.MaxAnisotropy =
+                        static_cast<UINT>(std::clamp(desc.maxAnisotropy, 1.0f, 16.0f));
+                    if (sampler.MaxAnisotropy > 1 && desc.filter != "nearest")
+                        sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+                    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+                    if (desc.compareEnable)
+                        sampler.Filter = static_cast<D3D12_FILTER>(sampler.Filter | 0x80);
                     sampler.ComparisonFunc = desc.compareEnable ? D3D12_COMPARISON_FUNC_LESS_EQUAL
-                                                                : D3D12_COMPARISON_FUNC_ALWAYS;
-                    auto cpu = samplerHeap_->GetCPUDescriptorHandleForHeapStart();
+                                                                : D3D12_COMPARISON_FUNC_NEVER;
+                    auto cpu = cpuSamplerHeap_->GetCPUDescriptorHandleForHeapStart();
                     cpu.ptr += static_cast<SIZE_T>(slot) * samplerStride_;
                     auto gpu = samplerHeap_->GetGPUDescriptorHandleForHeapStart();
                     gpu.ptr += static_cast<UINT64>(slot) * samplerStride_;
                     device_->CreateSampler(&sampler, cpu);
+                    auto visible = samplerHeap_->GetCPUDescriptorHandleForHeapStart();
+                    visible.ptr += static_cast<SIZE_T>(slot) * samplerStride_;
+                    device_->CopyDescriptorsSimple(1, visible, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                     record.samplerCpu = cpu;
                     record.samplerGpu = gpu;
                     record.samplerIndex = slot;
@@ -1726,10 +1984,10 @@ class DirectX12Backend final : public IRenderBackend {
                                     ? D3D12_HEAP_TYPE_DEFAULT
                                     : D3D12_HEAP_TYPE_UPLOAD;
                     record.uploadHeap = heap.Type == D3D12_HEAP_TYPE_UPLOAD;
-                    if (desc.indirectBuffer)
-                        record.state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-                    else if (!desc.initialData.empty())
+                    if (record.uploadHeap)
                         record.state = D3D12_RESOURCE_STATE_GENERIC_READ;
+                    else if (desc.indirectBuffer)
+                        record.state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                     record.nativeDescription = native;
                     // Upload heaps have stricter placement rules and are kept on
                     // the committed path. Default GPU buffers use the pooled
@@ -1753,14 +2011,16 @@ class DirectX12Backend final : public IRenderBackend {
                         if (FAILED(result))
                             append_d3d12_diagnostics("buffer committed resource creation", result);
                     }
-                    if (record.resource && !desc.initialData.empty()) {
+                    if (record.resource && record.uploadHeap && !desc.initialData.empty()) {
                         void *mapped = nullptr;
                         D3D12_RANGE range{0, 0};
-                        if (SUCCEEDED(record.resource->Map(0, &range, &mapped))) {
-                            std::memcpy(mapped, desc.initialData.data(),
-                                        std::min<std::size_t>(desc.initialData.size(), desc.size));
-                            record.resource->Unmap(0, nullptr);
+                        if (FAILED(record.resource->Map(0, &range, &mapped))) {
+                            resourceCreationFailed = true;
+                            return;
                         }
+                        std::memcpy(mapped, desc.initialData.data(),
+                                    std::min<std::size_t>(desc.initialData.size(), desc.size));
+                        record.resource->Unmap(0, nullptr);
                     }
                     if (record.resource && desc.structuredBuffer && desc.stride != 0) {
                         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -1961,8 +2221,12 @@ class DirectX12Backend final : public IRenderBackend {
         }
         void *mapped = nullptr;
         D3D12_RANGE range{0, 0};
-        const auto mapResult = it->second.resource->Map(0, &range, &mapped);
-        if (SUCCEEDED(mapResult)) {
+        if (it->second.uploadHeap) {
+            const auto mapResult = it->second.resource->Map(0, &range, &mapped);
+            if (FAILED(mapResult)) {
+                append_d3d12_diagnostics("upload buffer map", mapResult);
+                return false;
+            }
             std::memcpy(static_cast<std::uint8_t *>(mapped) + update.offset, update.data.data(),
                         update.data.size());
             it->second.resource->Unmap(0, nullptr);
@@ -2281,7 +2545,16 @@ class DirectX12Backend final : public IRenderBackend {
             ++stats_.barriers;
         };
         addBarrier(sourceIt->second.resource, sourceState, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-        addBarrier(destinationIt->second.resource, destinationState,
+        // A placed target needs a clear, copy or discard before its first
+        // resolve. Every subresource is overwritten by this full resolve.
+        auto beforeResolve = destinationState;
+        if (destinationIt->second.placedResource &&
+            (destinationDescription.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            addBarrier(destinationIt->second.resource, beforeResolve, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            commandList_->DiscardResource(destinationIt->second.resource, nullptr);
+            beforeResolve = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        addBarrier(destinationIt->second.resource, beforeResolve,
                    D3D12_RESOURCE_STATE_RESOLVE_DEST);
         for (UINT layer = 0; layer < sourceDescription.DepthOrArraySize; ++layer) {
             for (UINT mip = 0; mip < sourceDescription.MipLevels; ++mip) {
@@ -2383,7 +2656,7 @@ class DirectX12Backend final : public IRenderBackend {
         const auto it = bindlessTables_.find(table.id);
         if (it == bindlessTables_.end())
             return;
-        retiredBindlessTables_.push_back({fenceValue_, it->second});
+        retiredBindlessTables_.push_back({retirement_fence(), it->second});
         bindlessTables_.erase(it);
     }
     void bind_bindless_table(BindlessTableHandle table) override {
@@ -2393,7 +2666,7 @@ class DirectX12Backend final : public IRenderBackend {
         boundBindlessTable_ = table.id;
         ID3D12DescriptorHeap *heaps[] = {srvHeap_};
         commandList_->SetDescriptorHeaps(1, heaps);
-        if (!boundPipeline_ || !boundPipeline_->rootSignature || !boundPipeline_->pipelineState)
+        if (!has_bound_pipeline_state() || !boundPipeline_->rootSignature)
             return;
         auto gpu = srvHeap_->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += static_cast<UINT64>(it->second.baseIndex) * srvStride_;
@@ -2416,18 +2689,24 @@ class DirectX12Backend final : public IRenderBackend {
             boundMaterial_ = nullptr;
         if (it->second.kind == ResourceKind::Material)
             defer_material_ranges(it->second);
-        if (!it->second.alias && it->second.resource)
-            resourceStates_.erase(it->second.resource);
-        retiredResources_.push_back({fenceValue_, std::move(it->second)});
+        defer_release(it->second);
         resources_.erase(it);
     }
     void collect_garbage() override {
         release_completed_uploads();
         const auto completed = fence_ ? fence_->GetCompletedValue() : UINT64_MAX;
+        const auto stillInUse = [&](std::uint64_t &value) {
+            if (value == UINT64_MAX) {
+                if (frameActive_)
+                    return true;
+                value = fenceValue_;
+            }
+            return value > completed;
+        };
         retiredBindlessTables_.erase(
             std::remove_if(retiredBindlessTables_.begin(), retiredBindlessTables_.end(),
                            [&](auto &retired) {
-                               if (retired.first != 0 && retired.first > completed)
+                               if (stillInUse(retired.first))
                                    return false;
                                for (std::uint32_t slot = 0; slot < retired.second.capacity;
                                     ++slot) {
@@ -2439,7 +2718,7 @@ class DirectX12Backend final : public IRenderBackend {
         retiredMaterialRanges_.erase(
             std::remove_if(retiredMaterialRanges_.begin(), retiredMaterialRanges_.end(),
                            [&](auto &retired) {
-                               if (retired.first != 0 && retired.first > completed)
+                               if (stillInUse(retired.first))
                                    return false;
                                for (const auto &[key, range] : retired.second) {
                                    (void)key;
@@ -2451,7 +2730,7 @@ class DirectX12Backend final : public IRenderBackend {
         retiredResources_.erase(
             std::remove_if(retiredResources_.begin(), retiredResources_.end(),
                            [&](auto &retired) {
-                               if (retired.first != 0 && retired.first > completed)
+                               if (stillInUse(retired.first))
                                    return false;
                                // Alias records share the physical resource's descriptor slots.
                                // They retain the COM resource, but must never return the
@@ -2605,7 +2884,9 @@ class DirectX12Backend final : public IRenderBackend {
             lastError_ = "D3D12 color target handle has no valid render-target view";
             return;
         }
-        if (!color) {
+        // Empty attachments mean the swapchain. A depth-only pass has no RTV.
+        const bool backbuffer = !color && !depth;
+        if (backbuffer) {
             colorHandle = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
             colorHandle.ptr += static_cast<SIZE_T>(frameIndex_) * rtvStride_;
         }
@@ -2617,7 +2898,8 @@ class DirectX12Backend final : public IRenderBackend {
             }
             depthHandle = depthIt->second.dsvCpu;
         }
-        commandList_->OMSetRenderTargets(color ? 1u : 0u, color ? &colorHandle : nullptr, FALSE,
+        const bool hasColor = color || backbuffer;
+        commandList_->OMSetRenderTargets(hasColor ? 1u : 0u, hasColor ? &colorHandle : nullptr, FALSE,
                                          depthHandle.ptr ? &depthHandle : nullptr);
         currentRenderTarget_ = color ? color.id : depth.id;
         currentDepthTarget_ = depth.id;
@@ -2785,8 +3067,108 @@ class DirectX12Backend final : public IRenderBackend {
         }
         return true;
     }
+    bool create_graphics_root(ResourceRecord &record) {
+        std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
+        std::vector<std::uint64_t> keys;
+        const auto addBinding = [&](std::uint32_t space, std::uint32_t slot,
+                                    D3D12_DESCRIPTOR_RANGE_TYPE type, std::uint32_t count = 1,
+                                    bool unbounded = false) {
+            const auto key = d3d12_binding_key(space, slot, type);
+            const auto existing = std::find(keys.begin(), keys.end(), key);
+            if (existing != keys.end()) {
+                const auto index = static_cast<std::size_t>(std::distance(keys.begin(), existing));
+                return ranges[index].RangeType == type &&
+                       ranges[index].NumDescriptors == (unbounded ? UINT_MAX : count);
+            }
+            if (keys.size() >= 64)
+                return false;
+            D3D12_DESCRIPTOR_RANGE range{};
+            range.RangeType = type;
+            range.BaseShaderRegister = slot;
+            range.RegisterSpace = space;
+            range.NumDescriptors = unbounded ? UINT_MAX : count;
+            ranges.push_back(range);
+            keys.push_back(key);
+            return true;
+        };
+        const auto addReflected = [&](const ShaderBinding &binding) {
+            if (binding.count == 0 && !binding.unbounded)
+                return false;
+            if (binding.type == "sampler")
+                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                                  binding.count, binding.unbounded);
+            if (binding.type == "uniform_buffer")
+                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                                  binding.count, binding.unbounded);
+            if (binding.type == "storage_buffer" || binding.type == "storage_texture")
+                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                                  binding.count, binding.unbounded);
+            return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                              binding.count, binding.unbounded);
+        };
+        for (const auto shaderId : {record.pipeline.vertexShader, record.pipeline.fragmentShader}) {
+            const auto shader = resources_.find(shaderId);
+            if (shader == resources_.end())
+                continue;
+            for (const auto &reflected : shader->second.shaderBindings)
+                if (!addReflected(reflected))
+                    return false;
+        }
+        std::vector<D3D12_ROOT_PARAMETER> parameters(ranges.size());
+        record.rootParameters.clear();
+        for (UINT i = 0; i < ranges.size(); ++i) {
+            parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            parameters[i].DescriptorTable.NumDescriptorRanges = 1;
+            parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
+            record.rootParameters[keys[i]] = i;
+        }
+        D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+        rootDesc.NumParameters = static_cast<UINT>(parameters.size());
+        rootDesc.pParameters = parameters.data();
+        rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        ID3DBlob *serialized = nullptr;
+        ID3DBlob *errors = nullptr;
+        const auto serializeResult = D3D12SerializeRootSignature(
+            &rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
+        if (FAILED(serializeResult)) {
+            lastError_ = "D3D12 graphics root signature serialization failed hr=" +
+                         std::to_string(static_cast<long long>(serializeResult));
+            if (errors && errors->GetBufferPointer()) {
+                lastError_ += " [" +
+                              std::string(static_cast<const char *>(errors->GetBufferPointer()),
+                                          errors->GetBufferSize()) +
+                              "]";
+            }
+            if (errors)
+                errors->Release();
+            return false;
+        }
+        const HRESULT rootResult = device_->CreateRootSignature(
+            0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            IID_PPV_ARGS(&record.rootSignature));
+        serialized->Release();
+        if (FAILED(rootResult)) {
+            append_d3d12_diagnostics("graphics root signature creation", rootResult);
+            return false;
+        }
+        return true;
+    }
+    bool has_bound_pipeline_state() const {
+        if (!boundPipeline_)
+            return false;
+        return !boundPipeline_->pipeline.computeShader && depth_only_target()
+                   ? boundPipeline_->depthOnlyPipeline != nullptr
+                   : boundPipeline_->pipelineState != nullptr;
+    }
+    bool depth_only_target() const {
+        const auto target = resources_.find(currentRenderTarget_);
+        return target != resources_.end() && target->second.kind == ResourceKind::DepthStencil;
+    }
     bool ensure_pipeline(ResourceRecord &record) {
-        if (record.pipelineState)
+        const bool depthOnly = !record.pipeline.computeShader && depth_only_target();
+        auto &state = depthOnly ? record.depthOnlyPipeline : record.pipelineState;
+        if (state)
             return true;
         if (!device_ || !commandList_)
             return false;
@@ -2918,90 +3300,8 @@ class DirectX12Backend final : public IRenderBackend {
             lastError_ = "D3D12 graphics pipeline references missing or empty shader bytecode";
             return false;
         }
-        std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
-        std::vector<std::uint64_t> keys;
-        const auto addBinding = [&](std::uint32_t space, std::uint32_t slot,
-                                    D3D12_DESCRIPTOR_RANGE_TYPE type, std::uint32_t count = 1,
-                                    bool unbounded = false) {
-            const auto key = d3d12_binding_key(space, slot, type);
-            const auto existing = std::find(keys.begin(), keys.end(), key);
-            if (existing != keys.end()) {
-                const auto index = static_cast<std::size_t>(std::distance(keys.begin(), existing));
-                return ranges[index].RangeType == type &&
-                       ranges[index].NumDescriptors == (unbounded ? UINT_MAX : count);
-            }
-            if (keys.size() >= 64)
-                return false;
-            D3D12_DESCRIPTOR_RANGE range{};
-            range.RangeType = type;
-            range.BaseShaderRegister = slot;
-            range.RegisterSpace = space;
-            range.NumDescriptors = unbounded ? UINT_MAX : count;
-            ranges.push_back(range);
-            keys.push_back(key);
-            return true;
-        };
-        const auto addReflected = [&](const ShaderBinding &binding) {
-            if (binding.count == 0 && !binding.unbounded)
-                return false;
-            if (binding.type == "sampler")
-                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-                                  binding.count, binding.unbounded);
-            if (binding.type == "uniform_buffer")
-                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
-                                  binding.count, binding.unbounded);
-            if (binding.type == "storage_buffer" || binding.type == "storage_texture")
-                return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                                  binding.count, binding.unbounded);
-            return addBinding(binding.space, binding.slot, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                              binding.count, binding.unbounded);
-        };
-        for (const auto shaderId : {record.pipeline.vertexShader, record.pipeline.fragmentShader}) {
-            const auto shader = resources_.find(shaderId);
-            if (shader == resources_.end())
-                continue;
-            for (const auto &reflected : shader->second.shaderBindings)
-                if (!addReflected(reflected))
-                    return false;
-        }
-        std::vector<D3D12_ROOT_PARAMETER> parameters(ranges.size());
-        record.rootParameters.clear();
-        for (UINT i = 0; i < ranges.size(); ++i) {
-            parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            parameters[i].DescriptorTable.NumDescriptorRanges = 1;
-            parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
-            record.rootParameters[keys[i]] = i;
-        }
-        D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-        rootDesc.NumParameters = static_cast<UINT>(parameters.size());
-        rootDesc.pParameters = parameters.data();
-        rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-        ID3DBlob *serialized = nullptr;
-        ID3DBlob *errors = nullptr;
-        const auto serializeResult = D3D12SerializeRootSignature(
-            &rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
-        if (FAILED(serializeResult)) {
-            lastError_ = "D3D12 graphics root signature serialization failed hr=" +
-                         std::to_string(static_cast<long long>(serializeResult));
-            if (errors && errors->GetBufferPointer()) {
-                lastError_ += " [" +
-                              std::string(static_cast<const char *>(errors->GetBufferPointer()),
-                                          errors->GetBufferSize()) +
-                              "]";
-            }
-            if (errors)
-                errors->Release();
+        if (!record.rootSignature && !create_graphics_root(record))
             return false;
-        }
-        const HRESULT rootResult = device_->CreateRootSignature(
-            0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-            IID_PPV_ARGS(&record.rootSignature));
-        serialized->Release();
-        if (FAILED(rootResult)) {
-            append_d3d12_diagnostics("graphics root signature creation", rootResult);
-            return false;
-        }
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = record.rootSignature;
         pipeline.VS = {vertex->second.shaderBytecode.data(), vertex->second.shaderBytecode.size()};
@@ -3024,6 +3324,7 @@ class DirectX12Backend final : public IRenderBackend {
         pipeline.RasterizerState.FillMode = fill_mode(record.pipeline.fillMode);
         pipeline.RasterizerState.CullMode = cull_mode(record.pipeline.cullMode);
         fill_dxgi_raster(pipeline.RasterizerState, record.pipeline.rasterizerState);
+        pipeline.RasterizerState.MultisampleEnable = record.pipeline.sampleCount > 1;
         const auto attachments = resolve_blend_attachments(record.pipeline);
         pipeline.BlendState.IndependentBlendEnable = attachments.size() > 1;
         for (std::size_t index = 0; index < attachments.size(); ++index)
@@ -3034,7 +3335,7 @@ class DirectX12Backend final : public IRenderBackend {
         const auto colorFormats = record.pipeline.colorFormats.empty()
                                       ? std::vector<std::string>{record.pipeline.colorFormat}
                                       : record.pipeline.colorFormats;
-        pipeline.NumRenderTargets = static_cast<UINT>(colorFormats.size());
+        pipeline.NumRenderTargets = depthOnly ? 0u : static_cast<UINT>(colorFormats.size());
         for (UINT index = 0; index < pipeline.NumRenderTargets; ++index) {
             pipeline.RTVFormats[index] = format_of(colorFormats[index]);
         }
@@ -3046,19 +3347,19 @@ class DirectX12Backend final : public IRenderBackend {
             pipeline.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         }
         pipeline.SampleDesc.Count = record.pipeline.sampleCount;
-        const auto cacheName = pipeline_library_name(record.pipeline, vertex->second.shaderBytecode,
-                                                     fragment->second.shaderBytecode);
+        auto cacheName = pipeline_library_name(record.pipeline, vertex->second.shaderBytecode,
+                                               fragment->second.shaderBytecode);
+        if (depthOnly)
+            cacheName += L"_depth";
         if (pipelineLibrary_ &&
             SUCCEEDED(pipelineLibrary_->LoadGraphicsPipeline(
-                cacheName.c_str(), &pipeline, IID_PPV_ARGS(&record.pipelineState)))) {
+                cacheName.c_str(), &pipeline, IID_PPV_ARGS(&state)))) {
             ++stats_.pipelineCacheHits;
             return true;
         }
         const auto pipelineResult =
-            device_->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&record.pipelineState));
+            device_->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&state));
         if (FAILED(pipelineResult)) {
-            record.rootSignature->Release();
-            record.rootSignature = nullptr;
             lastError_ = "D3D12 graphics pipeline creation failed hr=" +
                          std::to_string(static_cast<long long>(pipelineResult));
             ID3D12InfoQueue *infoQueue = nullptr;
@@ -3083,20 +3384,12 @@ class DirectX12Backend final : public IRenderBackend {
             return false;
         }
         if (pipelineLibrary_)
-            pipelineLibrary_->StorePipeline(cacheName.c_str(), record.pipelineState);
-        auto depthOnly = pipeline;
-        depthOnly.NumRenderTargets = 0;
-        depthOnly.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
-        if (FAILED(device_->CreateGraphicsPipelineState(&depthOnly,
-                                                        IID_PPV_ARGS(&record.depthOnlyPipeline))) &&
-            record.depthOnlyPipeline) {
-            record.depthOnlyPipeline->Release();
-            record.depthOnlyPipeline = nullptr;
-        }
+            pipelineLibrary_->StorePipeline(cacheName.c_str(), state);
         return true;
     }
     void begin_frame() override {
         ++stats_.frames;
+        transientTextures_.begin_frame([this](auto &old) { defer_release(old); });
         recordedQueueBatches_.clear();
         currentRenderTarget_ = 0;
         currentDepthTarget_ = 0;
@@ -3117,6 +3410,7 @@ class DirectX12Backend final : public IRenderBackend {
             }
             WaitForSingleObject(fenceEvent_, INFINITE);
         }
+        rayCopies_.clear();
         read_timestamp_results();
         submittedTimestampCount_ = 0;
         timestampCursor_ = 0;
@@ -3200,7 +3494,6 @@ class DirectX12Backend final : public IRenderBackend {
         }
     }
     void set_debug_name(ResourceHandle handle, std::string_view name) override {
-        debugNames_[handle.id] = std::string(name);
         const auto resource = resources_.find(handle.id);
         if (resource != resources_.end() && resource->second.resource) {
             const auto wide = wide_name(name);
@@ -3209,15 +3502,18 @@ class DirectX12Backend final : public IRenderBackend {
     }
     void begin_debug_label(std::string_view name) override {
         ++stats_.debugMarkers;
-        if (commandList_) {
-            const auto wide = wide_name(name);
-            commandList_->BeginEvent(0, wide.c_str(),
-                                     static_cast<UINT>(wide.size() * sizeof(wchar_t)));
-        }
+        // Raw ID3D12GraphicsCommandList::BeginEvent is reserved for tools.
+        // The graph retains CPU labels and GPU timestamps even without PIX.
+#ifdef SHINKOU_DX12_PIX_EVENTS
+        if (commandList_) PIXBeginEvent(commandList_,0,"%s",std::string(name).c_str());
+#else
+        (void)name;
+#endif
     }
     void end_debug_label() override {
-        if (commandList_)
-            commandList_->EndEvent();
+#ifdef SHINKOU_DX12_PIX_EVENTS
+        if (commandList_) PIXEndEvent(commandList_);
+#endif
     }
     void bind_pipeline(std::string_view name) override {
         for (auto &[id, resource] : resources_) {
@@ -3294,17 +3590,14 @@ class DirectX12Backend final : public IRenderBackend {
                 commandList_->SetPipelineState(boundPipeline_->pipelineState);
             } else {
                 commandList_->SetGraphicsRootSignature(boundPipeline_->rootSignature);
-                const auto target = resources_.find(currentRenderTarget_);
-                const bool depthOnly =
-                    target != resources_.end() && target->second.kind == ResourceKind::DepthStencil;
+                const bool depthOnly = depth_only_target();
                 const auto constants = boundPipeline_->pipeline.blendConstants;
                 const float blendConstants[]{constants.x, constants.y, constants.z, constants.w};
                 commandList_->OMSetBlendFactor(blendConstants);
                 commandList_->OMSetStencilRef(
                     resolve_depth_stencil(boundPipeline_->pipeline).stencilReference);
-                commandList_->SetPipelineState(depthOnly && boundPipeline_->depthOnlyPipeline
-                                                   ? boundPipeline_->depthOnlyPipeline
-                                                   : boundPipeline_->pipelineState);
+                commandList_->SetPipelineState(depthOnly ? boundPipeline_->depthOnlyPipeline
+                                                         : boundPipeline_->pipelineState);
                 commandList_->IASetPrimitiveTopology(topology(boundPipeline_->pipeline.topology));
             }
             const auto table = bindlessTables_.find(boundBindlessTable_);
@@ -3331,8 +3624,7 @@ class DirectX12Backend final : public IRenderBackend {
             lastError_ = "D3D12 material handle is invalid";
             return;
         }
-        if (!commandList_ || !srvHeap_ || !boundPipeline_ || !boundPipeline_->rootSignature ||
-            !boundPipeline_->pipelineState) {
+        if (!commandList_ || !srvHeap_ || !has_bound_pipeline_state() || !boundPipeline_->rootSignature) {
             if (lastError_.empty())
                 lastError_ = "D3D12 material binding has invalid command or pipeline state";
             return;
@@ -3391,6 +3683,20 @@ class DirectX12Backend final : public IRenderBackend {
                     else
                         commandList_->SetGraphicsRootDescriptorTable(parameter->second, gpu);
                 };
+                if (binding.resources.size() <= 1) {
+                    // Resolve by handle at bind time, so recycled resource IDs
+                    // or aliases never leave a cached borrowed slot on a material.
+                    const auto resource = binding.resources.empty() ? binding.resource
+                                                                    : binding.resources.front();
+                    const auto gpu = descriptor_view(resource, rangeType).gpu;
+                    if (!gpu.ptr) {
+                        lastError_ = "D3D12 material binding '" + binding.name +
+                                     "' references an invalid descriptor";
+                        return;
+                    }
+                    setTable(gpu);
+                    continue;
+                }
                 const auto range = material->second.materialRanges.find(
                     d3d12_binding_key(binding.space, binding.slot, rangeType));
                 if (range != material->second.materialRanges.end())
@@ -3475,7 +3781,7 @@ class DirectX12Backend final : public IRenderBackend {
     void draw_sprite(const SpriteDraw &) override {
         ++stats_.drawCalls;
         ++stats_.spriteCalls;
-        if (!commandList_ || !frameActive_ || !boundPipeline_ || !boundPipeline_->pipelineState) {
+        if (!commandList_ || !frameActive_ || !has_bound_pipeline_state()) {
             if (lastError_.empty())
                 lastError_ = "D3D12 sprite draw has invalid command state";
             return;
@@ -3485,7 +3791,7 @@ class DirectX12Backend final : public IRenderBackend {
     void draw_mesh(const MeshDraw &draw) override {
         ++stats_.drawCalls;
         ++stats_.meshCalls;
-        if (!commandList_ || !frameActive_ || !boundPipeline_ || !boundPipeline_->pipelineState ||
+        if (!commandList_ || !frameActive_ || !has_bound_pipeline_state() ||
             !draw.indexCount) {
             if (lastError_.empty())
                 lastError_ = "D3D12 mesh draw has invalid command state";
@@ -3542,7 +3848,7 @@ class DirectX12Backend final : public IRenderBackend {
         const auto vertex = resources_.find(draw.vertexBuffer.id);
         const auto index = resources_.find(draw.indexBuffer.id);
         const auto arguments = resources_.find(draw.argumentBuffer.id);
-        if (!commandList_ || !frameActive_ || !boundPipeline_ || !boundPipeline_->pipelineState ||
+        if (!commandList_ || !frameActive_ || !has_bound_pipeline_state() ||
             !indexedDrawSignature_ || vertex == resources_.end() || index == resources_.end() ||
             arguments == resources_.end() || !vertex->second.resource || !index->second.resource ||
             !arguments->second.resource || draw.vertexBuffer.kind != ResourceKind::Buffer ||
@@ -3683,8 +3989,33 @@ class DirectX12Backend final : public IRenderBackend {
             WaitForSingleObject(fenceEvent_, INFINITE);
         }
     }
+    GpuTimeSample gpu_time_sample() const noexcept override {
+        return GpuTimeSample::from_passes(stats_.frames, stats_.gpuPassNanoseconds);
+    }
+    RenderPassCounters pass_counters() const noexcept override {
+        return {stats_.drawCalls, stats_.barriers};
+    }
     RenderStats stats() const noexcept override {
-        return stats_;
+        if (!capabilities_.supportsValidation || !device_) return stats_;
+        auto result = stats_;
+        Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
+        if (FAILED(device_->QueryInterface(IID_PPV_ARGS(info.GetAddressOf())))) return result;
+        const UINT64 count = info->GetNumStoredMessagesAllowedByRetrievalFilter();
+        // Snapshot the latest diagnostics without clearing other device clients' messages.
+        std::vector<std::uint8_t> storage;
+        for (UINT64 i=count>128 ? count-128 : 0; i<count; ++i) {
+            SIZE_T bytes=0;
+            if (FAILED(info->GetMessage(i,nullptr,&bytes)) || bytes<sizeof(D3D12_MESSAGE)) continue;
+            storage.resize(bytes);
+            auto *msg=reinterpret_cast<D3D12_MESSAGE *>(storage.data());
+            if (FAILED(info->GetMessage(i,msg,&bytes)) || !msg->pDescription ||
+                msg->Severity>D3D12_MESSAGE_SEVERITY_WARNING) continue;
+            ++result.validationMessages;
+            result.validationDiagnostics.emplace_back(
+                std::string(msg->Severity==D3D12_MESSAGE_SEVERITY_WARNING ? "warning: " : "error: ") +
+                msg->pDescription);
+        }
+        return result;
     }
 };
 } // namespace

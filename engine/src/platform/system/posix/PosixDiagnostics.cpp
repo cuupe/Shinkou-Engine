@@ -47,7 +47,7 @@ void crash_signal_handler(int signal_number, siginfo_t *info, void *) {
 
     // Restore the default action and let the same signal terminate the
     // process; the handler must never return to the faulting instruction.
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_handler = SIG_DFL;
     sigemptyset(&action.sa_mask);
     (void)sigaction(signal_number, &action, nullptr);
@@ -87,7 +87,7 @@ Status PosixSystem::install_crash_handler(CrashHandler handler, void *user_data)
     g_crash_handler.store(handler, std::memory_order_release);
     g_crash_user_data.store(user_data, std::memory_order_release);
 
-    struct sigaction action {};
+    struct sigaction action{};
     action.sa_sigaction = &crash_signal_handler;
     action.sa_flags = SA_SIGINFO;
     sigemptyset(&action.sa_mask);

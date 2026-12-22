@@ -1,4 +1,5 @@
 #include "shinkou/assets/AssetSystem.h"
+#include "shinkou/core/Path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,6 +69,118 @@ public:
         return order_;
     }
 };
+
+class ThrowingProcessor final : public shinkou::assets::IAssetProcessor {
+    bool duringVersion_;
+
+public:
+    explicit ThrowingProcessor(bool duringVersion = false) : duringVersion_(duringVersion) {}
+
+    bool process(const shinkou::assets::AssetProcessContext&,
+                 shinkou::assets::AssetArtifact&, std::string&) const override {
+        throw std::runtime_error("invalid source");
+    }
+
+    std::string version() const override {
+        if (duringVersion_) throw std::runtime_error("invalid version");
+        return "1";
+    }
+};
+
+class ThrowingLoader final : public shinkou::assets::IAssetLoader {
+public:
+    bool load(const shinkou::assets::AssetLoadContext&,
+              shinkou::assets::AssetData&, std::string&) const override {
+        throw 1;
+    }
+};
+
+void test_asset_lifecycle(const std::filesystem::path& root) {
+    using namespace shinkou::assets;
+    std::filesystem::create_directories(root);
+    const auto source = root / "asset.bin";
+    std::ofstream(source, std::ios::binary) << "first";
+    const AssetKey key{"project://asset.bin", "raw"};
+    AssetSystemConfig config;
+    config.projectRoot = root;
+    config.workerCount = 1;
+    config.enableFileWatching = false;
+    AssetSystem system(config);
+    assert(system.initialize());
+
+    AssetHandle initialHandle;
+    std::weak_ptr<const AssetData> data;
+    {
+        const auto loaded = system.load(key);
+        assert(loaded);
+        initialHandle = loaded.handle;
+        data = loaded.data;
+    }
+    system.set_memory_budget(0);
+    assert(data.expired() && system.stats().memoryBytes == 0 && system.stats().evictions == 1);
+    {
+        const auto loaded = system.load(key);
+        assert(loaded);
+        data = loaded.data;
+    }
+    assert(system.invalidate(key));
+    system.trim();
+    assert(data.expired() && system.stats().memoryBytes == 0);
+    assert(system.reload_stale() == 1);
+    assert(system.load(key));
+
+    system.shutdown();
+    assert(system.initialize());
+    std::ofstream(source, std::ios::binary) << "updated source";
+    const auto restarted = system.load(key);
+    assert(restarted && restarted.handle.slot == initialHandle.slot);
+    assert(!system.is_valid(initialHandle) && !system.get(initialHandle));
+    assert(system.is_valid(restarted.handle));
+
+    system.register_processor("raw", std::make_unique<ThrowingProcessor>(true));
+    auto versionFailure = system.reload(key, false);
+    assert(!versionFailure && versionFailure.error.find("invalid version") != std::string::npos);
+    assert(versionFailure.data == restarted.data && system.is_valid(restarted.handle));
+    system.register_processor("broken", std::make_unique<ThrowingProcessor>());
+    const auto processFailure = system.load({key.uri, "broken"});
+    assert(!processFailure && processFailure.error.find("invalid source") != std::string::npos);
+    system.register_loader("text", std::make_unique<ThrowingLoader>());
+    const auto loadFailure = system.load({key.uri, "text"});
+    assert(!loadFailure && loadFailure.error.find("asset loader threw: unknown exception") != std::string::npos);
+    assert(system.load(key) && system.stats().loading == 0);
+}
+
+void test_cache_recovery_for_utf8_source(const std::filesystem::path& root) {
+    using namespace shinkou::assets;
+    std::filesystem::create_directories(root);
+    const auto name = u8"\u7A7A.bin";
+    const auto source = root / shinkou::core::path_from_utf8(name);
+    const std::vector<std::uint8_t> expected{'h', 'e', 'l', 'l', 'o'};
+    std::ofstream(source, std::ios::binary) << "hello";
+
+    AssetSystemConfig config;
+    config.projectRoot = root;
+    config.cacheRoot = root / "cache";
+    config.workerCount = 1;
+    config.enableFileWatching = false;
+    AssetSystem system(config);
+    assert(system.initialize());
+    const AssetKey key{std::string("project://") + name, "raw"};
+    const auto manifest = system.scan_sources();
+    assert(manifest.size() == 1 && manifest.front().key == key && manifest.front().sourcePath == source);
+    const auto loaded = system.load(key);
+    assert(loaded && *loaded.data->bytes == expected);
+    assert(system.load({name, "raw"}));
+
+    const auto cacheFile = config.cacheRoot / (std::to_string(loaded.id) + ".wac");
+    std::filesystem::resize_file(cacheFile, std::filesystem::file_size(cacheFile) - 2);
+    system.set_memory_budget(0);
+    const auto recovered = system.load(key);
+    assert(recovered && *recovered.data->bytes == expected && system.stats().cacheHits == 0);
+    system.trim();
+    const auto cached = system.load(key);
+    assert(cached && *cached.data->bytes == expected && system.stats().cacheHits == 1);
+}
 
 } // namespace
 
@@ -284,6 +398,8 @@ int main() {
     assert(executionOrder[2] == "high.sched");
     scheduler.shutdown();
 
+    test_asset_lifecycle(root / "lifecycle");
+    test_cache_recovery_for_utf8_source(root / "cache-recovery");
     std::filesystem::remove_all(root, error);
     return 0;
 }

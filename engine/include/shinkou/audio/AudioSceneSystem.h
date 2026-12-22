@@ -35,11 +35,6 @@ struct AudioSceneDiagnostics {
 // Bridges serialized AudioSourceComponent intent to session-owned audio
 // handles. World data never owns AudioAssetId/AudioVoiceId or backend state.
 class AudioSceneSystem final {
-    struct ClipBinding {
-        AudioAssetId asset{0};
-        std::size_t references{0};
-    };
-
     struct SourceBinding {
         std::string path{};
         std::uint32_t bus{2};
@@ -48,9 +43,6 @@ class AudioSceneSystem final {
         bool spatialized{false};
         float volume{1.0f};
         float pitch{1.0f};
-        float minDistance{1.0f};
-        float maxDistance{100.0f};
-        float rolloff{1.0f};
         std::uint64_t assetId{0};
         AudioAssetId asset{0};
         AudioAssetInfo info{};
@@ -61,13 +53,13 @@ class AudioSceneSystem final {
         std::uint64_t lastSeenRevision{0};
     };
 
-    std::unordered_map<std::string, ClipBinding> clips_;
+    std::unordered_map<AudioAssetId, std::size_t> clips_;
     std::unordered_map<ObjectId, SourceBinding> sources_;
     std::uint64_t revision_{0};
     AudioSceneDiagnostics diagnostics_{};
 
     AudioAssetId acquire_clip(AudioSystem &audio, const std::string &path, bool streaming);
-    void release_clip(AudioSystem &audio, const std::string &path, AudioAssetId asset);
+    void release_clip(AudioSystem &audio, AudioAssetId asset);
     void stop_source(AudioSystem &audio, SourceBinding &binding);
     void sync_listener(World &world, AudioSystem &audio);
     bool start_source(GameObject &object, components::AudioSourceComponent &source,

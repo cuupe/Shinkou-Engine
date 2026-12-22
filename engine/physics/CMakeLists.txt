@@ -31,13 +31,26 @@ endif()
 # This target intentionally depends only on the public math headers and the
 # optional PhysX SDK. The main engine links it as a normal library consumer.
 set(SHINKOU_PHYSICS_SOURCES
+    "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSurface.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/PhysicsWorld.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/SimplePhysicsWorld.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SpringRig.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/PhysXPhysicsWorld.cpp")
 
 add_library(shinkou_physics STATIC ${SHINKOU_PHYSICS_SOURCES})
+if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE "${SHINKOU_ENGINE_ROOT}/src/physics/SpringRig.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSurface.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimplePhysicsWorld.cpp"
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
 set_target_properties(shinkou_physics PROPERTIES OUTPUT_NAME shinkou_physics EXPORT_NAME Physics)
 add_library(ShinkouEngine::Physics ALIAS shinkou_physics)
+if(SHINKOU_BUILD_TESTS)
+    add_executable(shinkou_cloth_tests "${SHINKOU_ENGINE_ROOT}/tests/ClothSurfaceTests.cpp")
+    target_link_libraries(shinkou_cloth_tests PRIVATE shinkou_physics)
+    add_test(NAME shinkou_cloth_tests COMMAND shinkou_cloth_tests)
+endif()
 
 target_include_directories(shinkou_physics
     PUBLIC "${SHINKOU_ENGINE_ROOT}/include")

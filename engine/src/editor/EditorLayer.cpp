@@ -5534,8 +5534,12 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
         ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
 #endif
     finish_inspector_edit();
-    if (fileScanFuture_.valid())
-        fileScanFuture_.wait();
+    if (fileScanFuture_.valid()) {
+        try {
+            fileScanFuture_.get();
+        } catch (...) {
+        }
+    }
     if (assetManifestFuture_.valid()) {
         assetManifestFuture_.wait();
         try {
@@ -5625,6 +5629,8 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
         imguiView_->shutdown(renderer);
         imguiView_.reset();
     }
+    if (renderer)
+        modelPreviewRenderer_.clear(*renderer);
 #if defined(SHINKOU_WITH_IMGUI)
     if (imguiPlatformInitialized_) {
 #if defined(SHINKOU_PLATFORM_WINDOWS)
@@ -5642,6 +5648,7 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
     activeWorld_ = nullptr;
     assetSystem_ = nullptr;
     assetSystemRootNeedsRestart_ = false;
+    quitRequested_ = false;
     initialized_ = false;
 }
 

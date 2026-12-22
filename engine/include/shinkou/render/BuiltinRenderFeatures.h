@@ -3,6 +3,7 @@
 #include "shinkou/render/RenderFeatureGraphBuilder.h"
 #include "shinkou/render/Renderer.h"
 #include <array>
+#include <memory>
 #include <string_view>
 
 namespace shinkou::render {
@@ -12,20 +13,38 @@ namespace shinkou::render {
 class BuiltinRenderFeatures {
     std::vector<ResourceHandle> owned_;
     std::array<ResourceHandle, 8> pipelines_{};
-    std::array<PipelineDesc, 8> pipelineDescriptions_{};
     std::array<ResourceHandle, 6> expandedPipelines_{};
-    std::array<PipelineDesc, 6> expandedDescriptions_{};
     std::array<ResourceHandle, 2> histogramPipelines_{};
-    std::array<PipelineDesc, 2> histogramDescriptions_{};
-    ResourceHandle sampler_{}, black_{}, white_{};
+    // Executors can outlive install(). Share immutable layouts across all
+    // stages instead of copying the program library into every callback.
+    struct ProgramLayouts {
+        std::array<PipelineDesc, 8> base{};
+        std::array<PipelineDesc, 6> expanded{};
+        std::array<PipelineDesc, 2> histogram{}, aa{};
+        std::array<TextureDesc, 2> lookup{};
+    };
+    std::shared_ptr<const ProgramLayouts> layouts_;
+    ResourceHandle sampler_{}, black_{}, white_{}, motionPack_{};
+    PipelineDesc motionPackDesc_{}, rayCompositeDesc_{};
+    ResourceHandle rayComposite_{}, fogIntegral_{}, fogResolve_{};
     SamplerDesc samplerDescription_{};
     TextureDesc blackDescription_{}, whiteDescription_{};
+    AntiAliasingSettings aa_{};
+    std::array<ResourceHandle, 2> aaPipelines_{}, lookup_{};
     std::string error_;
 
   public:
-    bool initialize(Renderer &renderer, std::string presentationFormat = "rgba8");
+    bool initialize(Renderer &renderer, std::string presentationFormat = "rgba8",
+                    DisplayEncoding encoding = DisplayEncoding::SDR,
+                    AntiAliasingSettings aa = {});
     void release(Renderer &renderer);
     bool install(RenderFeatureGraphDesc &description) const;
+    bool install_fog(Renderer &, RenderFeatureGraphDesc &, const ForwardRenderer &,
+                     std::size_t lightCount, bool halfResolution = true);
+    bool install_ray_lighting(Renderer &, RenderFeatureGraphDesc &, TextureDesc lighting,
+                              bool spatialFilter = false, std::shared_ptr<class DxrLighting> transfer = {});
+    ResourceHandle pack_motion(RenderGraph &graph, ResourceHandle motion, std::uint32_t width,
+                               std::uint32_t height) const;
     const std::string &last_error() const noexcept {
         return error_;
     }

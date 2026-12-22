@@ -1,6 +1,8 @@
 #pragma once
 
 #include "shinkou/render/RenderTypes.h"
+#include "shinkou/render/DynamicResolution.h"
+#include "shinkou/render/GpuFeatures.h"
 #include "shinkou/render/TextureModel.h"
 #include <functional>
 #include <memory>
@@ -11,12 +13,29 @@
 struct ImDrawData;
 
 namespace shinkou::render {
+enum class DisplayEncoding { SDR, ScRGB, HDR10 };
+enum class DlssMode { Off, Quality, Balanced, Performance, UltraPerformance, DLAA, DLSS5Reserved };
+struct UpscaleFrame {
+    ResourceHandle color{}, depth{}, motion{}, output{};
+    std::uint32_t width{}, height{}, outputWidth{}, outputHeight{};
+    float jitterX{}, jitterY{}, deltaSeconds{};
+    bool reset{};
+    DlssMode mode{DlssMode::Off};
+    AntiAliasing provider{AntiAliasing::DLSS};
+    float cameraNear{}, cameraFar{}, verticalFov{};
+};
+using DlssFrame = UpscaleFrame;
+
 struct RenderBackendConfig {
     void *nativeWindow{nullptr};
     std::uint32_t width{1280};
     std::uint32_t height{720};
     bool vsync{true};
     bool enableValidation{false};
+    bool requestHDR{false};
+    bool enableDlss{false};
+    AdapterFilter adapter{};
+    bool enableRayTracing{false};
 };
 
 // Editor viewport coordinates are physical client pixels with a top-left
@@ -127,6 +146,7 @@ struct RenderCapabilities {
     bool supportsRayTracing{false};
     bool supportsMeshShaders{false};
     bool supportsVariableRateShading{false};
+    // Native support for several draws in one command. Backends may split a batch.
     bool supportsMultiDrawIndirect{false};
     bool supportsDedicatedComputeQueue{false};
     bool supportsDedicatedCopyQueue{false};
@@ -139,6 +159,19 @@ struct RenderCapabilities {
     // Immediate-context diagnostics may read a pass result synchronously.
     // Explicit command-buffer APIs normally require the frame to be submitted.
     bool supportsInPassTextureReadback{false};
+    DisplayEncoding displayEncoding{DisplayEncoding::SDR};
+    bool supportsDlss{false};
+    bool rgbaPresentation{false};
+    HardwareFeatures hardware{};
+    // When false, producers of indirect arguments must write firstInstance = 0.
+    // Direct indexed draws can still use a non-zero firstInstance.
+    bool supportsIndirectFirstInstance{false};
+    // A compute pass can write a storage buffer used directly as a vertex stream.
+    bool supportsComputeSkinning{false};
+};
+
+struct RenderPassCounters {
+    std::uint64_t drawCalls{}, barriers{};
 };
 
 struct RenderStats {
@@ -170,9 +203,27 @@ struct RenderStats {
 class IRenderBackend {
   public:
     virtual ~IRenderBackend() = default;
+    virtual bool trace_rays(const RayScene &, const std::vector<TraceRay> &,
+                            std::vector<RayHit> &, std::string &) { return false; }
+    virtual bool prepare_upscaler(AntiAliasing, UpscaleQuality, unsigned, unsigned,
+                                  unsigned &, unsigned &, std::string &error) {
+        error = "FSR and XeSS require a Windows DX12 backend with their runtimes";
+        return false;
+    }
+    virtual bool evaluate_upscaler(const UpscaleFrame &) { return false; }
+    virtual bool dlss_resolution(DlssMode, std::uint32_t, std::uint32_t, std::uint32_t &,
+                                 std::uint32_t &) {
+        return false;
+    }
+    virtual bool evaluate_dlss(const DlssFrame &) {
+        return false;
+    }
     virtual void request_ui_capture() {
     }
     virtual RenderCapabilities capabilities() const noexcept = 0;
+    virtual GpuTimeSample gpu_time_sample() const noexcept {
+        return {};
+    }
     // Optional compatibility surface. Existing backends inherit this safely.
     virtual TextureCapabilities texture_capabilities() const noexcept {
         const auto renderCapabilities = capabilities();
@@ -382,6 +433,12 @@ class IRenderBackend {
         return {};
     }
     virtual RenderStats stats() const noexcept = 0;
+    // Avoid copying diagnostic strings and delayed GPU timings twice per pass.
+    virtual RenderPassCounters pass_counters() const noexcept {
+        const auto snapshot = stats();
+        return {snapshot.drawCalls, snapshot.barriers};
+    }
+    virtual void prepare_pass_timestamps(std::size_t) {}
 };
 
 std::unique_ptr<IRenderBackend> create_backend(BackendApi api);

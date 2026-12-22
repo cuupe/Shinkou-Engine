@@ -3,8 +3,14 @@
 #include "shinkou/platform/Window.h"
 #include "shinkou/ui/Render.h"
 
+// Several test assertions also perform fixture setup and texture reads.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -78,6 +84,10 @@ int main(int argc, char** argv) {
     const auto invalidState = previewRenderer.render(renderer, invalid, *sceneState, -1, {});
     assert(!invalidState.rendererReady);
     assert(invalidState.status.find("invalid") != std::string::npos);
+    auto shortNormals = *sceneState;
+    shortNormals.transformedNormals = std::make_shared<const std::vector<math::Vec3>>(2);
+    assert(previewRenderer.render(renderer, *snapshot, shortNormals, -1).status.find("invalid") !=
+           std::string::npos);
 
     // A native D3D11 device may be unavailable in CI or on a headless host.
     // When it is available, exercise shader/pipeline/material/texture
@@ -100,7 +110,10 @@ int main(int argc, char** argv) {
     backendConfig.enableValidation = requireNative;
     {
     render::Renderer nativeRenderer(backend, backendConfig);
-    if (requireNative) assert(windowReady);
+    if (requireNative && !windowReady) {
+        std::cerr << "Model preview native window unavailable\n";
+        return 77;
+    }
     if (nativeRenderer.initialize()) {
         const auto capabilities = nativeRenderer.capabilities();
         if (capabilities.deviceReady && capabilities.supportsEditorViewportScissor) {
@@ -181,6 +194,8 @@ int main(int argc, char** argv) {
                     animatedVertices->insert(animatedVertices->end(), {
                         {-0.5f, -1.0f, 0.0f}, {1.0f, -0.5f, 0.0f}, {-0.5f, 1.0f, 0.0f}});
                     animatedState->transformedVertices = animatedVertices;
+                    animatedState->transformedNormals =
+                        std::make_shared<const std::vector<math::Vec3>>(3, math::Vec3{0.f, 0.6f, 0.8f});
                     animatedState->animationRevision = 1;
                     animatedState->projectionRevision += 1;
                     const auto animatedStateResult = previewRenderer.render(
@@ -188,6 +203,15 @@ int main(int argc, char** argv) {
                         EditorModelPreviewTextureRole::BaseColor);
                     assert(animatedStateResult.rendererReady);
                     assert(animatedStateResult.geometryUploaded);
+                    assert(animatedStateResult.normalsApplied);
+                    const auto *desc = nativeRenderer.resource_description(previewRenderer.vertex_buffer());
+                    const auto *uploaded = desc ? std::get_if<render::BufferDesc>(desc) : nullptr;
+                    assert(uploaded && uploaded->stride == 8 * sizeof(float) &&
+                           uploaded->initialData.size() >= uploaded->stride);
+                    float packed[8]{};
+                    std::memcpy(packed, uploaded->initialData.data(), sizeof(packed));
+                    assert(std::abs(packed[0] + 0.5f) < 1e-5f && std::abs(packed[6] - 0.6f) < 1e-5f &&
+                           std::abs(packed[7] - 0.8f) < 1e-5f);
                     nativeAnimatedUpdateExercised = true;
 
                     nativeRenderer.submit();
@@ -272,9 +296,9 @@ int main(int argc, char** argv) {
             EditorModelPreviewTextureRole::BaseColor,false,true);
         assert(resized.rendererReady && previewRenderer.offscreen_color().id==textureBefore.id);
     }
-    if (requireNative) {
-        assert(nativePathExercised && nativeOffscreenExecutionExercised && nativeDepthTargetExercised);
-        assert(nativeOffscreenReadbackExercised && nativeOffscreenPixelActivityExercised && nativeTextureReadbackExercised);
+    if (requireNative && !nativeRenderer.capabilities().deviceReady) {
+        std::cerr << backendName << " unavailable: " << nativeRenderer.last_error() << '\n';
+        return 77;
     }
     std::cout << "Editor model preview renderer backend=" << backendName
               << " native-attempted=" << (nativePathAttempted ? 1 : 0)
@@ -295,8 +319,16 @@ int main(int argc, char** argv) {
     previewRenderer.clear(nativeRenderer);
     nativeRenderer.wait_idle();
     if (requireNative) {
+        if (!nativePathExercised || !nativeOffscreenExecutionExercised || !nativeDepthTargetExercised ||
+            !nativeOffscreenReadbackExercised || !nativeOffscreenPixelActivityExercised ||
+            !nativeTextureReadbackExercised || !nativeAnimatedUpdateExercised ||
+            !nativeAnimatedReadbackExercised)
+            return 1;
         for (const auto& diagnostic : nativeRenderer.stats().validationDiagnostics)
-            assert(diagnostic.rfind("error:", 0) != 0);
+            if (diagnostic.rfind("error:", 0) == 0) {
+                std::cerr << diagnostic << '\n';
+                return 1;
+            }
     }
     }
     nativeWindow.destroy();

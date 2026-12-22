@@ -5,12 +5,23 @@
 
 #include "PortableCommon.h"
 
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+#include "../windows/WindowsBackend.h"
+#endif
+
+#if defined(SHINKOU_PLATFORM_WINDOWS) && defined(_MSC_VER)
+// MSVC keeps the promise's internal mutex locked until thread exit after
+// set_value_at_thread_exit(). Even wait_for(0) can then block on that mutex.
+#define SHINKOU_PORTABLE_WAIT_WIN32_THREAD 1
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -25,14 +36,25 @@ struct PortableSyncToken {
 };
 PortableSyncToken g_portable_sync_token;
 
+std::atomic<std::uint64_t> g_next_thread_id{1};
+thread_local std::uint64_t t_portable_thread_id{0};
+
+#if !defined(SHINKOU_PLATFORM_WINDOWS)
 std::atomic<std::uint32_t> g_thread_local_next{1};
 thread_local std::unordered_map<std::uint32_t, void *> t_thread_local_values;
+#endif
 
 constexpr std::chrono::nanoseconds to_chrono(Nanoseconds value) {
     return std::chrono::nanoseconds{value};
 }
 
 } // namespace
+
+std::uint64_t portable_current_thread_id() noexcept {
+    if (t_portable_thread_id == 0)
+        t_portable_thread_id = g_next_thread_id.fetch_add(1, std::memory_order_relaxed);
+    return t_portable_thread_id;
+}
 
 // ---------------------------------------------------------------------------
 // Mutex
@@ -61,8 +83,7 @@ class PortableMutex final : public IMutex {
     }
 
     void *native_handle() noexcept override {
-        return recursive_ ? static_cast<void *>(&recursive_mutex_)
-                          : static_cast<void *>(&mutex_);
+        return recursive_ ? static_cast<void *>(&recursive_mutex_) : static_cast<void *>(&mutex_);
     }
 
     const void *backend_token() const noexcept override {
@@ -81,10 +102,12 @@ class PortableMutex final : public IMutex {
 class PortableConditionVariable final : public IConditionVariable {
   public:
     void wait(IMutex &mutex) override {
-        condition_.wait(mutex);
+        (void)wait_for(mutex, kInfiniteTimeout);
     }
 
     bool wait_for(IMutex &mutex, Nanoseconds timeout) override {
+        if (mutex.backend_token() != &g_portable_sync_token)
+            return false;
         if (timeout < 0) {
             condition_.wait(mutex);
             return true;
@@ -165,9 +188,13 @@ class PortableSemaphore final : public ISemaphore {
             return;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            count_ = std::min(maximum_, count_ + count);
+            count = std::min(count, maximum_ - count_);
+            count_ += count;
         }
-        condition_.notify_all();
+        if (count == 1)
+            condition_.notify_one();
+        else if (count > 1)
+            condition_.notify_all();
     }
 
     void *native_handle() noexcept override {
@@ -249,6 +276,7 @@ class PortableEvent final : public IEvent {
 // ---------------------------------------------------------------------------
 // Thread-local storage
 // ---------------------------------------------------------------------------
+#if !defined(SHINKOU_PLATFORM_WINDOWS)
 class PortableThreadLocal final : public IThreadLocal {
   public:
     PortableThreadLocal() : key_(g_thread_local_next.fetch_add(1, std::memory_order_relaxed)) {
@@ -277,29 +305,30 @@ class PortableThreadLocal final : public IThreadLocal {
   private:
     std::uint32_t key_{0};
 };
+#endif
 
 // ---------------------------------------------------------------------------
 // Threads
 // ---------------------------------------------------------------------------
-namespace {
-
-struct PortableThreadState {
-    ThreadFunction function;
-    std::atomic<bool> finished{false};
-};
-
-} // namespace
-
 class PortableThread final : public IThread {
   public:
-    explicit PortableThread(std::shared_ptr<PortableThreadState> state) : state_(std::move(state)) {
-        thread_ = std::thread([state = state_] {
-            if (state->function)
-                state->function();
-            state->finished.store(true, std::memory_order_release);
+    explicit PortableThread(ThreadFunction function)
+        : id_(g_next_thread_id.fetch_add(1, std::memory_order_relaxed)) {
+#if defined(SHINKOU_PORTABLE_WAIT_WIN32_THREAD)
+        thread_ = std::thread([id = id_, function = std::move(function)] {
+            t_portable_thread_id = id;
+            function();
         });
-        id_ = static_cast<std::uint64_t>(
-            std::hash<std::thread::id>{}(thread_.get_id()));
+#else
+        std::promise<void> done;
+        finished_ = done.get_future();
+        thread_ = std::thread(
+            [id = id_, done = std::move(done), function = std::move(function)]() mutable {
+                t_portable_thread_id = id;
+                function();
+                done.set_value_at_thread_exit();
+            });
+#endif
     }
 
     ~PortableThread() override {
@@ -316,25 +345,23 @@ class PortableThread final : public IThread {
     }
 
     void join() override {
-        if (thread_.joinable())
-            thread_.join();
-        state_->finished.store(true, std::memory_order_release);
+        (void)join_for(kInfiniteTimeout);
     }
 
     bool join_for(Nanoseconds timeout) override {
         if (!thread_.joinable())
             return true;
-        if (timeout < 0) {
-            join();
-            return true;
-        }
-        const auto deadline = std::chrono::steady_clock::now() + to_chrono(timeout);
-        while (!state_->finished.load(std::memory_order_acquire)) {
-            if (std::chrono::steady_clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds{1});
-        }
-        join();
+        if (thread_.get_id() == std::this_thread::get_id())
+            return false;
+#if defined(SHINKOU_PORTABLE_WAIT_WIN32_THREAD)
+        if (timeout >= 0 && WaitForSingleObject(thread_.native_handle(), win32_timeout(timeout)) !=
+                                WAIT_OBJECT_0)
+            return false;
+#else
+        if (timeout >= 0 && finished_.wait_for(to_chrono(timeout)) != std::future_status::ready)
+            return false;
+#endif
+        thread_.join();
         return true;
     }
 
@@ -368,7 +395,9 @@ class PortableThread final : public IThread {
     }
 
   private:
-    std::shared_ptr<PortableThreadState> state_;
+#if !defined(SHINKOU_PORTABLE_WAIT_WIN32_THREAD)
+    std::future<void> finished_;
+#endif
     std::thread thread_;
     std::uint64_t id_{0};
 };
@@ -405,16 +434,21 @@ Result<std::unique_ptr<IEvent>> make_portable_event(const EventOptions &options)
 }
 
 Result<std::unique_ptr<IThreadLocal>> make_portable_thread_local() {
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+    return make_windows_thread_local();
+#else
     return std::unique_ptr<IThreadLocal>(std::make_unique<PortableThreadLocal>());
+#endif
 }
 
-Result<std::unique_ptr<IThread>> make_portable_thread(const ThreadDesc &,
-                                                      ThreadFunction function) {
+Result<std::unique_ptr<IThread>> make_portable_thread(const ThreadDesc &, ThreadFunction function) {
     if (!function)
         return make_error(ErrorCode::InvalidArgument, 0, "thread function is empty");
-    auto state = std::make_shared<PortableThreadState>();
-    state->function = std::move(function);
-    return std::unique_ptr<IThread>(std::make_unique<PortableThread>(std::move(state)));
+    try {
+        return std::unique_ptr<IThread>(std::make_unique<PortableThread>(std::move(function)));
+    } catch (const std::system_error &error) {
+        return portable_error(error.code(), ErrorCode::SystemFailure, "std::thread");
+    }
 }
 
 } // namespace shinkou::platform::detail

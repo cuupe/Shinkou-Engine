@@ -101,6 +101,8 @@ bool texture_format_is_hdr(TextureFormat format) noexcept;
 bool texture_format_is_compressed(TextureFormat format) noexcept;
 std::uint32_t texture_full_mip_count(const TextureDesc &description) noexcept;
 std::uint32_t texture_physical_layer_count(const TextureDesc &description) noexcept;
+// Packed size of all mips, faces and samples. Excludes native allocation padding.
+bool texture_storage_bytes(const TextureDesc &texture, std::size_t &result) noexcept;
 
 TextureValidationResult validate_texture_desc(const TextureDesc &description,
                                               const TextureCapabilities &capabilities);

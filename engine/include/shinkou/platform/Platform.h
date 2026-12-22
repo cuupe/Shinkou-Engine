@@ -136,6 +136,14 @@ inline constexpr Nanoseconds kNanosecondsPerHour = 60 * kNanosecondsPerMinute;
 inline constexpr Nanoseconds kInfiniteTimeout = -1;
 
 constexpr Nanoseconds seconds_to_nanoseconds(double seconds) noexcept {
+    constexpr auto upper = (std::numeric_limits<Nanoseconds>::max)();
+    constexpr auto lower = (std::numeric_limits<Nanoseconds>::min)();
+    if (seconds != seconds)
+        return 0;
+    if (seconds >= static_cast<double>(upper) / kNanosecondsPerSecond)
+        return upper;
+    if (seconds <= static_cast<double>(lower) / kNanosecondsPerSecond)
+        return lower;
     return static_cast<Nanoseconds>(seconds * static_cast<double>(kNanosecondsPerSecond));
 }
 
@@ -144,6 +152,12 @@ constexpr double nanoseconds_to_seconds(Nanoseconds value) noexcept {
 }
 
 constexpr Nanoseconds milliseconds(std::int64_t value) noexcept {
+    constexpr auto upper = (std::numeric_limits<Nanoseconds>::max)();
+    constexpr auto lower = (std::numeric_limits<Nanoseconds>::min)();
+    if (value > upper / kNanosecondsPerMillisecond)
+        return upper;
+    if (value < lower / kNanosecondsPerMillisecond)
+        return lower;
     return value * kNanosecondsPerMillisecond;
 }
 
@@ -152,16 +166,21 @@ constexpr Nanoseconds milliseconds(std::int64_t value) noexcept {
 // same values as the OS: page size for commit granularity and the allocation
 // granularity where a reservation needs one.
 // ---------------------------------------------------------------------------
+// Zero signals an invalid alignment or an unrepresentable rounded size.
 constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
-    return (value + alignment - 1) / alignment * alignment;
+    if (!alignment)
+        return 0;
+    const auto remainder = value % alignment;
+    const auto padding = remainder ? alignment - remainder : 0;
+    return padding <= (std::numeric_limits<std::size_t>::max)() - value ? value + padding : 0;
 }
 
 constexpr std::size_t align_down(std::size_t value, std::size_t alignment) noexcept {
-    return value / alignment * alignment;
+    return alignment ? value - value % alignment : 0;
 }
 
 template <class T> constexpr bool is_aligned(T *pointer, std::size_t alignment) noexcept {
-    return reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0;
+    return alignment && reinterpret_cast<std::uintptr_t>(pointer) % alignment == 0;
 }
 
 constexpr bool is_power_of_two(std::size_t value) noexcept {

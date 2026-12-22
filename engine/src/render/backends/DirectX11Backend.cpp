@@ -1,5 +1,6 @@
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 #include <d3d11.h>
+#include "Dx11TransferTarget.h"
 #include <d3d11sdklayers.h>
 #include <d3dcompiler.h>
 #if defined(SHINKOU_WITH_IMGUI)
@@ -10,12 +11,13 @@
 #include "DxgiPipelineState.h"
 #include "EditorGpuCapture.h"
 #include "NativeTextureCache.h"
+#include "DlssRuntime.h"
 #include "shinkou/ui/Performance.h"
 
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 namespace shinkou::render {
 namespace {
-class DirectX11Backend final : public IRenderBackend {
+class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget {
     static D3D11_CULL_MODE cull_mode(std::string_view mode) {
         if (mode == "front")
             return D3D11_CULL_FRONT;
@@ -149,7 +151,6 @@ class DirectX11Backend final : public IRenderBackend {
     RenderCapabilities capabilities_{};
     RenderStats stats_{};
     std::string lastError_;
-    std::unordered_map<std::uint32_t, std::string> debugNames_;
     bool uiCaptureWritten_{false};
     EditorViewportSeam editorViewport_{};
 #if defined(SHINKOU_WITH_IMGUI)
@@ -222,6 +223,8 @@ class DirectX11Backend final : public IRenderBackend {
 
   public:
     ~DirectX11Backend() override {
+        if (capabilities_.supportsDlss)
+            wait_idle();
         transientTextures_.clear([](auto &) {});
         resources_.clear();
         if (infoQueue_)
@@ -236,8 +239,36 @@ class DirectX11Backend final : public IRenderBackend {
             renderTarget_->Release();
         if (swapChain_)
             swapChain_->Release();
-        if (device_)
-            device_->Release();
+        dlss_.shutdown([device = device_] {
+            if (device)
+                device->Release();
+        });
+    }
+
+  private:
+    DlssRuntime dlss_;
+
+  public:
+    bool dlss_resolution(DlssMode mode, unsigned width, unsigned height, unsigned &w,
+                         unsigned &h) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        wait_idle();
+        return dlss_.resolution(mode, width, height, w, h);
+    }
+    bool evaluate_dlss(const DlssFrame &frame) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        const bool success = dlss_.evaluate(frame, context_, [&](ResourceHandle handle) {
+            const auto &record = resources_.at(handle.id);
+            return ngx::Image{record.resource, nullptr, 0};
+        });
+        if (!success)
+            capabilities_.supportsDlss = false;
+        else
+            ++stats_.dispatchCalls;
+        return success;
     }
     RenderCapabilities capabilities() const noexcept override {
         return capabilities_;
@@ -312,7 +343,11 @@ class DirectX11Backend final : public IRenderBackend {
         constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL selected{};
         HRESULT result = E_FAIL;
-        IDXGIAdapter1 *adapter = select_high_performance_adapter();
+        IDXGIAdapter1 *adapter = select_high_performance_adapter(config.adapter);
+        if (!adapter && config.adapter.specified()) {
+            lastError_ = "requested DXGI adapter not found";
+            return false;
+        }
         const char *forceWarpValue = std::getenv("SHINKOU_D3D11_WARP");
         const bool forceWarp = forceWarpValue && (_stricmp(forceWarpValue, "1") == 0 ||
                                                   _stricmp(forceWarpValue, "true") == 0 ||
@@ -324,6 +359,11 @@ class DirectX11Backend final : public IRenderBackend {
                              _stricmp(debugValue, "yes") == 0))
                  ? static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG)
                  : 0u);
+        if (forceWarp && config.adapter.specified()) {
+            adapter->Release();
+            lastError_ = "WARP conflicts with explicit hardware selection";
+            return false;
+        }
         if (forceWarp && adapter) {
             adapter->Release();
             adapter = nullptr;
@@ -338,7 +378,8 @@ class DirectX11Backend final : public IRenderBackend {
             swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             swapDesc.OutputWindow = static_cast<HWND>(config.nativeWindow);
             swapDesc.SampleDesc.Count = 1;
-            swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+            swapDesc.SwapEffect =
+                config.requestHDR ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
             swapDesc.Windowed = TRUE;
             result = D3D11CreateDeviceAndSwapChain(
                 adapter,
@@ -359,6 +400,12 @@ class DirectX11Backend final : public IRenderBackend {
                     swapChain_->Release();
                     swapChain_ = nullptr;
                 }
+                if (config.adapter.specified()) {
+                    adapter->Release();
+                    lastError_ = "selected adapter cannot create the D3D11 swapchain";
+                    return false;
+                }
+                swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
                 // WARP keeps the editor visible on machines where the
                 // hardware adapter cannot create a swapchain (old drivers,
                 // remote sessions, or low-end integrated GPUs). A device
@@ -369,8 +416,10 @@ class DirectX11Backend final : public IRenderBackend {
             }
         } else {
             result = D3D11CreateDevice(
-                adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, static_cast<UINT>(std::size(levels)),
+                adapter,
+                forceWarp ? D3D_DRIVER_TYPE_WARP
+                          : (adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE),
+                nullptr, deviceFlags, levels, static_cast<UINT>(std::size(levels)),
                 D3D11_SDK_VERSION, &device_, &selected, &context_);
         }
         if (adapter)
@@ -388,6 +437,8 @@ class DirectX11Backend final : public IRenderBackend {
         width_ = config.width;
         height_ = config.height;
         if (swapChain_) {
+            if (config.requestHDR && try_scrgb(swapChain_, width_, height_))
+                capabilities_.displayEncoding = DisplayEncoding::ScRGB;
             ID3D11Texture2D *backBuffer = nullptr;
             if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer))))
                 return false;
@@ -398,8 +449,47 @@ class DirectX11Backend final : public IRenderBackend {
             if (!create_depth_target(config.width, config.height))
                 return false;
         }
+        auto &hw = capabilities_.hardware;
+        IDXGIDevice *actual{};
+        if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&actual)))) {
+            IDXGIAdapter *base{};
+            if (SUCCEEDED(actual->GetAdapter(&base))) {
+                IDXGIAdapter1 *selectedAdapter{};
+                if (SUCCEEDED(base->QueryInterface(IID_PPV_ARGS(&selectedAdapter)))) {
+                    DXGI_ADAPTER_DESC1 desc{};
+                    if (SUCCEEDED(selectedAdapter->GetDesc1(&desc)))
+                        hw.adapter = describe_adapter(desc);
+                    selectedAdapter->Release();
+                }
+                base->Release();
+            }
+            actual->Release();
+        }
+        hw.maxAnisotropy = 16;
+        hw.shaderModel = 50;
+        const auto samples = [&](DXGI_FORMAT format, UINT required) {
+            UINT mask = 1, support = 0;
+            if (SUCCEEDED(device_->CheckFormatSupport(format, &support)) &&
+                (support & required) == required)
+                for (UINT count : {2u, 4u, 8u}) {
+                    UINT levels{};
+                    if (SUCCEEDED(device_->CheckMultisampleQualityLevels(format, count, &levels)) &&
+                        levels)
+                        mask |= count;
+                }
+            return mask;
+        };
+        query_sample_masks(hw, [&](std::string_view format, bool depth) {
+            return samples(format_of(format),
+                           depth ? D3D11_FORMAT_SUPPORT_DEPTH_STENCIL
+                                 : (D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE |
+                                    D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET));
+        });
         capabilities_.api = BackendApi::DirectX11;
         capabilities_.deviceReady = true;
+        capabilities_.supportsDlss = config.enableDlss &&
+                                     hw.adapter.vendor() == GpuVendor::Nvidia &&
+                                     dlss_.initialize(ngx::Api::D3D11, device_);
         capabilities_.deviceState = RenderDeviceState::Ready;
         capabilities_.supportsImGui = false;
 #if defined(SHINKOU_WITH_IMGUI)
@@ -410,8 +500,11 @@ class DirectX11Backend final : public IRenderBackend {
         capabilities_.supportsEditorModelRendering = true;
         capabilities_.supportsTextureReadback = true;
         capabilities_.supportsInPassTextureReadback = true;
-        capabilities_.supportsCompute = true;
-        capabilities_.supportsMultiDrawIndirect = true;
+        capabilities_.supportsCompute = device_->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
+        capabilities_.supportsComputeSkinning = capabilities_.supportsCompute;
+        // DrawIndexedInstancedIndirect submits a single command per call.
+        capabilities_.supportsMultiDrawIndirect = false;
+        capabilities_.supportsIndirectFirstInstance = true;
         capabilities_.supportsDedicatedComputeQueue = false;
         capabilities_.supportsDedicatedCopyQueue = false;
         return true;
@@ -480,6 +573,10 @@ class DirectX11Backend final : public IRenderBackend {
             return DXGI_FORMAT_B8G8R8A8_UNORM;
         if (format == "rgba16f")
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (format == "rgb10a2")
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        if (format == "rg16f")
+            return DXGI_FORMAT_R16G16_FLOAT;
         if (format == "r32f")
             return DXGI_FORMAT_R32_FLOAT;
         if (format == "d24s8")
@@ -512,6 +609,11 @@ class DirectX11Backend final : public IRenderBackend {
                                                         : 0u);
     }
     NativeTextureCache<ResourceRecord> transientTextures_;
+    void evict_texture(ResourceRecord &record) {
+        resourceUsages_.erase(record.resource);
+        ++stats_.resourceDestroys;
+        // The cache's ResourceRecord destructor releases the COM references.
+    }
     bool create_transient_resource(ResourceHandle handle,
                                    const ResourceDesc &description) override {
         if (auto reused = transientTextures_.take(handle, description)) {
@@ -528,7 +630,8 @@ class DirectX11Backend final : public IRenderBackend {
     void retire_transient_resource(ResourceHandle handle, bool reusable) override {
         const auto found = resources_.find(handle.id);
         if (reusable && found != resources_.end() && !found->second.alias &&
-            transientTextures_.recycle(handle, found->second)) {
+            transientTextures_.recycle(handle, found->second,
+                                       [this](auto &old) { evict_texture(old); })) {
             resources_.erase(found);
             return;
         }
@@ -550,7 +653,7 @@ class DirectX11Backend final : public IRenderBackend {
                 using T = std::decay_t<decltype(desc)>;
                 if constexpr (std::is_same_v<T, TextureDesc>) {
                     TexturePhysicalImagePlan plan;
-                    if (!prepare_backend_texture(desc, BackendApi::DirectX11, plan, lastError_))
+                    if (!prepare_backend_texture(desc, BackendApi::DirectX11, capabilities_.hardware, plan, lastError_))
                         return;
                     D3D11_TEXTURE2D_DESC texture{};
                     texture.Width = plan.width;
@@ -648,12 +751,20 @@ class DirectX11Backend final : public IRenderBackend {
                                                                 : D3D11_TEXTURE_ADDRESS_WRAP;
                     sampler.AddressW = desc.addressW == "clamp" ? D3D11_TEXTURE_ADDRESS_CLAMP
                                                                 : D3D11_TEXTURE_ADDRESS_WRAP;
-                    sampler.MaxAnisotropy = static_cast<UINT>(std::max(1.0f, desc.maxAnisotropy));
+                    sampler.MaxAnisotropy =
+                        static_cast<UINT>(std::clamp(desc.maxAnisotropy, 1.0f, 16.0f));
+                    if (sampler.MaxAnisotropy > 1 && desc.filter != "nearest")
+                        sampler.Filter = D3D11_FILTER_ANISOTROPIC;
+                    if (desc.compareEnable)
+                        sampler.Filter = static_cast<D3D11_FILTER>(sampler.Filter | 0x80);
                     sampler.ComparisonFunc =
                         desc.compareEnable ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_NEVER;
                     sampler.MinLOD = 0.0f;
                     sampler.MaxLOD = D3D11_FLOAT32_MAX;
-                    device_->CreateSamplerState(&sampler, &record.sampler);
+                    if (FAILED(device_->CreateSamplerState(&sampler, &record.sampler))) {
+                        lastError_ = "D3D11 sampler creation failed";
+                        resourceCreationFailed = true;
+                    }
                 } else if constexpr (std::is_same_v<T, BufferDesc>) {
                     if (desc.size > std::numeric_limits<UINT>::max() ||
                         desc.stride > std::numeric_limits<UINT>::max()) {
@@ -684,6 +795,16 @@ class DirectX11Backend final : public IRenderBackend {
                     }
                     if (desc.storageBuffer)
                         buffer.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+                    const bool rawVertex = desc.storageBuffer && desc.vertexBuffer &&
+                                           !desc.structuredBuffer;
+                    if (rawVertex) {
+                        if (desc.size == 0 || desc.size % 4 != 0) {
+                            lastError_ = "D3D11 raw vertex UAV requires a multiple of four bytes";
+                            resourceCreationFailed = true;
+                            return;
+                        }
+                        buffer.MiscFlags |= D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+                    }
                     // D3D11 needs an explicit CONSTANT_BUFFER bind flag for
                     // buffers passed to bind_uniform_buffer(). Keep ordinary
                     // untyped upload buffers as ordinary buffers.
@@ -727,7 +848,17 @@ class DirectX11Backend final : public IRenderBackend {
                             view.Buffer.NumElements = static_cast<UINT>(desc.size / desc.stride);
                             device_->CreateShaderResourceView(native, &view, &record.srv);
                         }
-                        if (desc.storageBuffer)
+                        if (rawVertex) {
+                            D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+                            view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+                            view.Format = DXGI_FORMAT_R32_TYPELESS;
+                            view.Buffer.NumElements = buffer.ByteWidth / 4;
+                            view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+                            if (FAILED(device_->CreateUnorderedAccessView(native, &view, &record.uav))) {
+                                lastError_ = "D3D11 raw vertex UAV creation failed";
+                                resourceCreationFailed = true;
+                            }
+                        } else if (desc.storageBuffer)
                             device_->CreateUnorderedAccessView(native, nullptr, &record.uav);
                     }
                 } else if constexpr (std::is_same_v<T, ShaderDesc>) {
@@ -786,6 +917,7 @@ class DirectX11Backend final : public IRenderBackend {
                     // replacing the pipeline's rasterizer state; begin_frame()
                     // restores a full-client scissor for normal game passes.
                     raster.ScissorEnable = TRUE;
+                    raster.MultisampleEnable = desc.sampleCount > 1;
                     device_->CreateRasterizerState(&raster, &record.rasterState);
                     D3D11_BLEND_DESC blend{};
                     const auto attachments = resolve_blend_attachments(desc);
@@ -1036,6 +1168,12 @@ class DirectX11Backend final : public IRenderBackend {
         context_->GenerateMips(it->second.srv);
         return true;
     }
+    ID3D11Texture2D *transfer_target(ResourceHandle handle) noexcept override {
+        auto it = resources_.find(handle.id);
+        if (it == resources_.end() || it->second.kind != ResourceKind::Texture2D)
+            return nullptr;
+        return static_cast<ID3D11Texture2D *>(it->second.resource);
+    }
     bool update_texture(const TextureUpdate &update) override {
         const auto it = resources_.find(update.texture.id);
         if (update.texture.kind != ResourceKind::Texture2D || it == resources_.end() ||
@@ -1220,6 +1358,13 @@ class DirectX11Backend final : public IRenderBackend {
         ID3D11ShaderResourceView *nullSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
         ID3D11UnorderedAccessView *nullUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
         if (write) {
+            // A previous motion draw may still have the next output in IA slot 1.
+            if (previous == ResourceUsage::VertexBuffer && it->second.uav) {
+                ID3D11Buffer *empty[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+                UINT zeros[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
+                context_->IASetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
+                                             empty, zeros, zeros);
+            }
             context_->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
                                            nullSrvs);
             context_->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
@@ -1261,6 +1406,16 @@ class DirectX11Backend final : public IRenderBackend {
     void set_render_targets(ResourceHandle color, ResourceHandle depth) override {
         if (!context_)
             return;
+        // Present records an empty attachment pair to select the swapchain.
+        // Depth-only passes also omit color, but must not write the backbuffer.
+        if (!color && !depth) {
+            currentRenderTarget_ = currentDepthTarget_ = 0;
+            context_->OMSetRenderTargets(renderTarget_ ? 1u : 0u,
+                                         renderTarget_ ? &renderTarget_ : nullptr, nullptr);
+            // A previous bloom mip or scaled target can leave a smaller scissor.
+            set_editor_viewport(editorViewport_);
+            return;
+        }
         const bool editorBackbuffer = editorViewport_.enabled && editorViewport_.strictTarget;
         if (editorViewport_.enabled && !editorBackbuffer && color) {
             // The native editor composites an explicit offscreen scene into
@@ -1520,6 +1675,7 @@ class DirectX11Backend final : public IRenderBackend {
     }
     void begin_frame() override {
         ++stats_.frames;
+        transientTextures_.begin_frame([this](auto &old) { evict_texture(old); });
         submittedQueueBatches_.clear();
         currentRenderTarget_ = 0;
         currentDepthTarget_ = 0;
@@ -1570,9 +1726,6 @@ class DirectX11Backend final : public IRenderBackend {
         submittedQueueBatches_[batchIndex] = true;
         ++stats_.queueSubmissions;
         return context_ != nullptr;
-    }
-    void set_debug_name(ResourceHandle handle, std::string_view name) override {
-        debugNames_[handle.id] = std::string(name);
     }
     void begin_debug_label(std::string_view) override {
         ++stats_.debugMarkers;
@@ -2019,8 +2172,20 @@ class DirectX11Backend final : public IRenderBackend {
             context_->OMSetRenderTargets(0, nullptr, nullptr);
     }
     void wait_idle() override {
-        if (context_)
+        if (!context_)
+            return;
+        D3D11_QUERY_DESC desc{D3D11_QUERY_EVENT, 0};
+        ID3D11Query *done = nullptr;
+        if (device_ && SUCCEEDED(device_->CreateQuery(&desc, &done))) {
+            context_->End(done);
             context_->Flush();
+            while (context_->GetData(done, nullptr, 0, 0) == S_FALSE)
+                SwitchToThread();
+            done->Release();
+        }
+    }
+    RenderPassCounters pass_counters() const noexcept override {
+        return {stats_.drawCalls, stats_.barriers};
     }
     RenderStats stats() const noexcept override {
         return stats_;

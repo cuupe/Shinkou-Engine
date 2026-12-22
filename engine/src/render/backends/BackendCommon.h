@@ -82,7 +82,8 @@ inline bool is_color_attachment_usage(ResourceUsage usage) {
 }
 
 inline bool is_supported_color_format(std::string_view format) {
-    return format == "rgba8" || format == "bgra8" || format == "rgba16f" || format == "r32f";
+    return format == "rgba8" || format == "bgra8" || format == "rgba16f" || format == "rg16f" ||
+           format == "rgb10a2" || format == "r32f";
 }
 
 inline bool is_supported_pipeline_depth_format(std::string_view format) {
@@ -112,7 +113,20 @@ inline bool resource_description_matches_kind(ResourceKind kind, const ResourceD
     return false;
 }
 
+template <class Query> void query_sample_masks(HardwareFeatures &hardware, Query query) {
+    for (auto format :
+         {TextureFormat::RGBA8Unorm, TextureFormat::BGRA8Unorm, TextureFormat::RGBA16Float,
+          TextureFormat::RG16Float, TextureFormat::R32Float, TextureFormat::D24UnormS8Uint,
+          TextureFormat::D32Float}) {
+        hardware.sampleMasks[static_cast<unsigned>(format)] =
+            query(texture_format_name(format), texture_format_is_depth(format));
+    }
+    hardware.colorSamples = hardware.sample_mask(TextureFormat::RGBA16Float);
+    hardware.depthSamples = hardware.sample_mask(TextureFormat::D24UnormS8Uint);
+}
+
 inline bool prepare_backend_texture(const TextureDesc &description, BackendApi backend,
+                                    const HardwareFeatures &hardware,
                                     TexturePhysicalImagePlan &plan, std::string &error) {
     const auto mapped =
         map_texture_to_backend(description, backend, TextureCapabilities::for_backend(backend));
@@ -129,6 +143,11 @@ inline bool prepare_backend_texture(const TextureDesc &description, BackendApi b
     }
     if (mapped.plan.formatDowngraded) {
         error = "texture format downgrade is disabled for native resource creation";
+        return false;
+    }
+    if (mapped.plan.sampleCount > 1 &&
+        !(hardware.sample_mask(mapped.plan.format) & mapped.plan.sampleCount)) {
+        error = "requested MSAA count unsupported by device for this attachment format";
         return false;
     }
     if (mapped.plan.sampleCount > 1 &&
@@ -151,7 +170,8 @@ inline bool indirect_arguments_fit(std::size_t bufferSize, const IndirectMeshDra
     // D3D12 encodes the stride in the command signature, so accepting a
     // larger caller stride would make the three backends interpret the same
     // argument buffer differently.
-    if (draw.maxDrawCount == 0 || draw.stride != commandBytes || draw.argumentOffset > bufferSize ||
+    if (draw.maxDrawCount == 0 || draw.stride != commandBytes ||
+        draw.argumentOffset % sizeof(std::uint32_t) != 0 || draw.argumentOffset > bufferSize ||
         bufferSize - draw.argumentOffset < commandBytes)
         return false;
     const auto lastCommand = static_cast<std::size_t>(draw.maxDrawCount - 1u);

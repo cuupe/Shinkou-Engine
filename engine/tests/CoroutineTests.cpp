@@ -221,6 +221,17 @@ void joins_and_timeouts() {
     require(predicate.done(), "predicate wait did not finish");
 }
 Task<void> count_task(int& count) { ++count; co_return; }
+void cancelled_entries_do_not_spend_resume_budget() {
+    Scheduler scheduler({1, 1});
+    int count = 0;
+    auto cancelled = scheduler.spawn(count_task(count));
+    auto ready = scheduler.spawn(count_task(count));
+    cancelled.cancel();
+    scheduler.tick(0);
+    require(cancelled.status() == Status::Cancelled && ready.done() && count == 1,
+            "cancelled queue entries used the budget for ready tasks");
+    require(scheduler.stats().budgetExhaustions == 0, "cancellation reported a budget exhaustion");
+}
 Task<void> spawn_children(Scheduler& scheduler, int& count) {
     std::vector<TaskHandle> children;
     for (int i = 0; i < 2000; ++i) children.push_back(scheduler.spawn(count_task(count)));
@@ -353,7 +364,8 @@ void validation() {
 int main() {
     try {
         phases(); frame_queue_order(); timers(); values_and_errors(); events_and_generations();
-        joins_and_timeouts(); budgets_groups_and_growth(); concurrent_notifications(); background_and_shutdown(); validation();
+        joins_and_timeouts(); cancelled_entries_do_not_spend_resume_budget(); budgets_groups_and_growth();
+        concurrent_notifications(); background_and_shutdown(); validation();
         std::cout << "coroutine contracts passed\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

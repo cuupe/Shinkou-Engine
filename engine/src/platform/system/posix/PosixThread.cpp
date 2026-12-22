@@ -7,11 +7,10 @@
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,13 +27,20 @@ namespace shinkou::platform::detail {
 namespace {
 
 std::string truncated_thread_name(std::string_view name) {
+#if defined(__APPLE__)
+    constexpr std::size_t kMaxThreadName = 63;
+#else
     constexpr std::size_t kMaxThreadName = 15;
-    const std::size_t length = std::min(name.size(), kMaxThreadName);
+#endif
+    std::size_t length = std::min(name.size(), kMaxThreadName);
+    while (length && length < name.size() &&
+           (static_cast<unsigned char>(name[length]) & 0xc0) == 0x80)
+        --length;
     return std::string{name.substr(0, length)};
 }
 
 bool set_thread_name(pthread_t thread, std::string_view name) {
-    if (name.empty())
+    if (name.empty() || name.find('\0') != std::string_view::npos)
         return false;
 #if defined(__linux__)
     const std::string value = truncated_thread_name(name);
@@ -103,21 +109,14 @@ std::uint64_t thread_id_of(pthread_t thread) noexcept {
     return value;
 }
 
-struct ThreadCompletion {
-    std::mutex mutex;
-    std::condition_variable condition;
-    bool finished{false};
-};
-
 struct ThreadStartContext {
     ThreadFunction function;
     ThreadDesc description;
-    std::shared_ptr<ThreadCompletion> completion;
+    std::promise<void> completion;
 };
 
 void *thread_entry(void *parameter) {
-    std::unique_ptr<ThreadStartContext> context(
-        static_cast<ThreadStartContext *>(parameter));
+    std::unique_ptr<ThreadStartContext> context(static_cast<ThreadStartContext *>(parameter));
     if (!context)
         return nullptr;
     if (!context->description.name.empty())
@@ -127,17 +126,15 @@ void *thread_entry(void *parameter) {
     (void)set_thread_priority(context->description.priority);
     if (context->function)
         context->function();
-    {
-        std::lock_guard<std::mutex> lock(context->completion->mutex);
-        context->completion->finished = true;
-    }
-    context->completion->condition.notify_all();
+    // Signal only after TLS destructors. Signalling as soon as the callback
+    // returns can make a timed join block indefinitely in pthread_join.
+    context->completion.set_value_at_thread_exit();
     return nullptr;
 }
 
 class PosixThread final : public IThread {
   public:
-    PosixThread(pthread_t thread, std::shared_ptr<ThreadCompletion> completion)
+    PosixThread(pthread_t thread, std::future<void> completion)
         : thread_(thread), completion_(std::move(completion)), id_(thread_id_of(thread)) {
     }
 
@@ -155,39 +152,26 @@ class PosixThread final : public IThread {
     }
 
     void join() override {
-        if (!joinable_)
-            return;
-        {
-            std::unique_lock<std::mutex> lock(completion_->mutex);
-            completion_->condition.wait(lock, [this] { return completion_->finished; });
-        }
-        (void)pthread_join(thread_, nullptr);
-        joinable_ = false;
+        (void)join_for(kInfiniteTimeout);
     }
 
     bool join_for(Nanoseconds timeout) override {
         if (!joinable_)
             return true;
-        if (timeout < 0) {
-            join();
-            return true;
-        }
-        {
-            std::unique_lock<std::mutex> lock(completion_->mutex);
-            if (!completion_->condition.wait_for(lock, std::chrono::nanoseconds{timeout},
-                                                 [this] { return completion_->finished; }))
-                return false;
-        }
-        (void)pthread_join(thread_, nullptr);
+        if (pthread_equal(thread_, pthread_self()))
+            return false;
+        if (timeout >= 0 && completion_.wait_for(std::chrono::nanoseconds{timeout}) !=
+                                std::future_status::ready)
+            return false;
+        if (pthread_join(thread_, nullptr) != 0)
+            return false;
         joinable_ = false;
         return true;
     }
 
     void detach() override {
-        if (!joinable_)
-            return;
-        (void)pthread_detach(thread_);
-        joinable_ = false;
+        if (joinable_ && pthread_detach(thread_) == 0)
+            joinable_ = false;
     }
 
     bool set_priority(ThreadPriority priority) override {
@@ -217,6 +201,8 @@ class PosixThread final : public IThread {
     }
 
     void *native_handle() noexcept override {
+        if (!joinable_)
+            return nullptr;
         std::uintptr_t value = 0;
         static_assert(sizeof(pthread_t) <= sizeof(value), "pthread_t does not fit in uintptr");
         std::memcpy(&value, &thread_, sizeof(thread_));
@@ -225,7 +211,7 @@ class PosixThread final : public IThread {
 
   private:
     pthread_t thread_{};
-    std::shared_ptr<ThreadCompletion> completion_;
+    std::future<void> completion_;
     std::uint64_t id_{0};
     bool joinable_{true};
 };
@@ -254,12 +240,14 @@ class PosixFiber final : public IFiber {
     }
 
     void resume() override {
-        if (!valid_ || finished_ || !t_fiber_converted)
+        if (!valid_ || finished_ || running_ || !t_fiber_converted)
             return;
         PosixFiber *previous = t_active_fiber;
+        running_ = true;
         t_active_fiber = this;
         (void)swapcontext(&caller_, &context_);
         t_active_fiber = previous;
+        running_ = false;
     }
 
     bool finished() const noexcept override {
@@ -305,6 +293,7 @@ class PosixFiber final : public IFiber {
     std::vector<char> stack_;
     bool valid_{false};
     bool finished_{false};
+    bool running_{false};
     SystemError error_;
 };
 
@@ -315,18 +304,24 @@ Result<std::unique_ptr<IThread>> make_posix_thread(const ThreadDesc &desc,
     if (!function)
         return make_error(ErrorCode::InvalidArgument, 0, "thread function is empty");
 
-    auto completion = std::make_shared<ThreadCompletion>();
-    auto *context = new ThreadStartContext{std::move(function), desc, completion};
+    auto *context = new ThreadStartContext{std::move(function), desc, {}};
+    auto completion = context->completion.get_future();
 
     pthread_attr_t attributes;
-    if (pthread_attr_init(&attributes) != 0) {
+    const int init = pthread_attr_init(&attributes);
+    if (init != 0) {
         delete context;
-        return make_error(ErrorCode::SystemFailure, 0, "pthread_attr_init failed");
+        return posix_error(init, ErrorCode::SystemFailure, "pthread_attr_init");
     }
     if (desc.stack_size > 0) {
         const std::size_t stack_size =
             std::max(desc.stack_size, static_cast<std::size_t>(PTHREAD_STACK_MIN));
-        (void)pthread_attr_setstacksize(&attributes, stack_size);
+        const int error = pthread_attr_setstacksize(&attributes, stack_size);
+        if (error != 0) {
+            (void)pthread_attr_destroy(&attributes);
+            delete context;
+            return posix_error(error, ErrorCode::InvalidArgument, "pthread_attr_setstacksize");
+        }
     }
 
     pthread_t thread{};

@@ -5,6 +5,202 @@
 #include <ufbx.h>
 
 namespace shinkou::editor {
+namespace {
+
+float fbx_float(double value) noexcept {
+    return std::abs(value) <= 1e20 ? static_cast<float>(value)
+                                   : std::numeric_limits<float>::quiet_NaN();
+}
+
+math::Transform fbx_transform(const ufbx_transform &t) noexcept {
+    const auto vector = [](ufbx_vec3 v) -> math::Vec3 {
+        return {fbx_float(v.x), fbx_float(v.y), fbx_float(v.z)};
+    };
+    const auto &q = t.rotation;
+    return {vector(t.translation), {fbx_float(q.x), fbx_float(q.y), fbx_float(q.z), fbx_float(q.w)},
+            vector(t.scale)};
+}
+
+math::Mat4 fbx_matrix(const ufbx_matrix &matrix) noexcept {
+    auto result = math::Mat4::Identity();
+    for (int col = 0; col < 4; ++col)
+        for (int row = 0; row < 3; ++row)
+            result(row, col) = fbx_float(matrix.cols[col].v[row]);
+    return result;
+}
+
+// Preserve the shared world-space vertex buffer. Undo the original node transform
+// for rigid meshes, or the complete geometry transform before each cluster bind.
+void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t> &starts,
+                            const std::vector<std::uint32_t> &logicalVertices,
+                            std::vector<EditorModelNodePreview> &nodes,
+                            std::vector<EditorModelAnimationPreview> &animations,
+                            EditorModelPreviewSnapshot &snapshot, const std::atomic_bool *cancel) {
+    const auto count = scene.nodes.count;
+    if (animations.empty() || animations.size() > 16 || count > 1024 ||
+        snapshot.vertexCount > 262144 || scene.blend_deformers.count ||
+        scene.cache_deformers.count || scene.constraints.count || scene.anim_curves.count == 0)
+        return;
+    const auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    auto skeleton = std::make_shared<animation::Skeleton>();
+    std::vector<animation::SkinJoint> joints;
+    std::vector<animation::SkinWeights> weights(snapshot.vertexCount);
+    std::vector<bool> affectsMesh(count);
+    for (const auto *node : scene.nodes) {
+        const auto i = skeleton->bone_count();
+        if (node->typed_id != i || node->inherit_mode != UFBX_INHERIT_MODE_NORMAL ||
+            (node->parent && node->parent->typed_id >= i) || cancelled())
+            return;
+        skeleton->parents.push_back(node->parent ? static_cast<animation::BoneIndex>(
+                                                       node->parent->typed_id)
+                                                 : animation::InvalidBone);
+        skeleton->names.push_back(nodes[i].name);
+        skeleton->bindPose.push_back(fbx_transform(node->local_transform));
+        skeleton->inverseBindMatrices.push_back(math::Mat4::Identity());
+        const auto *mesh = node->mesh;
+        if (!mesh)
+            continue;
+        if (mesh->skin_deformers.count > 1)
+            return;
+        const auto *skin = mesh->skin_deformers.count ? mesh->skin_deformers.data[0] : nullptr;
+        const auto inverse = ufbx_matrix_invert(skin ? &node->geometry_to_world
+                                                     : &node->node_to_world);
+        if (ufbx_matrix_determinant(&inverse) == 0)
+            return;
+        const auto offset = joints.size();
+        if (skin) {
+            if ((skin->skinning_method != UFBX_SKINNING_METHOD_LINEAR &&
+                 skin->skinning_method != UFBX_SKINNING_METHOD_RIGID) ||
+                mesh->instances.count != 1 || !skin->clusters.count ||
+                skin->clusters.count > 4096 - offset ||
+                logicalVertices.size() != snapshot.vertexCount)
+                return;
+            for (const auto *cluster : skin->clusters) {
+                const auto *bone = cluster->bone_node;
+                if (!bone || bone->typed_id >= count)
+                    return;
+                affectsMesh[bone->typed_id] = true;
+                const auto bind = ufbx_matrix_mul(&cluster->geometry_to_bone, &inverse);
+                joints.push_back({static_cast<animation::BoneIndex>(bone->typed_id),
+                                  fbx_matrix(bind)});
+            }
+        } else {
+            if (offset >= 4096)
+                return;
+            affectsMesh[i] = true;
+            skeleton->inverseBindMatrices[i] = fbx_matrix(inverse);
+            joints.push_back({static_cast<animation::BoneIndex>(i), fbx_matrix(inverse)});
+        }
+        for (std::size_t v = starts[i]; v < starts[i + 1]; ++v) {
+            if ((v & 1023) == 0 && cancelled())
+                return;
+            auto &out = weights[v];
+            if (!skin) {
+                out.count = 1;
+                out.joints[0] = static_cast<animation::BoneIndex>(offset);
+                out.weights[0] = 1;
+                continue;
+            }
+            const auto index = logicalVertices[v];
+            if (index >= skin->vertices.count)
+                return;
+            const auto vertex = skin->vertices.data[index];
+            const std::size_t first = vertex.weight_begin;
+            if (!vertex.num_weights || vertex.num_weights > out.weights.size() ||
+                first > skin->weights.count || vertex.num_weights > skin->weights.count - first)
+                return;
+            out.count = static_cast<std::uint8_t>(vertex.num_weights);
+            for (std::size_t k = 0; k < out.count; ++k) {
+                const auto weight = skin->weights.data[first + k];
+                if (weight.cluster_index >= skin->clusters.count)
+                    return;
+                out.joints[k] = static_cast<animation::BoneIndex>(offset + weight.cluster_index);
+                out.weights[k] = fbx_float(weight.weight);
+            }
+        }
+    }
+    auto skin = std::make_shared<animation::SkinBinding>();
+    if (!skin->bind(*skeleton, std::move(joints), std::move(weights)))
+        return;
+    for (std::size_t i = count; i-- > 0;)
+        if (affectsMesh[i] && skeleton->parents[i] != animation::InvalidBone)
+            affectsMesh[skeleton->parents[i]] = true;
+
+    // Bound the total work across takes. Evaluate only affected nodes, allowing
+    // cancellation during sampling and preserving FBX pivots, layers and axis conversion.
+    std::size_t remaining = 65536;
+    bool playable = false;
+    for (std::size_t take = 0; take < animations.size(); ++take) {
+        const auto *stack = scene.anim_stacks.data[take];
+        auto &info = animations[take];
+        const double duration = stack->time_end - stack->time_begin;
+        if (!stack->anim || !(duration > 0 && duration <= 120) || stack->layers.count > 8)
+            continue;
+        std::vector<bool> active(count);
+        bool supported = true;
+        for (const auto *layer : stack->layers) {
+            if (layer->anim_props.count > 4096) {
+                supported = false;
+                break;
+            }
+            for (const auto &prop : layer->anim_props) {
+                const auto *node = ufbx_as_node(prop.element);
+                const std::string_view name(prop.prop_name.data, prop.prop_name.length);
+                if (!node || (name != UFBX_Lcl_Translation && name != UFBX_Lcl_Rotation &&
+                              name != UFBX_Lcl_Scaling)) {
+                    supported = false;
+                    break;
+                }
+                if (affectsMesh[node->typed_id])
+                    active[node->typed_id] = true;
+            }
+        }
+        const auto numNodes = static_cast<std::size_t>(std::count(active.begin(), active.end(), true));
+        const auto frames = static_cast<std::size_t>(std::ceil(duration * 60));
+        if (!supported || !numNodes || numNodes * (frames + 1) > remaining)
+            continue;
+        remaining -= numNodes * (frames + 1);
+        auto clip = std::make_shared<animation::AnimationClip>(count);
+        clip->set_name(info.name);
+        clip->set_duration(info.duration);
+        for (const auto *node : scene.nodes) {
+            if (!active[node->typed_id])
+                continue;
+            auto &track = clip->track(node->typed_id);
+            track.positions.reserve(frames + 1);
+            track.rotations.reserve(frames + 1);
+            track.scales.reserve(frames + 1);
+            for (std::size_t frame = 0; frame <= frames; ++frame) {
+                if (cancelled())
+                    return;
+                const double t = duration * (static_cast<double>(frame) / frames);
+                const auto trs = fbx_transform(
+                    ufbx_evaluate_transform(stack->anim, node, stack->time_begin + t));
+                const float time = static_cast<float>(t);
+                track.positions.push_back({time, trs.position});
+                track.rotations.push_back({time, trs.rotation});
+                track.scales.push_back({time, trs.scale});
+            }
+        }
+        if (!clip->valid_for(*skeleton))
+            continue;
+        clip->compact_constant_keys();
+        info.channelCount = info.samplerCount = info.playableChannelCount = numNodes * 3;
+        info.cpuClip = std::move(clip);
+        info.cpuPlayable = playable = true;
+    }
+    if (!playable)
+        return;
+    for (std::size_t i = 0; i < count; ++i) {
+        nodes[i].bone = static_cast<animation::BoneIndex>(i);
+        if (skeleton->parents[i] != animation::InvalidBone)
+            nodes[i].parent = skeleton->parents[i];
+    }
+    snapshot.animationSkeleton = std::move(skeleton);
+    snapshot.skin = std::move(skin);
+}
+} // namespace
+
 EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
                                                  std::string_view path, std::uint64_t generation,
                                                  std::uint64_t stamp,
@@ -56,9 +252,15 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
     auto indices = std::make_shared<std::vector<std::uint32_t>>();
     auto materials = std::make_shared<std::vector<EditorModelMaterialPreview>>();
     auto nodes = std::make_shared<std::vector<EditorModelNodePreview>>();
+    std::vector<std::size_t> starts;
+    std::vector<std::uint32_t> logicalVertices;
+    const bool recordVertices = scene->anim_stacks.count && scene->anim_stacks.count <= 16 &&
+                                scene->nodes.count <= 1024 && scene->skin_deformers.count;
     next->minX = next->minY = next->minZ = std::numeric_limits<float>::max();
     next->maxX = next->maxY = next->maxZ = std::numeric_limits<float>::lowest();
     for (auto *node : scene->nodes) {
+        if (scene->anim_stacks.count && scene->nodes.count <= 1024)
+            starts.push_back(vertices->size());
         if (cancel && cancel->load()) {
             result.error = "model preview cancelled";
             return result;
@@ -94,6 +296,8 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
                                    static_cast<float>(p.z)};
                 indices->push_back(static_cast<std::uint32_t>(vertices->size()));
                 vertices->push_back(v);
+                if (recordVertices && vertices->size() <= 262144)
+                    logicalVertices.push_back(mesh->vertex_indices.data[tri[i]]);
                 next->minX = std::min(next->minX, v.x);
                 next->maxX = std::max(next->maxX, v.x);
                 next->minY = std::min(next->minY, v.y);
@@ -172,13 +376,20 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
     next->wireSegments = wire;
     next->materials = materials;
     next->nodes = nodes;
-    // FBX animation is reported as metadata until converted to engine clips.
     auto animations = std::make_shared<std::vector<EditorModelAnimationPreview>>();
     for (const auto *stack : scene->anim_stacks) {
         EditorModelAnimationPreview a;
         a.name.assign(stack->name.data, stack->name.length);
         a.duration = static_cast<float>(stack->time_end - stack->time_begin);
         animations->push_back(std::move(a));
+    }
+    if (!starts.empty()) {
+        starts.push_back(vertices->size());
+        attach_fbx_animation(*scene, starts, logicalVertices, *nodes, *animations, *next, cancel);
+    }
+    if (cancel && cancel->load()) {
+        result.error = "model preview cancelled";
+        return result;
     }
     next->animations = animations;
     next->animationCount = animations->size();

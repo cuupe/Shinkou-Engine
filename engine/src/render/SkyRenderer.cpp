@@ -47,7 +47,7 @@ bool validate_sky_settings(const SkySettings &settings, std::string &error) {
     }
     return true;
 }
-bool SkyRenderer::initialize(Renderer &renderer, std::string colorFormat) {
+bool SkyRenderer::initialize(Renderer &renderer, std::string colorFormat, unsigned samples) {
     release(renderer);
     error_.clear();
     const auto fail = [&] {
@@ -55,11 +55,11 @@ bool SkyRenderer::initialize(Renderer &renderer, std::string colorFormat) {
         release(renderer);
         return false;
     };
-    vertex_ = renderer.create_shader(sky_shader(renderer.capabilities().api, ShaderStage::Vertex));
+    vertex_ = renderer.acquire_shader(sky_shader(renderer.capabilities().api, ShaderStage::Vertex));
     if (!vertex_)
         return fail();
     fragment_ =
-        renderer.create_shader(sky_shader(renderer.capabilities().api, ShaderStage::Fragment));
+        renderer.acquire_shader(sky_shader(renderer.capabilities().api, ShaderStage::Fragment));
     if (!fragment_)
         return fail();
     PipelineDesc pipeline;
@@ -68,9 +68,10 @@ bool SkyRenderer::initialize(Renderer &renderer, std::string colorFormat) {
     pipeline.vertexShader = vertex_.id;
     pipeline.fragmentShader = fragment_.id;
     pipeline.depthWrite = false;
+    pipeline.sampleCount = samples;
     pipeline.colorFormat = std::move(colorFormat);
     pipeline.cullMode = "none";
-    pipeline_ = renderer.create_pipeline(pipeline);
+    pipeline_ = renderer.acquire_pipeline(pipeline);
     if (!pipeline_)
         return fail();
     SamplerDesc sampler;
@@ -150,7 +151,7 @@ bool SkyRenderer::record(Renderer &renderer, RenderGraph &graph, const RenderVie
 void SkyRenderer::release(Renderer &renderer) {
     for (const auto handle : {pipeline_, fragment_, vertex_, sampler_, fallback_})
         if (handle)
-            renderer.destroy_resource(handle);
+            renderer.release_resource(handle);
     pipeline_ = fragment_ = vertex_ = sampler_ = fallback_ = {};
 }
 } // namespace shinkou::render

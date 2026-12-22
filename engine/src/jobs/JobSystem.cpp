@@ -1108,6 +1108,17 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
         }
     }
 
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    const auto work = [&] {
+        try {
+            parallel_for_chunk(count, grain, fn, next);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!error)
+                error = std::current_exception();
+        }
+    };
     const std::size_t helpers = (std::min)(chunks - 1, impl_->workerCount_);
     Counter counter;
     if (helpers > 0) {
@@ -1115,10 +1126,7 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
         // array of them: every helper runs the identical chunk loop. The old
         // version built a kMaxWorkers array of std::function just to hand the
         // same lambda over `helpers` times.
-        const Function helper = [this, count, grain, &fn, &next] {
-            parallel_for_chunk(count, grain, fn, next);
-        };
-        submit_batch(helper, helpers, &counter);
+        submit_batch(Function{std::cref(work)}, helpers, &counter);
     }
 
     // The caller works too, which keeps latency down and guarantees progress
@@ -1127,19 +1135,10 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
     // A throw here must not skip the wait below: the helper tasks hold references
     // to this frame's `fn`, `next` and `counter`, so leaving early would have them
     // write through a dead stack frame.
-    std::exception_ptr inlineError;
-    try {
-        parallel_for_chunk(count, grain, fn, next);
-    } catch (...) {
-        inlineError = std::current_exception();
-    }
+    work();
     wait(counter);
 
-    // Drains the system-wide slot so one failure is reported exactly once.
-    std::exception_ptr error = take_exception();
-    if (error == nullptr)
-        error = inlineError;
-    if (error != nullptr)
+    if (error)
         std::rethrow_exception(error);
 }
 

@@ -51,7 +51,7 @@ struct LightingLight {
 
 std::vector<LightingLight> make_lighting_lights(const std::vector<LightRenderItem> &lights);
 
-enum class LightBinningMode { Tiles, Clusters };
+enum class LightBinningMode { Tiles, Clusters, Disabled };
 
 struct LightBinningDesc {
     LightBinningMode mode{LightBinningMode::Clusters};

@@ -254,58 +254,67 @@ void retain_texture_update(TextureDesc &description, const TextureUpdate &update
         *existing = std::move(retained);
 }
 
-bool validate_material_bindings(const MaterialDesc &description,
-                                const std::vector<Renderer::PersistentResource> &resources,
-                                BackendApi backend, std::string &error) {
-    if (!description.pipeline || description.pipeline.kind != ResourceKind::Pipeline) {
-        error = "material pipeline handle is invalid";
-        return false;
+bool is_supported_color_format(std::string_view format) {
+    return format == "rgba8" || format == "bgra8" || format == "rgba16f" || format == "rg16f" ||
+           format == "rgb10a2" || format == "r32f";
+}
+} // namespace
+
+const std::vector<ShaderBinding> *Renderer::pipeline_bindings(ResourceHandle handle) {
+    if (!handle || handle.kind != ResourceKind::Pipeline) {
+        lastError_ = "material pipeline handle is invalid";
+        return nullptr;
     }
-    const auto pipeline = std::find_if(resources.begin(), resources.end(),
-                                       [&](const Renderer::PersistentResource &resource) {
-                                           return resource.handle.id == description.pipeline.id &&
-                                                  resource.handle.kind == description.pipeline.kind;
-                                       });
-    if (pipeline == resources.end() || pipeline->handle.kind != ResourceKind::Pipeline) {
-        error = "material references an unknown pipeline resource";
-        return false;
+    const auto *pipeline = find_persistent_resource(handle);
+    if (!pipeline) {
+        lastError_ = "material references an unknown pipeline resource";
+        return nullptr;
     }
-    std::vector<ShaderBinding> shaderBindings;
-    bool reflectionAvailable = false;
-    std::string reflectionError;
-    const auto pipelineDescription = std::get_if<PipelineDesc>(&pipeline->description);
-    if (pipelineDescription) {
+    auto layout = pipelineBindings_.find(handle.id);
+    if (layout == pipelineBindings_.end()) {
+        std::vector<ShaderBinding> merged;
+        std::string reflectionError;
+        const auto *pipelineDescription = std::get_if<PipelineDesc>(&pipeline->description);
+        if (!pipelineDescription) {
+            lastError_ = "material requires a graphics or compute pipeline";
+            return nullptr;
+        }
         const auto compiler = create_shader_compiler();
         for (const auto shaderId :
              {pipelineDescription->vertexShader, pipelineDescription->fragmentShader,
               pipelineDescription->computeShader}) {
             if (shaderId == 0)
                 continue;
-            const auto shader =
-                std::find_if(resources.begin(), resources.end(),
-                             [shaderId](const Renderer::PersistentResource &resource) {
-                                 return resource.handle.id == shaderId;
-                             });
-            if (shader == resources.end())
+            const auto *shader = find_persistent_resource({shaderId, ResourceKind::Shader});
+            if (!shader)
                 continue;
             const auto shaderDescription = std::get_if<ShaderDesc>(&shader->description);
             if (!shaderDescription)
                 continue;
-            const auto compiled = compiler->compile(*shaderDescription, backend);
+            const auto compiled = compiler->compile(*shaderDescription, api_);
             if (!compiled.valid) {
-                error = compiled.diagnostics.empty() ? "shader reflection or compilation failed"
+                lastError_ = compiled.diagnostics.empty() ? "shader reflection or compilation failed"
                                                      : compiled.diagnostics;
-                return false;
+                return nullptr;
             }
-            if (!merge_shader_bindings(compiled.bindings, shaderBindings, reflectionError)) {
-                error = reflectionError;
-                return false;
+            if (!merge_shader_bindings(compiled.bindings, merged, reflectionError)) {
+                lastError_ = reflectionError;
+                return nullptr;
             }
-            if (compiled.bindings.empty())
-                continue;
-            reflectionAvailable = true;
         }
+        layout = pipelineBindings_.emplace(handle.id, std::move(merged)).first;
     }
+    return &layout->second;
+}
+
+bool Renderer::validate_material_bindings(const MaterialDesc &description, std::string &error) {
+    const auto *layout = pipeline_bindings(description.pipeline);
+    if (!layout) {
+        error = lastError_;
+        return false;
+    }
+    const auto &shaderBindings = *layout;
+    const bool reflectionAvailable = !shaderBindings.empty();
     std::unordered_set<std::uint64_t> locations;
     const auto resource_count = [](const DescriptorBinding &binding) {
         return binding.resources.empty() ? (binding.resource ? 1u : 0u)
@@ -323,7 +332,7 @@ bool validate_material_bindings(const MaterialDesc &description,
             error = "unbounded material descriptors require bindless=true";
             return false;
         }
-        if (binding.unbounded && backend == BackendApi::DirectX11) {
+        if (binding.unbounded && api_ == BackendApi::DirectX11) {
             error = "DirectX 11 does not support unbounded material descriptors";
             return false;
         }
@@ -348,12 +357,8 @@ bool validate_material_bindings(const MaterialDesc &description,
                 error = "material contains an empty descriptor resource handle";
                 return false;
             }
-            const auto resource = std::find_if(resources.begin(), resources.end(),
-                                               [&](const Renderer::PersistentResource &candidate) {
-                                                   return candidate.handle.id == handle.id &&
-                                                          candidate.handle.kind == handle.kind;
-                                               });
-            if (resource == resources.end()) {
+            const auto *resource = find_persistent_resource(handle);
+            if (!resource) {
                 error = "material binding references an unknown resource";
                 return false;
             }
@@ -481,11 +486,6 @@ bool validate_material_bindings(const MaterialDesc &description,
     return true;
 }
 
-bool is_supported_color_format(std::string_view format) {
-    return format == "rgba8" || format == "bgra8" || format == "rgba16f" || format == "r32f";
-}
-} // namespace
-
 Renderer::Renderer(BackendApi api, RenderBackendConfig config)
     : backend_(create_backend(api)), api_(api), config_(config) {
 }
@@ -498,32 +498,51 @@ ResourceHandle Renderer::allocate_persistent_resource(ResourceKind kind) noexcep
         if (nextPersistentResource_ < first || nextPersistentResource_ >= limit)
             nextPersistentResource_ = first;
         const auto id = nextPersistentResource_++;
-        const auto used = std::any_of(
-            persistentResources_.begin(), persistentResources_.end(),
-            [id](const PersistentResource &resource) { return resource.handle.id == id; });
-        if (!used)
+        if (!persistentIndex_.count(id))
             return {id, kind};
     }
     return {};
 }
 
 Renderer::PersistentResource *Renderer::find_persistent_resource(ResourceHandle handle) noexcept {
-    const auto found = std::find_if(persistentResources_.begin(), persistentResources_.end(),
-                                    [handle](const PersistentResource &resource) {
-                                        return resource.handle.id == handle.id &&
-                                               resource.handle.kind == handle.kind;
-                                    });
-    return found == persistentResources_.end() ? nullptr : &*found;
+    const auto found = persistentIndex_.find(handle.id);
+    if (found == persistentIndex_.end())
+        return nullptr;
+    auto &resource = persistentResources_[found->second];
+    return resource.handle.kind == handle.kind ? &resource : nullptr;
 }
 
 const Renderer::PersistentResource *
 Renderer::find_persistent_resource(ResourceHandle handle) const noexcept {
-    const auto found = std::find_if(persistentResources_.begin(), persistentResources_.end(),
-                                    [handle](const PersistentResource &resource) {
-                                        return resource.handle.id == handle.id &&
-                                               resource.handle.kind == handle.kind;
-                                    });
-    return found == persistentResources_.end() ? nullptr : &*found;
+    const auto found = persistentIndex_.find(handle.id);
+    if (found == persistentIndex_.end())
+        return nullptr;
+    const auto &resource = persistentResources_[found->second];
+    return resource.handle.kind == handle.kind ? &resource : nullptr;
+}
+
+ResourceHandle Renderer::register_resource(ResourceKind kind, ResourceDesc description) {
+    const auto handle = allocate_persistent_resource(kind);
+    if (!handle) {
+        lastError_ = "persistent resource handle space is exhausted";
+        return {};
+    }
+    persistentResources_.push_back({handle, std::move(description)});
+    try {
+        persistentIndex_.emplace(handle.id, persistentResources_.size() - 1);
+    } catch (...) {
+        persistentResources_.pop_back();
+        throw;
+    }
+    if (backend_ && initialized_ &&
+        !backend_->create_resource(handle, persistentResources_.back().description)) {
+        lastError_ = backend_->last_error();
+        backend_->destroy_resource(handle);
+        persistentIndex_.erase(handle.id);
+        persistentResources_.pop_back();
+        return {};
+    }
+    return handle;
 }
 
 bool Renderer::restore_persistent_state(IRenderBackend &backend) {
@@ -576,23 +595,33 @@ bool Renderer::restore_persistent_state(IRenderBackend &backend) {
 }
 
 Renderer::~Renderer() {
-    if (!backend_)
-        return;
-    // Persistent resources are destroyed before the backend itself.  Wait for
-    // all submitted work first; Vulkan explicitly forbids destroying buffers,
-    // descriptor sets, or pipelines still referenced by a command buffer.
-    backend_->wait_idle();
-    if (imguiReady_)
-        backend_->shutdown_imgui();
-    for (const auto &table : persistentBindlessTables_) {
-        if (table.backendHandle)
-            backend_->destroy_bindless_table(table.backendHandle);
+    shutdown();
+}
+
+void Renderer::shutdown() {
+    if (backend_) {
+        // Wait for GPU work before releasing resources and the swapchain.
+        backend_->wait_idle();
+        if (imguiReady_)
+            backend_->shutdown_imgui();
+        for (auto &table : persistentBindlessTables_) {
+            if (table.backendHandle)
+                backend_->destroy_bindless_table(table.backendHandle);
+            table.backendHandle = {};
+        }
+        if (initialized_) {
+            for (auto resource = persistentResources_.rbegin(); resource != persistentResources_.rend();
+                 ++resource)
+                backend_->destroy_resource(resource->handle);
+        }
+        backend_.reset();
     }
-    persistentBindlessTables_.clear();
-    while (!persistentResources_.empty()) {
-        backend_->destroy_resource(persistentResources_.back().handle);
-        persistentResources_.pop_back();
-    }
+    imguiDrawData_ = nullptr;
+    imguiReady_ = false;
+    editorFrameActive_ = false;
+    editorViewport_ = {};
+    initialized_ = false;
+    graph_.reset();
 }
 
 void Renderer::begin_graph() {
@@ -687,6 +716,7 @@ bool Renderer::initialize() {
         lastError_ = backend_ ? backend_->last_error() : "render backend is unavailable";
         if (lastError_.empty())
             lastError_ = "render backend initialization failed";
+        backend_.reset();
         return false;
     }
     const auto device = backend_->capabilities();
@@ -694,6 +724,7 @@ bool Renderer::initialize() {
         lastError_ = backend_->last_error();
         if (lastError_.empty())
             lastError_ = "render backend did not produce a ready device";
+        backend_.reset();
         return false;
     }
     initialized_ = true;
@@ -703,6 +734,7 @@ bool Renderer::initialize() {
         backend_.reset();
         return false;
     }
+    ++deviceGeneration_;
     return true;
 }
 
@@ -737,36 +769,11 @@ void Renderer::shutdown_imgui() {
 
 bool Renderer::recover() {
     const bool restoreImgui = imguiReady_;
-    if (backend_) {
-        if (imguiReady_)
-            backend_->shutdown_imgui();
-        backend_->wait_idle();
-        backend_.reset();
-    }
-    imguiReady_ = false;
-    editorFrameActive_ = false;
-    editorViewport_ = {};
-    initialized_ = false;
-    auto replacement = create_backend(api_);
-    if (!replacement || !replacement->initialize(config_) ||
-        !replacement->capabilities().deviceReady ||
-        replacement->capabilities().deviceState == RenderDeviceState::Lost) {
-        lastError_ = replacement && !replacement->last_error().empty()
-                         ? replacement->last_error()
-                         : "render backend recreation failed during recovery";
+    shutdown();
+    if (!initialize())
         return false;
-    }
-    backend_ = std::move(replacement);
-    initialized_ = true;
     if (restoreImgui)
-        imguiReady_ = backend_->initialize_imgui();
-    if (!restore_persistent_state(*backend_)) {
-        initialized_ = false;
-        backend_->wait_idle();
-        backend_.reset();
-        return false;
-    }
-    lastError_.clear();
+        initialize_imgui();
     return true;
 }
 
@@ -805,44 +812,24 @@ ResourceHandle Renderer::create_texture(const TextureDesc &description) {
         return {};
     }
     auto persistentDescription = description;
-    if (persistentDescription.mipLevels == 0) {
-        persistentDescription.mipLevels = texture_full_mip_count(persistentDescription);
-        if (persistentDescription.mipLevels == 0) {
-            lastError_ = "texture mip chain is empty";
-            return {};
-        }
+    const auto fullMipCount = texture_full_mip_count(persistentDescription);
+    if (persistentDescription.mipLevels > fullMipCount) {
+        lastError_ = "texture mip count exceeds the full mip chain";
+        return {};
     }
+    if (persistentDescription.mipLevels == 0)
+        persistentDescription.mipLevels = fullMipCount;
     if (persistentDescription.generateMips)
         retain_cpu_generated_mips(persistentDescription);
-    const auto handle = allocate_persistent_resource(ResourceKind::Texture2D);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
-        return {};
-    }
-    persistentResources_.push_back({handle, persistentDescription});
-    if (backend_ && initialized_ && !backend_->create_resource(handle, persistentDescription)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        return {};
-    }
-    return handle;
+    return register_resource(ResourceKind::Texture2D, std::move(persistentDescription));
 }
 
 ResourceHandle Renderer::create_sampler(const SamplerDesc &description) {
-    const auto handle = allocate_persistent_resource(ResourceKind::Sampler);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
+    if (!(description.maxAnisotropy >= 1 && description.maxAnisotropy <= 16)) {
+        lastError_ = "sampler anisotropy must be in [1,16]";
         return {};
     }
-    persistentResources_.push_back({handle, description});
-    if (backend_ && initialized_ && !backend_->create_resource(handle, description)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        return {};
-    }
-    return handle;
+    return register_resource(ResourceKind::Sampler, description);
 }
 
 ResourceHandle Renderer::create_depth_stencil(const TextureDesc &description) {
@@ -852,26 +839,14 @@ ResourceHandle Renderer::create_depth_stencil(const TextureDesc &description) {
     }
     auto persistentDescription = description;
     persistentDescription.depthStencil = true;
-    if (persistentDescription.mipLevels == 0) {
-        persistentDescription.mipLevels = texture_full_mip_count(persistentDescription);
-        if (persistentDescription.mipLevels == 0) {
-            lastError_ = "depth-stencil mip chain is empty";
-            return {};
-        }
-    }
-    const auto handle = allocate_persistent_resource(ResourceKind::DepthStencil);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
+    const auto fullMipCount = texture_full_mip_count(persistentDescription);
+    if (persistentDescription.mipLevels > fullMipCount) {
+        lastError_ = "depth-stencil mip count exceeds the full mip chain";
         return {};
     }
-    persistentResources_.push_back({handle, persistentDescription});
-    if (backend_ && initialized_ && !backend_->create_resource(handle, persistentDescription)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        return {};
-    }
-    return handle;
+    if (persistentDescription.mipLevels == 0)
+        persistentDescription.mipLevels = fullMipCount;
+    return register_resource(ResourceKind::DepthStencil, std::move(persistentDescription));
 }
 
 ResourceHandle Renderer::create_buffer(const BufferDesc &description) {
@@ -879,40 +854,35 @@ ResourceHandle Renderer::create_buffer(const BufferDesc &description) {
         lastError_ = "buffer size must be non-zero and structured buffers require a stride";
         return {};
     }
-    const auto handle = allocate_persistent_resource(ResourceKind::Buffer);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
-        return {};
-    }
-    persistentResources_.push_back({handle, description});
-    if (backend_ && initialized_ && !backend_->create_resource(handle, description)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        return {};
+    return register_resource(ResourceKind::Buffer, description);
+}
+
+ResourceHandle Renderer::claim_program(ResourceHandle handle, bool shared) {
+    if (auto *resource = find_persistent_resource(handle)) {
+        if (shared)
+            ++resource->sharedOwners;
+        else
+            resource->cachedOwner = true;
     }
     return handle;
 }
 
 ResourceHandle Renderer::create_shader(const ShaderDesc &description) {
+    return claim_program(cached_shader(description), false);
+}
+
+ResourceHandle Renderer::acquire_shader(const ShaderDesc &description) {
+    return claim_program(cached_shader(description), true);
+}
+
+ResourceHandle Renderer::cached_shader(const ShaderDesc &description) {
     const auto key = shader_cache_key(description, api_);
     const auto cached = shaderCache_.find(key);
     if (cached != shaderCache_.end())
         return cached->second;
-    const auto handle = allocate_persistent_resource(ResourceKind::Shader);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
-        return {};
-    }
-    persistentResources_.push_back({handle, description});
-    shaderCache_.emplace(key, handle);
-    if (backend_ && initialized_ && !backend_->create_resource(handle, description)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        shaderCache_.erase(key);
-        return {};
-    }
+    const auto handle = register_resource(ResourceKind::Shader, description);
+    if (handle)
+        shaderCache_.emplace(key, handle);
     return handle;
 }
 
@@ -1008,6 +978,8 @@ bool Renderer::reload_shader(ResourceHandle shader, const ShaderDesc &descriptio
         }
     }
     found->description = description;
+    for (const auto pipeline : dependentPipelines)
+        pipelineBindings_.erase(pipeline.id);
     for (auto it = shaderCache_.begin(); it != shaderCache_.end();) {
         if (it->second.id == shader.id)
             it = shaderCache_.erase(it);
@@ -1020,6 +992,14 @@ bool Renderer::reload_shader(ResourceHandle shader, const ShaderDesc &descriptio
 }
 
 ResourceHandle Renderer::create_pipeline(const PipelineDesc &description) {
+    return claim_program(cached_pipeline(description), false);
+}
+
+ResourceHandle Renderer::acquire_pipeline(const PipelineDesc &description) {
+    return claim_program(cached_pipeline(description), true);
+}
+
+ResourceHandle Renderer::cached_pipeline(const PipelineDesc &description) {
     if (!validate_pipeline_state(description, lastError_))
         return {};
     if (description.colorFormats.size() > 8 ||
@@ -1044,10 +1024,8 @@ ResourceHandle Renderer::create_pipeline(const PipelineDesc &description) {
         return {};
     }
     const auto findShader = [&](std::uint32_t id, ShaderStage stage) {
-        const auto found = std::find_if(
-            persistentResources_.begin(), persistentResources_.end(),
-            [id](const PersistentResource &resource) { return resource.handle.id == id; });
-        if (found == persistentResources_.end() || found->handle.kind != ResourceKind::Shader)
+        const auto *found = find_persistent_resource({id, ResourceKind::Shader});
+        if (!found)
             return false;
         const auto *shader = std::get_if<ShaderDesc>(&found->description);
         return shader && shader->stage == stage;
@@ -1063,43 +1041,20 @@ ResourceHandle Renderer::create_pipeline(const PipelineDesc &description) {
         lastError_ = "graphics pipeline references an invalid vertex or fragment shader";
         return {};
     }
-    const auto handle = allocate_persistent_resource(ResourceKind::Pipeline);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
-        return {};
-    }
-    persistentResources_.push_back({handle, description});
-    pipelineCache_.emplace(key, handle);
-    if (backend_ && initialized_ && !backend_->create_resource(handle, description)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        pipelineCache_.erase(key);
-        return {};
-    }
+    const auto handle = register_resource(ResourceKind::Pipeline, description);
+    if (handle)
+        pipelineCache_.emplace(key, handle);
     return handle;
 }
 
 ResourceHandle Renderer::create_material(const MaterialDesc &description) {
-    if (!validate_material_bindings(description, persistentResources_, api_, lastError_))
+    if (!validate_material_bindings(description, lastError_))
         return {};
-    const auto handle = allocate_persistent_resource(ResourceKind::Material);
-    if (!handle) {
-        lastError_ = "persistent resource handle space is exhausted";
-        return {};
-    }
-    persistentResources_.push_back({handle, description});
-    if (backend_ && initialized_ && !backend_->create_resource(handle, description)) {
-        lastError_ = backend_->last_error();
-        backend_->destroy_resource(handle);
-        persistentResources_.pop_back();
-        return {};
-    }
-    return handle;
+    return register_resource(ResourceKind::Material, description);
 }
 
 bool Renderer::update_material(ResourceHandle material, const MaterialDesc &description) {
-    if (!validate_material_bindings(description, persistentResources_, api_, lastError_))
+    if (!validate_material_bindings(description, lastError_))
         return false;
     auto *found = find_persistent_resource(material);
     if (!found || material.kind != ResourceKind::Material) {
@@ -1161,12 +1116,35 @@ const ResourceDesc *Renderer::resource_description(ResourceHandle handle) const 
     return resource ? &resource->description : nullptr;
 }
 
+void Renderer::release_resource(ResourceHandle handle) {
+    if (handle && (handle.kind == ResourceKind::Shader || handle.kind == ResourceKind::Pipeline)) {
+        auto *resource = find_persistent_resource(handle);
+        if (!resource || !resource->sharedOwners) {
+            lastError_ = "release_resource requires an acquired program";
+            return;
+        }
+        if (--resource->sharedOwners || resource->cachedOwner)
+            return;
+    }
+    // Non-cached resources already have unique ownership. The last owner
+    // still goes through the usual dependency and bindless-table checks.
+    destroy_resource(handle);
+}
+
 void Renderer::destroy_resource(ResourceHandle handle) {
     if (!handle)
         return;
     const auto found = find_persistent_resource(handle);
     if (!found) {
         lastError_ = "destroy_resource received an unknown persistent resource handle";
+        return;
+    }
+    if (found->sharedOwners) {
+        if (!found->cachedOwner) {
+            lastError_ = "cannot destroy a program owned by active renderers";
+            return;
+        }
+        found->cachedOwner = false;
         return;
     }
     const auto referencedByPersistentResource =
@@ -1209,13 +1187,13 @@ void Renderer::destroy_resource(ResourceHandle handle) {
     }
     if (initialized_ && backend_)
         backend_->destroy_resource(handle);
-    persistentResources_.erase(std::remove_if(persistentResources_.begin(),
-                                              persistentResources_.end(),
-                                              [handle](const PersistentResource &resource) {
-                                                  return resource.handle.id == handle.id &&
-                                                         resource.handle.kind == handle.kind;
-                                              }),
-                               persistentResources_.end());
+    const auto index = static_cast<std::size_t>(found - persistentResources_.data());
+    persistentResources_.erase(persistentResources_.begin() + index);
+    persistentIndex_.erase(handle.id);
+    for (auto i = index; i < persistentResources_.size(); ++i)
+        persistentIndex_.at(persistentResources_[i].handle.id) = i;
+    if (handle.kind == ResourceKind::Pipeline)
+        pipelineBindings_.erase(handle.id);
     for (auto &table : persistentBindlessTables_) {
         table.entries.erase(std::remove_if(table.entries.begin(), table.entries.end(),
                                            [handle](const auto &entry) {
@@ -1269,14 +1247,17 @@ bool Renderer::update_texture(const TextureUpdate &update) {
         return false;
     }
     auto *texture = std::get_if<TextureDesc>(&found->description);
-    const auto mipWidth = texture ? std::max(1u, texture->width >> update.mipLevel) : 0u;
-    const auto mipHeight = texture ? std::max(1u, texture->height >> update.mipLevel) : 0u;
-    const auto bytesPerPixel = texture ? texture_bytes_per_pixel(*texture) : 0u;
+    if (!texture || update.mipLevel >= texture->mipLevels || update.layer >= texture->layers) {
+        lastError_ = "texture update exceeds persistent texture description";
+        return false;
+    }
+    const auto mipWidth = std::max(1u, texture->width >> update.mipLevel);
+    const auto mipHeight = std::max(1u, texture->height >> update.mipLevel);
+    const auto bytesPerPixel = texture_bytes_per_pixel(*texture);
     const auto sourcePitch = update.rowPitch == 0
                                  ? static_cast<std::size_t>(update.width) * bytesPerPixel
                                  : update.rowPitch;
-    if (!texture || bytesPerPixel == 0 || update.mipLevel >= texture->mipLevels ||
-        update.layer >= texture->layers || update.data.empty() || update.width == 0 ||
+    if (bytesPerPixel == 0 || update.data.empty() || update.width == 0 ||
         update.height == 0 || update.x > mipWidth || update.y > mipHeight ||
         update.width > mipWidth - update.x || update.height > mipHeight - update.y ||
         sourcePitch < static_cast<std::size_t>(update.width) * bytesPerPixel ||

@@ -295,14 +295,16 @@ inline TimeoutAwaiter wait_for(TaskHandle task, double seconds, Clock clock = Cl
 
 namespace detail {
 template <class R, class F> struct BackgroundState {
-    explicit BackgroundState(F&& value) : function(std::move(value)) {}
+    explicit BackgroundState(F &&value) : function(std::move(value)) {
+    }
     F function;
     std::shared_ptr<WaitState> completion{make_wait_state()};
     std::optional<R> value;
     std::exception_ptr exception;
 };
 template <class F> struct BackgroundState<void, F> {
-    explicit BackgroundState(F&& value) : function(std::move(value)) {}
+    explicit BackgroundState(F &&value) : function(std::move(value)) {
+    }
     F function;
     std::shared_ptr<WaitState> completion{make_wait_state()};
     std::exception_ptr exception;

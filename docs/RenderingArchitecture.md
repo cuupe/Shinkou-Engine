@@ -1,5 +1,8 @@
 # Rendering interface boundary
 
+The [rendering modernization plan](RenderingModernization.md) tracks the implementation,
+compatibility matrix and pending device checks.
+
 The engine has one upper-level rendering contract:
 
 `Renderer -> RenderGraph -> IRenderBackend -> native backend implementation`
@@ -18,6 +21,17 @@ editor model rendering uses `supportsEditorModelRendering`. `BackendApi` is
 still valid for backend selection, diagnostics, and shader-asset compilation
 inside the rendering implementation.
 
+The [graphics profile and deployment guide](GraphicsSettings.md) covers display
+negotiation, render scale and the optional NGX module. The module's private C
+interface lives in `engine/dlss`. Native resources stay within the backend and
+module boundary.
+
+The [Windows GPU guide](WindowsGpu.md) describes adapter LUID selection, DXGI
+memory budgets, per-format MSAA detection, temporal upsampling and the synchronous
+DXR/Vulkan ray query API. The standard pipeline exposes its effective sample count
+through `anti_aliasing().samples`. Set this on externally created scene pipelines,
+including sprite materials. Presentation pipelines remain single-sampled.
+
 ## Pipeline composition
 
 `StandardRenderPipeline` owns the default forward path, HDR and depth targets,
@@ -32,13 +46,15 @@ flowchart LR
     Forward --> Shadow[Directional cascade atlas]
     Forward --> HDR[Linear HDR PBR]
     Shadow --> HDR
-    Forward --> Motion[Rigid object / camera motion]
-    Motion --> Images[SSR / TAA / Motion blur]
+    Skin[Skinning and normal deformation] --> Forward
+    Skin --> Motion
+    Forward --> Motion[Rigid and skinned object / camera motion]
+    Motion --> Images[SSR / TAA or DLSS / Motion blur]
     HDR --> Sky[HDR sky at far depth]
     Sky --> Images
     Images --> Auxiliary[Bloom pyramid / Histogram exposure / SSAO]
     Auxiliary --> Tone
-    Images --> Tone[Tone map and sRGB]
+    Images --> Tone[Tone map to SDR, scRGB or HDR10]
     Tone --> Present[Presentation]
 ```
 
@@ -60,6 +76,14 @@ Sky is an explicit HDR stage with caller-owned equirectangular textures or a
 linear gradient, depth testing at the far plane and no depth writes.
 Resize replaces working targets only after new
 targets have been allocated; it is rejected while a built frame is pending.
+With dynamic resolution enabled, query the current dimensions and handles after
+`build()`. An inactive motion stage returns an empty `motion_vectors()` handle.
+Custom depth and cascade passes should pass their PBR library to `build_depth()`
+and `build_shadows()` to match the forward material's alpha cutoff and culling.
+
+For animated worlds, `build_world()` extracts the scene after pose evaluation.
+The [skinning integration guide](SkinningIntegration.md) covers CPU fallback,
+GPU dispatch, motion history, and streamed asset handoff.
 
 For custom pipelines, compose `PbrMaterialLibrary`, `MotionVectorRenderer`, `BuiltinRenderFeatures`,
 `ForwardRenderer` and `RenderFeatureGraphBuilder` directly. `plan()` describes
@@ -67,6 +91,28 @@ resources and stages without registering fake draw callbacks. `build()` requires
 an implementation for every enabled stage and commits only a compiled graph.
 Typed vertex layouts, streams, instances, blend/depth/stencil/rasterizer states
 are part of the common `PipelineDesc` contract and pipeline cache identity.
+
+## Custom forward materials
+
+A game can supply a `ForwardMaterialProgram` to `PbrMaterialLibrary::create_material`
+or `StandardRenderPipeline::create_material`. The default program uses only
+`PbrForward.hlsl`. The factory selects a fragment shader by backend and coverage
+mode. Keep the factory stable for the library lifetime. The library owns and
+caches its shader handles, releases them on teardown, and rejects missing variants.
+
+Include `ForwardCommon.hlsli` and define `shade_forward` for the surface pass.
+The shared code handles vertex inputs, alpha cutoff, MSAA coverage, normal maps,
+shadow lookups and fog. Define `SHINKOU_FORWARD_PARAMETERS` before the include to
+append float4 fields to b4. Supply matching registers in `program.constants`.
+The first 80 bytes match `ForwardMaterialParameters` for all depth and color passes.
+Keep project-specific material classes, constants and shader binaries in the
+project or its optional library. The engine never links against these libraries.
+
+The ray integrator consumes the physical description supplied at registration.
+`visibleInRays` controls geometry inclusion, `castsShadow` controls shadow maps,
+and `indirectDiffuseScale` scales received ray-traced diffuse light. These flags
+are independent of the fragment factory. A custom graph using `RayLighting`
+directly must register the same description with `set_material`.
 
 ## Recording and resource ownership
 
@@ -76,6 +122,11 @@ The graph validates command resources before creating transient GPU resources,
 then replays packets in graph submission order. Native device operations and
 legacy backend callbacks execute on the submission thread. This does not provide
 parallel native command buffers or multiple GPU frames in flight.
+
+Only live transient resources and their descriptor dependencies are instantiated.
+Declare every handle accessed by a legacy callback in the pass resource list.
+The graph cannot inspect captures. Keep passes with external side effects live.
+Aliasing across queues requires an ordering edge covering every previous user.
 
 Uninitialized transient textures use a bounded native reuse cache. Resources
 with initial data cannot alias because uploads currently happen before all

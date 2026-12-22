@@ -90,6 +90,11 @@ ctest --test-dir out/build/assets --output-on-failure
 
 ## 文件与资源访问
 
+Windows 运行时提供 `Engine::files()`，可用 URI 挂载普通目录和 AES-256-GCM 加密目录，
+支持分块随机读取和原子替换。用法、密钥和文件格式见 [Windows 虚拟文件系统](engine/docs/WindowsVfs.md)。
+游戏资源可以用 `shinkou_asset_pack_tool` 打成 `.shpak` 包，再通过 `AssetSystem` 按 URI 加载。
+见 [Windows 游戏资产打包](engine/docs/AssetPacks.md)。
+
 编辑器文件操作由 `shinkou::editor::FileSystemService` 管理，接受项目相对路径。
 `list_detailed()` 和 `scan()` 会报告是否完整、是否达到数量上限及错误；不完整
 扫描不发布变更，也不覆盖上一次完整快照。删除或重命名链接时操作链接条目本身。
@@ -111,8 +116,20 @@ ctest --test-dir out/build/assets --output-on-failure
 
 入口、能力矩阵与各平台构建命令见
 [平台与操作系统接口](engine/docs/Platform.md)。该层为增量引入，现有
-`Window.h` 与编辑器/渲染/网络调用点保持不变；窗口、Vulkan surface 与编辑器
-仍是 Windows 优先，跨平台运行时尚未接入。
+Windows 使用 Win32 窗口。非 Windows Vulkan 运行时通过 SDL3 创建窗口和表面。
+原生编辑器仍面向 Windows。各平台能力和验证范围见[图形设置](docs/GraphicsSettings.md)。
+
+## 运行时图形设置
+
+在仓库根目录运行以下命令，示例会读取[画质配置](engine/samples/Graphics.json)。
+将 `dx12` 换成 `dx11` 或 `vulkan` 可切换后端。使用 `--frames 0` 持续运行。
+
+```powershell
+./out/build/editor/shinkou_engine_sample.exe dx12 --graphics engine/samples/Graphics.json --frames 120
+```
+
+[图形设置说明](docs/GraphicsSettings.md)包括画质预设、渲染比例、HDR、可选 DLSS 模块与硬件测试。
+[Windows 渲染开发接口](docs/WindowsGpu.md)包括显卡枚举、显存预算、逐格式采样能力、抗锯齿和批量射线查询。
 
 ## 文档入口
 

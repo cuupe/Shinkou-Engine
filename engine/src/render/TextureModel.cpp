@@ -96,6 +96,7 @@ std::vector<TextureFormatCapabilities> common_format_capabilities() {
         format_capabilities(TextureFormat::RGBA8Unorm),
         format_capabilities(TextureFormat::BGRA8Unorm),
         format_capabilities(TextureFormat::RGBA16Float),
+        format_capabilities(TextureFormat::RG16Float),
         format_capabilities(TextureFormat::R32Float),
         format_capabilities(TextureFormat::D24UnormS8Uint),
         format_capabilities(TextureFormat::D32Float),
@@ -206,6 +207,8 @@ TextureFormat texture_format_from_name(std::string_view name) noexcept {
         return TextureFormat::RGBA8Unorm;
     if (value == "bgra8" || value == "bgra8unorm" || value == "bgra8_unorm")
         return TextureFormat::BGRA8Unorm;
+    if (value == "rg16f" || value == "rg16float")
+        return TextureFormat::RG16Float;
     if (value == "rgba16f" || value == "rgba16float")
         return TextureFormat::RGBA16Float;
     if (value == "r32f" || value == "r32float")
@@ -239,6 +242,8 @@ std::string_view texture_format_name(TextureFormat format) noexcept {
         return "bgra8";
     case TextureFormat::RGBA16Float:
         return "rgba16f";
+    case TextureFormat::RG16Float:
+        return "rg16f";
     case TextureFormat::R32Float:
         return "r32f";
     case TextureFormat::D24UnormS8Uint:
@@ -268,6 +273,7 @@ std::size_t texture_format_bytes_per_pixel(TextureFormat format) noexcept {
     case TextureFormat::RGBA8Unorm:
     case TextureFormat::BGRA8Unorm:
     case TextureFormat::R32Float:
+    case TextureFormat::RG16Float:
         return 4u;
     case TextureFormat::Unknown:
     case TextureFormat::D24UnormS8Uint:
@@ -317,6 +323,45 @@ std::uint32_t texture_physical_layer_count(const TextureDesc &description) noexc
     if (layers > std::numeric_limits<std::uint32_t>::max() / 6u)
         return std::numeric_limits<std::uint32_t>::max();
     return layers * 6u;
+}
+
+bool texture_storage_bytes(const TextureDesc &texture, std::size_t &result) noexcept {
+    result = 0;
+    const auto format = texture_format_of(texture);
+    const auto mips = effective_mips(texture);
+    if (format == TextureFormat::Unknown || !texture.width || !texture.height || !texture.layers ||
+        !texture.sampleCount || mips > texture_full_mip_count(texture) ||
+        (texture.dimension == TextureDimension::Texture3D && !texture.depth) ||
+        (is_cube(texture.dimension) && texture.layers > UINT32_MAX / 6u))
+        return false;
+    const bool compressed = texture_format_is_compressed(format);
+    auto unitBytes = texture_format_bytes_per_pixel(format);
+    if (compressed)
+        unitBytes = format == TextureFormat::BC1RGBAUnorm ? 8u : 16u;
+    else if (texture_format_is_depth(format))
+        unitBytes = 4u;
+    const auto layers = texture_physical_layer_count(texture);
+    std::size_t total = 0;
+    for (std::uint32_t mip = 0; mip < mips; ++mip) {
+        const auto width = std::max(1u, texture.width >> mip);
+        const auto height = std::max(1u, texture.height >> mip);
+        const auto depth = texture.dimension == TextureDimension::Texture3D
+                               ? std::max(1u, texture.depth >> mip)
+                               : 1u;
+        const auto blocksX = compressed ? 1u + (width - 1u) / 4u : width;
+        const auto blocksY = compressed ? 1u + (height - 1u) / 4u : height;
+        std::size_t level = unitBytes;
+        for (const auto factor : {blocksX, blocksY, depth, layers, texture.sampleCount}) {
+            if (level > std::numeric_limits<std::size_t>::max() / factor)
+                return false;
+            level *= factor;
+        }
+        if (level > std::numeric_limits<std::size_t>::max() - total)
+            return false;
+        total += level;
+    }
+    result = total;
+    return total != 0;
 }
 
 TextureValidationResult validate_texture_desc(const TextureDesc &description,

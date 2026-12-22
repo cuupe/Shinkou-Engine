@@ -3,16 +3,19 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #if defined(SHINKOU_PLATFORM_WINDOWS)
-#include <windows.h>
 #include <io.h>
+#include <windows.h>
 #else
-#include <unistd.h>
 #include <cerrno>
-#if defined(SHINKOU_PLATFORM_LINUX)
-#include <climits>
+#include <unistd.h>
+#if defined(SHINKOU_PLATFORM_APPLE)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
 #endif
 #endif
 
@@ -54,12 +57,29 @@ std::string portable_executable_path() {
         buffer.resize(buffer.size() * 2);
     }
 #elif defined(SHINKOU_PLATFORM_LINUX)
-    std::string buffer(PATH_MAX, '\0');
-    const ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size());
-    if (length <= 0)
+    std::string buffer(1024, '\0');
+    for (;;) {
+        const ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size());
+        if (length <= 0)
+            return {};
+        if (static_cast<std::size_t>(length) < buffer.size()) {
+            buffer.resize(static_cast<std::size_t>(length));
+            return buffer;
+        }
+        buffer.resize(buffer.size() * 2);
+    }
+#elif defined(SHINKOU_PLATFORM_APPLE)
+    std::uint32_t size = 0;
+    (void)_NSGetExecutablePath(nullptr, &size);
+    if (size == 0)
         return {};
-    buffer.resize(static_cast<std::size_t>(length));
-    return buffer;
+    std::string buffer(size, '\0');
+    if (_NSGetExecutablePath(buffer.data(), &size) != 0)
+        return {};
+    buffer.resize(std::strlen(buffer.c_str()));
+    std::error_code ec;
+    const auto resolved = std::filesystem::canonical(buffer, ec);
+    return ec ? buffer : resolved.string();
 #else
     return {};
 #endif
@@ -81,15 +101,6 @@ std::string portable_computer_name() {
 #endif
 }
 
-std::string portable_user_name() {
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-    const char *value = std::getenv("USERNAME");
-#else
-    const char *value = std::getenv("USER");
-#endif
-    return value != nullptr ? std::string{value} : std::string{};
-}
-
 std::uint64_t portable_process_id() {
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     return GetCurrentProcessId();
@@ -101,6 +112,30 @@ std::uint64_t portable_process_id() {
 std::string portable_command_line() {
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     return utf8_from_wide(GetCommandLineW());
+#elif defined(SHINKOU_PLATFORM_LINUX)
+    std::ifstream file{"/proc/self/cmdline", std::ios::binary};
+    if (!file)
+        return {};
+    std::string line{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    for (char &character : line) {
+        if (character == '\0')
+            character = ' ';
+    }
+    while (!line.empty() && line.back() == ' ')
+        line.pop_back();
+    return line;
+#elif defined(__APPLE__)
+    const int argument_count = *_NSGetArgc();
+    char **arguments = *_NSGetArgv();
+    if (argument_count <= 0 || arguments == nullptr)
+        return {};
+    std::string line;
+    for (int index = 0; index < argument_count; ++index) {
+        if (index != 0)
+            line.push_back(' ');
+        line += arguments[index] != nullptr ? arguments[index] : "";
+    }
+    return line;
 #else
     return {};
 #endif

@@ -24,7 +24,8 @@ enum class TextureFormat {
     BC3RGBAUnorm,
     BC5RGUnorm,
     BC6HUFloat,
-    BC7RGBAUnorm
+    BC7RGBAUnorm,
+    RG16Float
 };
 enum class TextureResolveMode { None, Source, Destination };
 enum class RenderQueue { Graphics, Compute, Copy };
@@ -213,10 +214,17 @@ struct PipelineDesc {
 using ResourceDesc =
     std::variant<TextureDesc, BufferDesc, ShaderDesc, PipelineDesc, MaterialDesc, SamplerDesc>;
 
-// External buffers already exist in the backend. Frame-graph declarations need
-// their layout/usage, while the creation bytes remain owned by Renderer for
-// device recovery and CPU picking. Never copy mesh payloads per frame/object.
+// External resources already exist in the backend. Keep upload payloads in
+// Renderer for recovery, picking and ray queries, not in per-frame snapshots.
+inline TextureDesc texture_metadata(const TextureDesc &t) {
+    return {t.width, t.height, t.layers, t.mipLevels, t.format, t.renderTarget,
+            t.generateMips, {}, t.hdr, t.colorSpace, t.storage, {}, t.retainCpuCopy,
+            t.dimension, t.depth, t.formatKind, t.sampleCount, t.resolve, t.resolveMode,
+            t.depthStencil};
+}
 inline ResourceDesc resource_metadata(const ResourceDesc &source) {
+    if (const auto *texture = std::get_if<TextureDesc>(&source))
+        return texture_metadata(*texture);
     if (const auto *b = std::get_if<BufferDesc>(&source))
         return BufferDesc{b->size,
                           b->stride,

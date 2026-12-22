@@ -27,12 +27,23 @@ enum class RenderFeatureGraphStage {
     Custom,
     MotionVectors,
     MotionBlur,
-    Sky
+    Sky,
+    Dlss,
+    Upscale
 };
 
 const char *to_string(RenderFeatureGraphStage stage) noexcept;
 
-enum class RenderImageDomain { Inherit, LinearHDR, DisplaySRGB, Data };
+enum class RenderImageDomain { Inherit, LinearHDR, DisplaySRGB, Data, DisplayScRGB, DisplayPQ };
+enum class ToneMapper { ACES, Reinhard, Linear };
+struct DisplaySettings {
+    ToneMapper toneMapper{ToneMapper::ACES};
+    float paperWhiteNits{203.0f};
+    float peakNits{1000.0f};
+    float sharpness{0.0f};
+    float contrast{1.0f};
+    float saturation{1.0f};
+};
 
 struct RenderStageInput {
     std::string name;
@@ -121,6 +132,11 @@ struct RenderFeatureGraphDesc {
     bool exposureHistoryValid{false};
     std::vector<RenderPipelineExternalResource> resources;
     SkySettings sky;
+    std::uint32_t outputWidth{}, outputHeight{};
+    DisplayEncoding encoding{DisplayEncoding::SDR};
+    DisplaySettings display{};
+    bool temporalUpscale{};
+    math::Vec4 jitterUV{}; // current.xy and previous.zw
 };
 
 struct RenderFeatureGraphResource {

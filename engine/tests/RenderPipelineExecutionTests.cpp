@@ -1,6 +1,9 @@
 #include "shinkou/render/BuiltinRenderFeatures.h"
 #include "shinkou/render/PbrRenderPipeline.h"
+#include "shinkou/render/GraphicsSettings.h"
 #include "shinkou/render/StandardRenderPipeline.h"
+#include "shinkou/animation/AnimationStream.h"
+#include <sstream>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -40,6 +43,27 @@ void configuration_tests() {
     pipeline.vertexLayout.attributes[1].offset=0;
     pipeline.vertexLayout.attributes[1].location=0;
     require(!validate_pipeline_state(pipeline,error),"duplicate vertex location accepted");
+    GraphicsSettings graphics;
+    require(parse_graphics_settings(R"({"antiAliasing":"taau","dynamicResolution":true,"minRenderScale":0.6,"targetGpuMs":12})",
+                                    graphics, error) && graphics.pipeline.dynamicResolution.enabled &&
+            graphics.pipeline.dynamicResolution.targetGpuMs == 12, "dynamic TAAU configuration");
+    require(parse_graphics_settings(R"({"ssao":false})", graphics, error) &&
+            !graphics.pipeline.ssao && !graphics.pipeline.ssr, "SSAO override left preset SSR on");
+    require(parse_graphics_settings(R"({"quality":"low","ssr":true})", graphics, error) &&
+            graphics.pipeline.ssao && graphics.pipeline.ssr, "SSR override did not enable SSAO");
+    require(parse_graphics_settings(R"({"quality":"medium","dlss":"balanced","hdr":true,"contrast":1.2})",
+                                    graphics, error), error);
+    require(graphics.hdr && graphics.requests_dlss() && graphics.pipeline.dlss == DlssMode::Balanced &&
+            !graphics.pipeline.ssr && graphics.pipeline.anisotropy == 4, "graphics preset or overrides");
+    for (const auto *invalid : {R"({"frameLimit":-1})", R"({"quality":"bad"})", R"({"dlss":"5"})",
+                               R"({"paperWhiteNits":400,"peakNits":200})", R"({"vsync":1})",
+                               R"({"shadowCascades":1.5})", R"({"renderScale":0})", R"({"typo":true})",
+                               R"({"ssao":false,"ssr":true})", R"({"targetGpuMs":0})",
+                               R"({"dynamicResolution":true,"minRenderScale":0.8,"renderScale":0.7})",
+                               R"({"dynamicResolution":true,"dlss":"quality"})",
+                               R"({"dynamicResolution":true,"antiAliasing":"ssaa"})"})
+        require(!parse_graphics_settings(invalid, graphics, error) && !error.empty() &&
+                graphics.pipeline.dlss == DlssMode::Balanced, "invalid settings accepted or partially applied");
     Renderer nullRenderer;
     require(nullRenderer.initialize(),"null renderer init");
     RenderGraph invalid;
@@ -360,6 +384,7 @@ void standard_pipeline_lifecycle(Renderer& renderer) {
     description.width=description.height=16;description.presentationFormat="rgba8";description.shadows.enabled=false;
     description.ssao=description.ssr=description.taa=description.bloom=description.exposure=false;
     if (!pipeline.initialize(renderer,description)) throw std::runtime_error(pipeline.last_error());
+    require(!pipeline.motion_vectors(), "unused motion target allocated");
     TextureDesc targetDescription;targetDescription.width=targetDescription.height=16;targetDescription.renderTarget=true;
     const auto target=renderer.create_texture(targetDescription);
     shinkou::World world;RenderScene scene;scene.extract(world,renderer,1);
@@ -373,6 +398,19 @@ void standard_pipeline_lifecycle(Renderer& renderer) {
     pipeline.complete_frame(true);
     require(renderer.graph().diagnostics().recordedPassCount==3,"standard pipeline did not record depth and image commands");
     const auto original=pipeline.scene_color();
+    using Stage = RenderFeatureGraphStage;
+    require(pipeline.set_stages({{"scene",Stage::Opaque},{"velocity",Stage::MotionVectors},
+                                 {"display",Stage::ToneMap},{"screen",Stage::Present}}),pipeline.last_error());
+    renderer.begin_graph();
+    require(pipeline.build(renderer,scene,target),pipeline.last_error());
+    const auto velocity = pipeline.motion_vectors();
+    require(velocity && pipeline.scene_color().id==original.id,"stage switch did not reuse scene color");
+    pipeline.complete_frame(false);
+    require(pipeline.set_stages({}),pipeline.last_error());
+    renderer.begin_graph();
+    require(pipeline.build(renderer,scene,target),pipeline.last_error());
+    require(!pipeline.motion_vectors() && !renderer.resource_description(velocity),"unused motion target retained");
+    pipeline.complete_frame(false);
     require(!pipeline.resize(renderer,0,32) && pipeline.scene_color().id==original.id,"failed resize discarded working targets");
     require(pipeline.resize(renderer,32,32) && pipeline.scene_color().id!=original.id,"standard targets did not resize");
     const auto resized=pipeline.scene_color();
@@ -392,6 +430,101 @@ std::vector<std::uint8_t> half_pixels(unsigned size,std::array<std::uint16_t,4> 
     for (unsigned i=0;i<size*size;++i) std::memcpy(result.data()+i*8,pixel.data(),8);
     return result;
 }
+void display_and_scaling(Renderer &renderer, bool dlss, AntiAliasing provider) {
+    const bool external = provider != AntiAliasing::Default;
+    const bool upscale = dlss || external;
+    StandardRenderPipeline pipeline;
+    auto settings = quality_preset(QualityPreset::Low);
+    settings.width = 640;
+    settings.height = 360;
+    settings.renderScale = 0.5f;
+    settings.offscreenEncoding = DisplayEncoding::ScRGB;
+    settings.dlss = dlss ? DlssMode::Quality : DlssMode::DLSS5Reserved;
+    settings.antiAliasing.mode = provider;
+    settings.antiAliasing.allowFallback = !external;
+    settings.sky.enabled = true;
+    settings.sky.zenith = settings.sky.horizon = settings.sky.ground = {1, 2, 4};
+    settings.exposure = false;
+    settings.display.paperWhiteNits = 160;
+    settings.display.peakNits = 800;
+    if (!pipeline.initialize(renderer, settings))
+        throw std::runtime_error(pipeline.last_error());
+    require(pipeline.dlss_active() == dlss, "unexpected DLSS activation or NGX resolution failure");
+    if (external)
+        require(pipeline.anti_aliasing().active == provider, "provider silently fell back");
+    require(upscale ? pipeline.render_width() < settings.width :
+                   pipeline.render_width() == 320 && pipeline.render_height() == 180,
+            "scene resolution was not scaled");
+    TextureDesc targetDesc;
+    targetDesc.width = settings.width;
+    targetDesc.height = settings.height;
+    targetDesc.hdr = targetDesc.renderTarget = true;
+    targetDesc.format = "rgba16f";
+    const auto target = renderer.create_texture(targetDesc);
+    shinkou::World world;
+    RenderScene scene;
+    scene.extract(world, renderer, 16.f / 9);
+    for (int i = 0; i < 3; ++i) {
+        renderer.begin_graph();
+        if (i == 2)
+            pipeline.invalidate_history();
+        if (!pipeline.build(renderer, scene, target))
+            throw std::runtime_error(pipeline.last_error());
+        bool hasDlss = false, hasTaa = false, hasUpscaler = false;
+        for (const auto &pass : pipeline.last_plan().passes) {
+            hasUpscaler |= pass.enabled && pass.stage == RenderFeatureGraphStage::Upscale;
+            hasDlss |= pass.enabled && pass.stage == RenderFeatureGraphStage::Dlss;
+            hasTaa |= pass.enabled && pass.stage == RenderFeatureGraphStage::TAA;
+        }
+        require(hasDlss == dlss && hasTaa != upscale && hasUpscaler == external, "incorrect temporal stage selection");
+        std::string error;
+        if (!renderer.execute_graph(renderer.graph(), &error))
+            throw std::runtime_error("scaled scRGB frame: " + error);
+        pipeline.complete_frame(true);
+        if (renderer.capabilities().supportsTextureReadback) {
+            const auto pixel = hdr_pixel(renderer, target, 320, 180);
+            std::cout << "scRGB " << pixel[0] << "," << pixel[1] << "," << pixel[2] << std::endl;
+            require(std::abs(pixel[0] - 2) < (upscale ? 0.2f : 0.01f) &&
+                    std::abs(pixel[1] - 3.6f) < (upscale ? 0.3f : 0.01f) &&
+                    pixel[2] > pixel[1] && pixel[2] < 10, "incorrect scRGB reference white or highlight rolloff");
+        }
+    }
+    renderer.wait_idle();
+    const auto generation = renderer.device_generation();
+    require(renderer.recover() && renderer.device_generation() != generation, "device recovery failed");
+    renderer.begin_graph();
+    require(pipeline.build(renderer, scene, target), pipeline.last_error());
+    if (external)
+        require(pipeline.anti_aliasing().active == provider, "upscaler lost after recovery");
+    else if (!renderer.capabilities().supportsDlss)
+        require(!pipeline.dlss_active() && pipeline.render_width() == 320 && pipeline.render_height() == 180,
+                "recovery ignored fallback render scale");
+    std::string recoveryError;
+    require(renderer.execute_graph(renderer.graph(), &recoveryError), recoveryError);
+    pipeline.complete_frame(true);
+    renderer.wait_idle();
+    pipeline.release(renderer);
+    if (!upscale) {
+        settings.offscreenEncoding = DisplayEncoding::HDR10;
+        settings.sky.zenith = settings.sky.horizon = settings.sky.ground = {1, 1, 1};
+        settings.display.paperWhiteNits = 100;
+        settings.dlss = DlssMode::Quality; // No NGX requested at device creation.
+        require(pipeline.initialize(renderer, settings), pipeline.last_error());
+        require(!pipeline.dlss_active(), "missing NGX did not fall back");
+        renderer.begin_graph();
+        require(pipeline.build(renderer, scene, target), pipeline.last_error());
+        std::string error;
+        require(renderer.execute_graph(renderer.graph(), &error), error);
+        pipeline.complete_frame(true);
+        // ST 2084 code for a neutral 100 cd/m^2 reference patch.
+        const auto pixel = hdr_pixel(renderer, target, 320, 180);
+        for (unsigned channel = 0; channel < 3; ++channel)
+            require(std::abs(pixel[channel] - 0.5080784f) < 0.002f, "HDR10 PQ reference mismatch");
+        pipeline.release(renderer);
+    }
+    renderer.destroy_resource(target);
+}
+
 void motion_vector_history(Renderer& renderer) {
     StandardRenderPipeline pipeline;StandardRenderPipelineDesc settings;
     settings.width=settings.height=64;settings.presentationFormat="rgba8";settings.shadows.enabled=false;
@@ -446,6 +579,161 @@ void motion_vector_history(Renderer& renderer) {
     if (read) require(std::abs(pixel[0]-.25f/64)<.0002f && std::abs(pixel[1]+(1.0f/3)/64)<.0002f,
         "jitter was not included consistently in scene and motion projections: "+std::to_string(pixel[0])+","+std::to_string(pixel[1]));
     pipeline.release(renderer);for (auto handle:{vb,ib,target}) renderer.destroy_resource(handle);
+}
+
+// Four strips, a stationary camera and no object transform changes. Any velocity
+// must come from the two deformed vertex streams. Exercise the last partial group.
+void animated_surface_pixels(Renderer &renderer) {
+    using namespace shinkou::animation;
+    using namespace shinkou::math;
+    StandardRenderPipeline pipeline;
+    StandardRenderPipelineDesc settings;
+    settings.width = settings.height = 64;
+    settings.presentationFormat = "rgba8";
+    settings.shadows.enabled = settings.temporalJitter = false;
+    settings.ssao = settings.ssr = settings.bloom = settings.exposure = false;
+    settings.motionBlur = true;
+    require(pipeline.initialize(renderer, settings), pipeline.last_error());
+    PbrMaterialDesc material;
+    material.name = "animated_strips";
+    material.doubleSided = true;
+    material.emissiveFactor = {0, .25f, 0};
+    const auto surface = pipeline.create_material(renderer, material);
+    require(bool(surface), pipeline.last_error());
+    Skeleton skeleton;
+    // Keep the root resident. All eight moving joints must come from the page.
+    skeleton.parents.assign(9, 0);
+    skeleton.parents[0] = InvalidBone;
+    skeleton.inverseBindMatrices.assign(9, Mat4::Identity());
+    AnimationClip clip(9);
+    clip.set_duration(1);
+    std::vector<SkinJoint> joints;
+    for (BoneIndex bone = 1; bone <= 8; ++bone) {
+        joints.push_back({bone});
+        clip.track(bone).positions = {{0, {}}, {.5f, {bone <= 4 ? .125f : .5f, 0, 0}}};
+        clip.track(bone).scales = {{0, {1, 1, 1}}, {.5f, {1, 1, 3}}};
+    }
+    std::stringstream file(std::ios::in | std::ios::out | std::ios::binary);
+    AnimationStream streamed;
+    require(bake_animation(file, skeleton, clip, .25f) && streamed.open(file, skeleton) &&
+                streamed.page_count() == 4, "animation stream creation");
+    PbrMeshVertex vertices[65]{};
+    std::vector<SkinWeights> weights(65);
+    std::vector<std::uint32_t> indices;
+    constexpr unsigned influences[]{0, 1, 4, 8};
+    constexpr float shift[]{0, .5f, .125f, .3125f};
+    for (unsigned strip = 0; strip < 4; ++strip) {
+        const auto first = strip == 3 ? 61u : strip * 4;
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            const float x = corner >= 2 ? .16f : -.16f;
+            const float y = .75f - strip * .5f + (corner == 1 || corner == 2 ? .16f : -.16f);
+            vertices[first + corner] = {{x, y, 0}, {}, {1, 0, -1}};
+            auto &w = weights[first + corner];
+            w.count = influences[strip];
+            for (unsigned i = 0; i < w.count; ++i) {
+                w.joints[i] = w.count == 1 ? 7 : static_cast<BoneIndex>(i);
+                w.weights[i] = 1;
+            }
+        }
+        for (unsigned i : {0, 1, 2, 0, 2, 3})
+            indices.push_back(first + i);
+    }
+    auto binding = std::make_shared<SkinBinding>();
+    require(binding->bind(skeleton, std::move(joints), std::move(weights)), "skin normalization");
+    const auto vb = renderer.create_buffer({sizeof(vertices), sizeof(PbrMeshVertex), true, false,
+                                             bytes(vertices, sizeof(vertices))});
+    const auto ib = renderer.create_buffer({indices.size() * 4, 4, false, true,
+                                             bytes(indices.data(), indices.size() * 4)});
+    shinkou::World world;
+    const auto object = world.ecs().create();
+    world.ecs().emplace<TransformComponent>(object, TransformComponent{});
+    world.ecs().emplace<MeshRendererComponent>(object, MeshRendererComponent{vb, ib, surface, 24});
+    const auto camera = world.ecs().create();
+    TransformComponent position;
+    position.local.position.z = -5;
+    world.ecs().emplace<TransformComponent>(camera, position);
+    CameraComponent projection;
+    projection.orthographic = true;
+    projection.orthographicSize = 2;
+    projection.farPlane = 20;
+    world.ecs().emplace<CameraComponent>(camera, projection);
+    for (const float angle : {0.f, Pi}) {
+        const auto sun = world.ecs().create();
+        TransformComponent transform;
+        transform.local.rotation = FromAxisAngle({0, 1, 0}, angle);
+        world.ecs().emplace<TransformComponent>(sun, transform);
+        world.ecs().emplace<LightComponent>(sun, LightComponent{});
+    }
+    TextureDesc output;
+    output.width = output.height = 64;
+    output.renderTarget = true;
+    const auto target = renderer.create_texture(output);
+    auto &skin = pipeline.skinning();
+    const bool compute = renderer.capabilities().supportsComputeSkinning;
+    std::array<float, 4> reference{};
+    for (auto mode : {SkinningMode::Cpu, SkinningMode::Automatic}) {
+        const bool paged = mode == SkinningMode::Automatic;
+        Animator animator(skeleton);
+        AnimationPage page;
+        require(animator.set_clip(paged ? streamed.timeline() : &clip), "animation clip rejected");
+        const auto evaluate = [&] {
+            if (paged)
+                require(streamed.load(file, animator.time(), page) && page.evaluate(animator),
+                        "streamed pose evaluation");
+            else
+                animator.evaluate();
+        };
+        evaluate();
+        require(skin.bind(renderer, object, vb, binding, mode, &animator.pose()), skin.last_error());
+        const bool gpu = compute && mode == SkinningMode::Automatic;
+        require(skin.uses_compute(object) == gpu, "advertised compute skinning fell back to CPU");
+        for (unsigned frame = 0; frame < 4; ++frame) {
+            if (frame == 1) {
+                animator.advance(.5f);
+                if (paged)
+                    require(!page.evaluate(animator), "stale page replaced the current pose");
+                evaluate();
+            }
+            if (frame == 3)
+                pipeline.invalidate_history();
+            require(skin.set_pose(object, animator.pose()), skin.last_error());
+            renderer.begin_graph();
+            require(pipeline.build_world(renderer, world, target), pipeline.last_error());
+            const auto &passes = renderer.graph().passes();
+            const auto dispatches = std::count_if(passes.begin(), passes.end(), [](const auto &p) {
+                return p.name.rfind("skin_deform_", 0) == 0;
+            });
+            require(dispatches == (gpu && frame < 2 ? 1 : 0), "duplicate or missing skin dispatch");
+            std::string error;
+            require(renderer.execute_graph(renderer.graph(), &error), error);
+            pipeline.complete_frame(true);
+            for (unsigned strip = 0; strip < 4; ++strip) {
+                const unsigned x = 32 + (frame ? unsigned(shift[strip] * 32) : 0);
+                const unsigned y = 8 + strip * 16;
+                const auto color = hdr_pixel(renderer, pipeline.scene_color(), x, y);
+                const auto velocity = hdr_pixel(renderer, pipeline.motion_vectors(), x, y);
+                const auto label = std::string(gpu ? "GPU" : "CPU") + " skin frame " +
+                                   std::to_string(frame) + " strip " + std::to_string(strip);
+                require(color[1] >= .24f, label + " missing deformed surface");
+                const bool valid = frame == 1 || frame == 2;
+                const float expected = frame == 1 ? -.5f * shift[strip] : 0;
+                require((velocity[3] > .5f) == valid && std::abs(velocity[0] - expected) < .002f &&
+                            std::abs(velocity[1]) < .002f, label + " velocity " +
+                            std::to_string(velocity[0]) + " history " + std::to_string(velocity[3]));
+                if (frame == 1) {
+                    if (mode == SkinningMode::Cpu)
+                        reference[strip] = color[0];
+                    require(std::abs(reference[strip] - color[0]) < .003f, label + " normal mismatch");
+                }
+            }
+        }
+        require(std::abs(reference[0] - reference[1]) > .01f, "scaled normals did not change lighting");
+    }
+    std::cout << "Skinning pixels verified: resident CPU + streamed " << (compute ? "compute" : "fallback")
+              << ", 0/1/4/8 influences, 65 vertices, velocity and normals\n";
+    pipeline.release(renderer);
+    for (auto handle : {vb, ib, target})
+        renderer.destroy_resource(handle);
 }
 
 void temporal_image_references(Renderer& renderer) {
@@ -636,14 +924,34 @@ int main(int argc,char** argv) {
         configuration_tests();
         const std::string requested=argc>1?argv[1]:"dx11";
         const auto api=requested=="dx12"?BackendApi::DirectX12:requested=="vulkan"?BackendApi::Vulkan:BackendApi::DirectX11;
-        Renderer renderer(api,{nullptr,32,32,false,true});
+        const bool dlss = argc > 2 && std::string(argv[2]) == "--dlss";
+        Renderer renderer(api,{nullptr,32,32,false,true,false,dlss});
         if (!renderer.initialize() || !renderer.capabilities().deviceReady) {
             std::cout<<requested<<" native device unavailable: "<<renderer.last_error()<<'\n'; return 77;
         }
+        if (dlss && !renderer.capabilities().supportsDlss) {
+            std::cerr << "NGX unavailable for " << requested << '\n';
+            return 77;
+        }
+        try {
+            const auto provider = argc > 2 && std::string(argv[2]) == "--fsr" ? AntiAliasing::FSR
+                                  : argc > 2 && std::string(argv[2]) == "--xess" ? AntiAliasing::XeSS
+                                  : AntiAliasing::Default;
+            display_and_scaling(renderer, dlss, provider);
+            if (provider != AntiAliasing::Default) return 0;
+            if (dlss)
+                std::cout << "DLSS frame checks passed" << std::endl;
+        } catch (const std::exception &e) {
+            std::cerr << "display test failed: " << e.what() << std::endl;
+            return 1;
+        }
+        if (dlss)
+            return 0;
         pbr_material_pixels(renderer);
         shadowed_scene(renderer);
         standard_pipeline_lifecycle(renderer);
         motion_vector_history(renderer);
+        animated_surface_pixels(renderer);
         temporal_image_references(renderer);
         custom_stage_order_pixels(renderer);
         image_pipeline(renderer);

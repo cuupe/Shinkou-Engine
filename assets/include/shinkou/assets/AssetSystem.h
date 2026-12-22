@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shinkou/core/Result.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -109,6 +111,16 @@ public:
     virtual std::string version() const { return "1"; }
 };
 
+// Immutable source for a read-only runtime mount. Each call may run on an
+// asset worker, concurrently with other reads and dependency lookups.
+class IAssetSource {
+public:
+    virtual ~IAssetSource() = default;
+    virtual bool contains(std::string_view relative) const = 0;
+    virtual core::Result<std::vector<std::uint8_t>> read(std::string_view relative,
+                                                        std::uint64_t maxBytes) const = 0;
+};
+
 struct AssetMount {
     std::string virtualRoot;
     std::filesystem::path physicalRoot;
@@ -214,6 +226,7 @@ class AssetSystem {
 
     AssetSystemConfig config_;
     std::vector<AssetMount> mounts_;
+    std::unordered_map<std::string, std::shared_ptr<const IAssetSource>> sourceMounts_;
     std::vector<Record> records_;
     std::unordered_map<AssetKey, std::uint32_t, AssetKeyHash> index_;
     std::unordered_map<std::string, std::shared_ptr<IAssetProcessor>> processors_;
@@ -230,7 +243,9 @@ class AssetSystem {
     bool stopping_{false};
     std::atomic_bool initialized_{false};
     std::uint64_t accessCounter_{0};
+    AssetGeneration generationCounter_{0}; // Preserve across shutdown so old handles stay invalid.
     std::uint64_t jobSerial_{0};
+    std::uint64_t sourceRevision_{0};
     std::uint64_t traversalEpoch_{0};
     std::size_t watcherCursor_{0};
     mutable std::mutex manifestScanMutex_;
@@ -247,6 +262,8 @@ class AssetSystem {
     void worker_loop();
     void watcher_loop();
     void execute(std::uint32_t slot, std::shared_ptr<std::promise<AssetLoadResult>>, std::uint64_t token);
+    AssetFuture request_locked(std::uint32_t slot, AssetLoadOptions options);
+    bool retry_source_change_locked(std::uint32_t slot, std::uint64_t token, std::uint64_t revision);
     AssetLoadResult make_result_locked(const Record& record) const;
     AssetSnapshot snapshot_locked(const Record& record) const;
     void queue_event_locked(std::uint32_t slot, AssetEventType event);
@@ -260,6 +277,7 @@ class AssetSystem {
     void add_lru_locked(std::uint32_t slot);
     std::uint32_t find_or_create_locked(const AssetKey& key);
     AssetKey canonicalize_key_locked(AssetKey key) const;
+    std::shared_ptr<const IAssetSource> find_source(std::string_view uri) const;
     std::filesystem::path resolve_uri(std::string_view uri) const;
     void detect_changes();
     static std::string normalize_uri(std::string_view uri);
@@ -276,6 +294,14 @@ public:
     bool initialize();
     void shutdown();
     bool initialized() const noexcept;
+
+    // Install before requesting an asset in this scheme. An immutable source
+    // takes precedence over a physical mount with the same scheme for loads.
+    core::Status mount_source(std::string_view name, std::shared_ptr<const IAssetSource> source);
+    // Switch future reads to a new snapshot and refresh resident assets and
+    // their dependents on the load workers. Old payloads remain readable
+    // until each refreshed generation is published.
+    core::Status replace_source(std::string_view name, std::shared_ptr<const IAssetSource> source);
 
     void add_mount(std::string virtualRoot, std::filesystem::path physicalRoot, bool readOnly = true);
     void clear_mounts();

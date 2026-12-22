@@ -5,11 +5,11 @@
 #include "WindowsCommon.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <cwchar>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,8 +21,8 @@ void append_quoted_argument(std::wstring &command_line, const std::wstring &argu
     if (!command_line.empty())
         command_line.push_back(L' ');
 
-    const bool needs_quotes = argument.empty() ||
-                              argument.find_first_of(L" \t\n\v\"") != std::wstring::npos;
+    const bool needs_quotes =
+        argument.empty() || argument.find_first_of(L" \t\n\v\"") != std::wstring::npos;
     if (!needs_quotes) {
         command_line += argument;
         return;
@@ -50,49 +50,43 @@ void append_quoted_argument(std::wstring &command_line, const std::wstring &argu
     command_line.push_back(L'"');
 }
 
-std::wstring quote_command_line(const std::string &executable,
-                                const std::vector<std::string> &arguments) {
-    std::wstring command_line;
-    append_quoted_argument(command_line, wide_from_utf8(executable));
-    for (const std::string &argument : arguments)
-        append_quoted_argument(command_line, wide_from_utf8(argument));
-    return command_line;
+bool valid_environment_name(const std::wstring &name) noexcept {
+    return !name.empty() && name.find(L'=') == std::wstring::npos &&
+           name.find(L'\0') == std::wstring::npos;
 }
 
-std::vector<std::pair<std::wstring, std::wstring>> inherited_environment() {
+bool valid_text(const std::string &original, const std::wstring &wide) noexcept {
+    return (original.empty() || !wide.empty()) && wide.find(L'\0') == std::wstring::npos;
+}
+
+using EnvironmentStrings = std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)>;
+
+Result<std::wstring> build_environment_block(const ProcessOptions &options) {
+    if (options.inherit_environment && options.environment.empty())
+        return std::wstring{}; // Let CreateProcessW inherit the block directly.
+
     std::vector<std::pair<std::wstring, std::wstring>> entries;
-    LPWCH block = GetEnvironmentStringsW();
-    if (block == nullptr)
-        return entries;
-    for (const wchar_t *cursor = block; *cursor != L'\0';) {
-        const std::wstring entry{cursor};
-        cursor += entry.size() + 1;
-        const std::size_t separator = entry.find(L'=');
-        // "=C:=C:\path" entries describe the current directory of a drive and
-        // must not be copied into a child's explicit block.
-        if (separator == std::wstring::npos || separator == 0)
-            continue;
-        entries.emplace_back(entry.substr(0, separator), entry.substr(separator + 1));
+    if (options.inherit_environment) {
+        const EnvironmentStrings block(GetEnvironmentStringsW(), &FreeEnvironmentStringsW);
+        if (!block)
+            return win32_error(ErrorCode::ProcessError, "GetEnvironmentStringsW");
+        for (const wchar_t *cursor = block.get(); *cursor != L'\0';) {
+            const std::wstring entry{cursor};
+            cursor += entry.size() + 1;
+            // Windows also records drive-specific directories as "=C:=C:\path".
+            const auto separator = entry.find(L'=', 1);
+            if (separator != std::wstring::npos)
+                entries.emplace_back(entry.substr(0, separator), entry.substr(separator + 1));
+        }
     }
-    FreeEnvironmentStringsW(block);
-    return entries;
-}
-
-std::wstring build_environment_block(bool inherit,
-                                     const std::vector<EnvEntry> &overrides,
-                                     bool &changed) {
-    std::vector<std::pair<std::wstring, std::wstring>> entries =
-        inherit ? inherited_environment() : std::vector<std::pair<std::wstring, std::wstring>>{};
-
-    changed = !overrides.empty() || !inherit;
-    for (const EnvEntry &override : overrides) {
+    for (const EnvEntry &override : options.environment) {
         const std::wstring name = wide_from_utf8(override.name);
         const std::wstring value = wide_from_utf8(override.value);
-        if (name.empty())
-            continue;
+        if (!valid_environment_name(name) || !valid_text(override.value, value))
+            return make_error(ErrorCode::InvalidArgument, 0, "invalid process environment entry");
         auto match = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
-            return entry.first.size() == name.size() &&
-                   _wcsnicmp(entry.first.c_str(), name.c_str(), name.size()) == 0;
+            return CompareStringOrdinal(entry.first.c_str(), -1, name.c_str(), -1, TRUE) ==
+                   CSTR_EQUAL;
         });
         if (match != entries.end())
             match->second = value;
@@ -100,11 +94,10 @@ std::wstring build_environment_block(bool inherit,
             entries.emplace_back(name, value);
     }
 
-    if (!changed)
-        return {};
-
-    std::sort(entries.begin(), entries.end(),
-              [](const auto &left, const auto &right) { return left.first < right.first; });
+    std::sort(entries.begin(), entries.end(), [](const auto &left, const auto &right) {
+        return CompareStringOrdinal(left.first.c_str(), -1, right.first.c_str(), -1, TRUE) ==
+               CSTR_LESS_THAN;
+    });
     std::wstring block;
     for (const auto &entry : entries) {
         block += entry.first;
@@ -112,9 +105,46 @@ std::wstring build_environment_block(bool inherit,
         block += entry.second;
         block.push_back(L'\0');
     }
+    if (entries.empty())
+        block.push_back(L'\0');
     block.push_back(L'\0');
     return block;
 }
+
+struct CloseProcessHandle {
+    void operator()(HANDLE handle) const noexcept {
+        CloseHandle(handle);
+    }
+};
+
+struct ProcessStream {
+    std::unique_ptr<void, CloseProcessHandle> parent;
+    std::unique_ptr<void, CloseProcessHandle> child;
+
+    Status prepare(DWORD stream, bool redirect) {
+        if (!redirect) {
+            const HANDLE original = GetStdHandle(stream);
+            if (!original || original == INVALID_HANDLE_VALUE)
+                return {}; // No console attached.
+            HANDLE copy = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &copy, 0,
+                                 TRUE, DUPLICATE_SAME_ACCESS))
+                return win32_error(ErrorCode::ProcessError, "DuplicateHandle(standard stream)");
+            child.reset(copy);
+            return {};
+        }
+
+        // Start non-inheritable. Only the child's endpoint may cross CreateProcessW.
+        HANDLE reader = nullptr, writer = nullptr;
+        if (!CreatePipe(&reader, &writer, nullptr, 0))
+            return win32_error(ErrorCode::ProcessError, "CreatePipe");
+        parent.reset(stream == STD_INPUT_HANDLE ? writer : reader);
+        child.reset(stream == STD_INPUT_HANDLE ? reader : writer);
+        if (!SetHandleInformation(child.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            return win32_error(ErrorCode::ProcessError, "SetHandleInformation(child pipe)");
+        return {};
+    }
+};
 
 } // namespace
 
@@ -170,25 +200,25 @@ class WindowsProcess final : public IProcess {
         const DWORD result = WaitForSingleObject(process_, 0);
         if (result == WAIT_TIMEOUT)
             return true;
-        update_exit_state();
+        if (result == WAIT_OBJECT_0)
+            update_exit_state();
         return false;
     }
 
     Status wait() override {
-        (void)wait_for(kInfiniteTimeout);
-        return Status{};
+        if (wait_for(kInfiniteTimeout))
+            return {};
+        return win32_error(ErrorCode::ProcessError, "waiting for child process");
     }
 
     bool wait_for(Nanoseconds timeout) override {
-        if (process_ == nullptr) {
-            exited_ = true;
+        if (exited_)
             return true;
-        }
         const DWORD result = WaitForSingleObject(process_, win32_timeout(timeout));
         if (result != WAIT_OBJECT_0)
             return false;
         update_exit_state();
-        return true;
+        return exited_;
     }
 
     std::int32_t exit_code() const noexcept override {
@@ -198,11 +228,13 @@ class WindowsProcess final : public IProcess {
     Status terminate(std::uint32_t exit_code) override {
         if (process_ == nullptr)
             return make_error(ErrorCode::ProcessError, 0, "process was not started");
-        if (exited_)
+        if (wait_for(0))
             return Status{};
-        if (!TerminateProcess(process_, exit_code))
-            return win32_error(ErrorCode::ProcessError, "TerminateProcess");
-        update_exit_state();
+        if (!TerminateProcess(process_, exit_code)) {
+            const DWORD error = GetLastError();
+            if (!wait_for(0))
+                return win32_error(error, ErrorCode::ProcessError, "TerminateProcess");
+        }
         return Status{};
     }
 
@@ -221,6 +253,8 @@ class WindowsProcess final : public IProcess {
     Status write_stdin(const void *data, std::size_t bytes) override {
         if (stdin_write_ == nullptr)
             return make_error(ErrorCode::NotSupported, 0, "stdin was not redirected");
+        if (bytes != 0 && !data)
+            return make_error(ErrorCode::InvalidArgument, 0, "stdin data is null");
         const auto *pointer = static_cast<const std::uint8_t *>(data);
         std::size_t remaining = bytes;
         while (remaining > 0) {
@@ -229,6 +263,8 @@ class WindowsProcess final : public IProcess {
             DWORD written = 0;
             if (!WriteFile(stdin_write_, pointer, static_cast<DWORD>(remaining), &written, nullptr))
                 return win32_error(ErrorCode::IoError, "WriteFile(stdin)");
+            if (written == 0)
+                return make_error(ErrorCode::IoError, 0, "WriteFile(stdin) made no progress");
             pointer += written;
             remaining -= written;
         }
@@ -247,10 +283,14 @@ class WindowsProcess final : public IProcess {
     }
 
   private:
-    Result<std::size_t> read_pipe(HANDLE pipe, void *buffer, std::size_t bytes,
-                                  const char *name) {
+    Result<std::size_t> read_pipe(HANDLE pipe, void *buffer, std::size_t bytes, const char *name) {
         if (pipe == nullptr)
-            return make_error(ErrorCode::NotSupported, 0, std::string{"stream "} + name + " was not captured");
+            return make_error(ErrorCode::NotSupported, 0,
+                              std::string{"stream "} + name + " was not captured");
+        if (bytes == 0)
+            return std::size_t{0};
+        if (!buffer)
+            return make_error(ErrorCode::InvalidArgument, 0, "stream buffer is null");
         DWORD available = 0;
         if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
             const DWORD error = GetLastError();
@@ -279,7 +319,7 @@ class WindowsProcess final : public IProcess {
         if (exited_ || process_ == nullptr)
             return;
         DWORD code = 0;
-        if (GetExitCodeProcess(process_, &code) && code != STILL_ACTIVE) {
+        if (GetExitCodeProcess(process_, &code)) {
             exit_code_ = static_cast<std::int32_t>(code);
             exited_ = true;
         }
@@ -315,114 +355,87 @@ Result<std::unique_ptr<IProcess>> make_windows_process(const ProcessOptions &opt
         return make_error(ErrorCode::InvalidArgument, 0, "process executable is empty");
 
     const std::wstring wide_executable = wide_from_utf8(options.executable);
-    const std::wstring command_line = quote_command_line(options.executable, options.arguments);
+    if (wide_executable.empty() || wide_executable.find(L'"') != std::wstring::npos ||
+        wide_executable.find(L'\0') != std::wstring::npos)
+        return make_error(ErrorCode::InvalidArgument, 0, "process executable is invalid");
+    const bool search_path = wide_executable.find_first_of(L"\\/:") == std::wstring::npos;
+    std::wstring command_line;
+    append_quoted_argument(command_line, wide_executable);
+    for (const auto &argument : options.arguments) {
+        const auto wide = wide_from_utf8(argument);
+        if (!valid_text(argument, wide))
+            return make_error(ErrorCode::InvalidArgument, 0, "process argument is invalid");
+        append_quoted_argument(command_line, wide);
+    }
     const std::wstring working_directory = wide_from_utf8(options.working_directory);
+    if (!valid_text(options.working_directory, working_directory))
+        return make_error(ErrorCode::InvalidArgument, 0, "process working directory is invalid");
 
-    bool environment_changed = false;
-    const std::wstring environment_block =
-        build_environment_block(options.inherit_environment, options.environment, environment_changed);
+    auto environment = build_environment_block(options);
+    if (!environment)
+        return environment.error();
 
-    SECURITY_ATTRIBUTES security{};
-    security.nLength = sizeof(security);
-    security.bInheritHandle = TRUE;
+    auto process = std::make_unique<WindowsProcess>();
+    ProcessStream output, error, input;
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(STARTUPINFOW);
+    DWORD creation_flags = options.create_no_window ? CREATE_NO_WINDOW : 0;
+    if (!environment->empty())
+        creation_flags |= CREATE_UNICODE_ENVIRONMENT;
 
-    HANDLE child_stdout = nullptr;
-    HANDLE parent_stdout = nullptr;
-    HANDLE child_stderr = nullptr;
-    HANDLE parent_stderr = nullptr;
-    HANDLE child_stdin = nullptr;
-    HANDLE parent_stdin = nullptr;
+    // A simultaneous spawn must not keep a sibling's pipe open, delaying EOF.
+    const bool redirect = options.capture_stdout || options.capture_stderr || options.redirect_stdin;
+    std::vector<std::byte> storage;
+    using AttributeList = std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>;
+    std::unique_ptr<AttributeList, decltype(&DeleteProcThreadAttributeList)>
+        attributes(nullptr, &DeleteProcThreadAttributeList);
+    HANDLE inherited[3]{};
+    if (redirect) {
+        if (auto status = output.prepare(STD_OUTPUT_HANDLE, options.capture_stdout); !status)
+            return status.error();
+        if (auto status = error.prepare(STD_ERROR_HANDLE, options.capture_stderr); !status)
+            return status.error();
+        if (auto status = input.prepare(STD_INPUT_HANDLE, options.redirect_stdin); !status)
+            return status.error();
 
-    if (options.capture_stdout &&
-        !CreatePipe(&parent_stdout, &child_stdout, &security, 0)) {
-        return win32_error(ErrorCode::ProcessError, "CreatePipe(stdout)");
-    }
-    if (options.capture_stderr &&
-        !CreatePipe(&parent_stderr, &child_stderr, &security, 0)) {
-        if (parent_stdout != nullptr)
-            CloseHandle(parent_stdout);
-        if (child_stdout != nullptr)
-            CloseHandle(child_stdout);
-        return win32_error(ErrorCode::ProcessError, "CreatePipe(stderr)");
-    }
-    if (options.redirect_stdin &&
-        !CreatePipe(&child_stdin, &parent_stdin, &security, 0)) {
-        if (parent_stdout != nullptr)
-            CloseHandle(parent_stdout);
-        if (child_stdout != nullptr)
-            CloseHandle(child_stdout);
-        if (parent_stderr != nullptr)
-            CloseHandle(parent_stderr);
-        if (child_stderr != nullptr)
-            CloseHandle(child_stderr);
-        return win32_error(ErrorCode::ProcessError, "CreatePipe(stdin)");
-    }
+        SIZE_T count = 0;
+        for (HANDLE handle : {output.child.get(), error.child.get(), input.child.get()}) {
+            if (handle)
+                inherited[count++] = handle;
+        }
+        SIZE_T bytes = 0;
+        (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        if (!bytes)
+            return win32_error(ErrorCode::ProcessError, "sizing process attributes");
+        storage.resize(bytes);
+        auto *list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes))
+            return win32_error(ErrorCode::ProcessError, "InitializeProcThreadAttributeList");
+        attributes.reset(list);
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                       count * sizeof(HANDLE), nullptr, nullptr))
+            return win32_error(ErrorCode::ProcessError, "setting inherited process handles");
 
-    // The parent side of each pipe must not leak into the child.
-    if (parent_stdout != nullptr)
-        (void)SetHandleInformation(parent_stdout, HANDLE_FLAG_INHERIT, 0);
-    if (parent_stderr != nullptr)
-        (void)SetHandleInformation(parent_stderr, HANDLE_FLAG_INHERIT, 0);
-    if (parent_stdin != nullptr)
-        (void)SetHandleInformation(parent_stdin, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    if (child_stdout != nullptr || child_stderr != nullptr || child_stdin != nullptr) {
-        startup.dwFlags |= STARTF_USESTDHANDLES;
-        startup.hStdOutput = child_stdout != nullptr ? child_stdout : GetStdHandle(STD_OUTPUT_HANDLE);
-        startup.hStdError = child_stderr != nullptr ? child_stderr : GetStdHandle(STD_ERROR_HANDLE);
-        startup.hStdInput = child_stdin != nullptr ? child_stdin : GetStdHandle(STD_INPUT_HANDLE);
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+        startup.lpAttributeList = list;
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdOutput = output.child.get();
+        startup.StartupInfo.hStdError = error.child.get();
+        startup.StartupInfo.hStdInput = input.child.get();
     }
 
     PROCESS_INFORMATION process_info{};
-    DWORD creation_flags = 0;
-    if (options.create_no_window)
-        creation_flags |= CREATE_NO_WINDOW;
-    if (environment_changed)
-        creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+    if (!CreateProcessW(search_path ? nullptr : wide_executable.c_str(), command_line.data(),
+                        nullptr, nullptr, redirect ? TRUE : FALSE, creation_flags,
+                        environment->empty() ? nullptr : environment->data(),
+                        working_directory.empty() ? nullptr : working_directory.c_str(),
+                        &startup.StartupInfo, &process_info))
+        return win32_error(ErrorCode::ProcessError, "CreateProcessW");
 
-    std::vector<wchar_t> mutable_command_line(command_line.begin(), command_line.end());
-    mutable_command_line.push_back(L'\0');
-
-    const BOOL created =
-        CreateProcessW(wide_executable.c_str(), mutable_command_line.data(), nullptr, nullptr,
-                       TRUE, creation_flags,
-                       environment_changed && !environment_block.empty()
-                           ? const_cast<wchar_t *>(environment_block.data())
-                           : nullptr,
-                       working_directory.empty() ? nullptr : working_directory.c_str(), &startup,
-                       &process_info);
-
-    if (!created) {
-        const SystemError error = win32_error(ErrorCode::ProcessError, "CreateProcessW");
-        if (parent_stdout != nullptr)
-            CloseHandle(parent_stdout);
-        if (child_stdout != nullptr)
-            CloseHandle(child_stdout);
-        if (parent_stderr != nullptr)
-            CloseHandle(parent_stderr);
-        if (child_stderr != nullptr)
-            CloseHandle(child_stderr);
-        if (parent_stdin != nullptr)
-            CloseHandle(parent_stdin);
-        if (child_stdin != nullptr)
-            CloseHandle(child_stdin);
-        return error;
-    }
-
-    // The child owns these copies now.
-    if (child_stdout != nullptr)
-        CloseHandle(child_stdout);
-    if (child_stderr != nullptr)
-        CloseHandle(child_stderr);
-    if (child_stdin != nullptr)
-        CloseHandle(child_stdin);
     CloseHandle(process_info.hThread);
-
-    auto process = std::make_unique<WindowsProcess>();
     process->store(process_info.hProcess, process_info.dwProcessId);
-    process->store_streams(parent_stdout, parent_stderr, parent_stdin);
+    process->store_streams(output.parent.release(), error.parent.release(), input.parent.release());
     return std::unique_ptr<IProcess>(std::move(process));
 }
 
@@ -438,7 +451,7 @@ Result<std::unique_ptr<IProcess>> WindowsSystem::spawn_process(const ProcessOpti
 // ---------------------------------------------------------------------------
 std::string WindowsSystem::environment_variable(const std::string &name) const {
     const std::wstring wide_name = wide_from_utf8(name);
-    if (wide_name.empty())
+    if (!valid_environment_name(wide_name))
         return {};
     const DWORD size = GetEnvironmentVariableW(wide_name.c_str(), nullptr, 0);
     if (size == 0)
@@ -454,8 +467,8 @@ std::string WindowsSystem::environment_variable(const std::string &name) const {
 Status WindowsSystem::set_environment_variable(const std::string &name, const std::string &value) {
     const std::wstring wide_name = wide_from_utf8(name);
     const std::wstring wide_value = wide_from_utf8(value);
-    if (wide_name.empty() || wide_name.find(L'=') != std::wstring::npos)
-        return make_error(ErrorCode::InvalidArgument, 0, "environment name is invalid");
+    if (!valid_environment_name(wide_name) || !valid_text(value, wide_value))
+        return make_error(ErrorCode::InvalidArgument, 0, "environment entry is invalid");
     if (!SetEnvironmentVariableW(wide_name.c_str(), wide_value.c_str()))
         return win32_error(ErrorCode::SystemFailure, "SetEnvironmentVariableW");
     return Status{};
@@ -463,19 +476,20 @@ Status WindowsSystem::set_environment_variable(const std::string &name, const st
 
 Status WindowsSystem::unset_environment_variable(const std::string &name) {
     const std::wstring wide_name = wide_from_utf8(name);
-    if (wide_name.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "environment name is empty");
-    if (!SetEnvironmentVariableW(wide_name.c_str(), nullptr) && GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+    if (!valid_environment_name(wide_name))
+        return make_error(ErrorCode::InvalidArgument, 0, "environment name is invalid");
+    if (!SetEnvironmentVariableW(wide_name.c_str(), nullptr) &&
+        GetLastError() != ERROR_ENVVAR_NOT_FOUND)
         return win32_error(ErrorCode::SystemFailure, "SetEnvironmentVariableW(unset)");
     return Status{};
 }
 
 std::vector<EnvEntry> WindowsSystem::environment() const {
     std::vector<EnvEntry> entries;
-    LPWCH block = GetEnvironmentStringsW();
+    const EnvironmentStrings block(GetEnvironmentStringsW(), &FreeEnvironmentStringsW);
     if (block == nullptr)
         return entries;
-    for (const wchar_t *cursor = block; *cursor != L'\0';) {
+    for (const wchar_t *cursor = block.get(); *cursor != L'\0';) {
         const std::wstring entry{cursor};
         cursor += entry.size() + 1;
         const std::size_t separator = entry.find(L'=');
@@ -486,7 +500,6 @@ std::vector<EnvEntry> WindowsSystem::environment() const {
         value.value = utf8_from_wide(entry.substr(separator + 1));
         entries.push_back(std::move(value));
     }
-    FreeEnvironmentStringsW(block);
     return entries;
 }
 

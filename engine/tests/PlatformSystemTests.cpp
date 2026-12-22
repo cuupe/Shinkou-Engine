@@ -12,11 +12,20 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
 
 using namespace shinkou::platform;
+
+constexpr auto maxBytes = (std::numeric_limits<std::size_t>::max)();
+constexpr auto maxTime = (std::numeric_limits<Nanoseconds>::max)();
+static_assert(align_up(maxBytes, 2) == 0 && align_up(maxBytes, 3) == maxBytes);
+static_assert(align_up(1, 0) == 0 && align_down(1, 0) == 0 && align_up(9, 6) == 12);
+static_assert(milliseconds(maxTime) == maxTime);
+static_assert(seconds_to_nanoseconds(1e100) == maxTime);
+static_assert(seconds_to_nanoseconds(-1e100) == (std::numeric_limits<Nanoseconds>::min)());
 
 namespace {
 
@@ -81,6 +90,23 @@ bool write_file(ISystem &system, const std::string &path, std::string_view conte
 
 Nanoseconds seconds(std::int64_t value) {
     return value * kNanosecondsPerSecond;
+}
+
+constexpr char ProcessParentVariable[] = "SHINKOU_PLATFORM_TEST_PARENT_ONLY";
+constexpr char ProcessChildVariable[] = "SHINKOU_PLATFORM_TEST_CHILD_ONLY";
+constexpr char ProcessMarker[] = "process-marker.txt";
+constexpr std::string_view ProcessPathArgument = "a directory\\";
+constexpr std::string_view ProcessQuotedArgument = "quoted \"text\"";
+
+int run_process_child(int argc, char **argv) {
+    if (argc != 5 || std::string_view(argv[2]) != "" || argv[3] != ProcessPathArgument ||
+        argv[4] != ProcessQuotedArgument)
+        return 1;
+    auto system = make_system(BackendKind::Auto);
+    if (!system || !system->environment_variable(ProcessParentVariable).empty() ||
+        system->environment_variable(ProcessChildVariable) != "child-value")
+        return 2;
+    return write_file(*system, ProcessMarker, "ok") ? 0 : 3;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,9 +185,12 @@ void test_clock(ISystem &system) {
     CHECK(utc.day >= 1 && utc.day <= 31);
     CHECK(utc.day_of_week >= 0 && utc.day_of_week <= 6);
     CHECK(utc.day_of_year >= 1 && utc.day_of_year <= 366);
+    CHECK(utc.utc_offset_seconds == 0);
+    CHECK(!utc.daylight_saving);
 
     const CalendarTime local = system.calendar_time(true);
     CHECK(local.year >= 2020);
+    CHECK(local.utc_offset_seconds > -86400 && local.utc_offset_seconds < 86400);
     CHECK(system.timer_resolution() > 0);
     CHECK(system.uptime() > 0);
 }
@@ -172,14 +201,21 @@ void test_clock(ISystem &system) {
 void test_threads(ISystem &system) {
     g_current_test = "threads";
     std::atomic<int> counter{0};
-    auto thread = system.create_thread(ThreadDesc{}, [&counter] { counter.fetch_add(1); });
+    std::atomic<std::uint64_t> observed{0};
+    auto thread = system.create_thread(ThreadDesc{}, [&] {
+        observed.store(system.current_thread_id());
+        counter.fetch_add(1);
+    });
     CHECK(thread.ok());
     if (!thread.ok())
         return;
     CHECK(thread.value()->id() != 0);
     CHECK(thread.value()->id() != system.current_thread_id());
+    const auto id = thread.value()->id();
     CHECK(thread.value()->join_for(seconds(10)));
     CHECK(!thread.value()->joinable());
+    CHECK(thread.value()->native_handle() == nullptr);
+    CHECK(id == observed.load());
     CHECK(counter.load() == 1);
 
     std::atomic<bool> started{false};
@@ -323,6 +359,11 @@ void test_sync(ISystem &system) {
         CHECK(semaphore.value()->try_wait());
         CHECK(semaphore.value()->try_wait());
         CHECK(!semaphore.value()->try_wait());
+        semaphore.value()->post(1);
+        semaphore.value()->post((std::numeric_limits<std::int32_t>::max)());
+        CHECK(semaphore.value()->try_wait());
+        CHECK(semaphore.value()->try_wait());
+        CHECK(!semaphore.value()->try_wait());
     }
 
     SemaphoreOptions invalid_semaphore;
@@ -444,6 +485,30 @@ void test_memory(ISystem &system) {
     }
 
     CHECK(!system.reserve_memory(0, MemoryFlags::None).ok());
+    CHECK(!system.reserve_memory(maxBytes, MemoryFlags::None).ok());
+    const auto page = system.page_size();
+    auto sparse = system.reserve_memory(4 * page, MemoryFlags::LargePages);
+    CHECK(sparse.ok());
+    if (sparse.ok()) {
+        auto &pages = *sparse.value();
+        CHECK(pages.committed_size() == 0);
+        CHECK(!pages.protect(0, page, MemoryProtection::ReadWrite).ok());
+        CHECK(pages.commit(2 * page, page).ok());
+        CHECK(pages.decommit(0, page).ok());
+        CHECK(pages.committed_size() == page);
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+        CHECK(pages.commit(page - 1, 2).ok());
+#else
+        CHECK(pages.commit(0, 2 * page).ok());
+#endif
+        CHECK(pages.committed_size() == 3 * page);
+        CHECK(pages.decommit(page, page).ok());
+        CHECK(pages.decommit(page, page).ok());
+        CHECK(pages.committed_size() == 2 * page);
+        CHECK(!pages.protect(0, 3 * page, MemoryProtection::ReadWrite).ok());
+        CHECK(pages.protect(2 * page, page, MemoryProtection::Read).ok());
+        CHECK(pages.release().ok());
+    }
 
     if (system.supports(Capability::FileMapping)) {
         const std::string path =
@@ -470,7 +535,8 @@ void test_memory(ISystem &system) {
                 CHECK(mapped.value()->flush().ok());
             }
         }
-        CHECK(read_file(system, path).at(0) == '\x7E');
+        const auto mapped_content = read_file(system, path);
+        CHECK(!mapped_content.empty() && mapped_content.front() == '\x7E');
         CHECK(system.remove_file(path).ok());
         CHECK(!system.map_file(path, 0, 0, MemoryProtection::Read).ok());
     }
@@ -547,6 +613,58 @@ void test_files(ISystem &system) {
     const std::string nested = join_path(root, "a/b/c");
     CHECK(system.create_directory(nested, true).ok());
     CHECK(system.stat(nested).ok());
+    CHECK(!system.remove_file(nested).ok());
+    CHECK(system.exists(nested));
+
+    const std::string probe = join_path(root, "stream.txt");
+    OpenOptions options;
+    options.mode = OpenMode::Write;
+    options.truncate = true;
+    CHECK(!system.open_file(probe, options).ok());
+    CHECK(!system.exists(probe));
+    options.mode = OpenMode::Append;
+    options.truncate = false;
+    CHECK(!system.open_file(probe, options).ok());
+    CHECK(!system.exists(probe));
+
+    CHECK(write_file(system, probe, "abc"));
+    {
+        // Both handles start at the same EOF. Every write must pick up the new end.
+        auto first = system.open_file(probe, options);
+        auto second = system.open_file(probe, options);
+        CHECK(first.ok() && second.ok());
+        if (first.ok() && second.ok()) {
+            CHECK(first.value()->seek(0, SeekOrigin::Begin).ok());
+            CHECK(first.value()->write_all("X", 1).ok());
+            CHECK(second.value()->write_all("Y", 1).ok());
+            CHECK(first.value()->write_all("Z", 1).ok());
+        }
+    }
+    CHECK(read_file(system, probe) == "abcXYZ");
+    {
+        options.mode = OpenMode::ReadWrite;
+        auto stream = system.open_file(probe, options);
+        CHECK(stream.ok());
+        if (stream.ok()) {
+            char byte = 0;
+            const auto before = stream.value()->read(&byte, 1);
+            CHECK(before.ok() && before.value() == 1 && byte == 'a');
+            CHECK(stream.value()->write_all("B", 1).ok());
+            const auto after = stream.value()->read(&byte, 1);
+            CHECK(after.ok() && after.value() == 1 && byte == 'c');
+            CHECK(stream.value()->truncate(4).ok());
+            CHECK(stream.value()->position() == 3);
+        }
+    }
+    CHECK(read_file(system, probe) == "aBcX");
+    const std::string invalid = probe + '\0' + "suffix";
+    CHECK(!system.exists(invalid));
+    CHECK(!write_file(system, invalid, "invalid"));
+    CHECK(!system.remove_file(invalid).ok());
+    CHECK(!system.remove_directory(probe, false).ok());
+    CHECK(!system.remove_directory(probe, true).ok());
+    CHECK(read_file(system, probe) == "aBcX");
+    CHECK(system.remove_file(probe).ok());
 
     const std::string copy = join_path(root, "copy.txt");
     CHECK(system.copy_file(file, copy, false).ok());
@@ -628,6 +746,17 @@ void test_process(ISystem &system) {
     const std::string variable = "SHINKOU_PLATFORM_TEST_" + unique_suffix(system);
     CHECK(system.set_environment_variable(variable, "value-42").ok());
     CHECK(system.environment_variable(variable) == "value-42");
+    const std::string truncated_name = variable + '\0' + "suffix";
+    for (const auto &name : {std::string{}, variable + "=bad", truncated_name}) {
+        const auto set = system.set_environment_variable(name, "unexpected");
+        CHECK(!set.ok() && set.error().code == ErrorCode::InvalidArgument);
+        CHECK(system.environment_variable(name).empty());
+        const auto unset = system.unset_environment_variable(name);
+        CHECK(!unset.ok() && unset.error().code == ErrorCode::InvalidArgument);
+    }
+    const auto bad_value = system.set_environment_variable(variable, std::string("a\0b", 3));
+    CHECK(!bad_value.ok() && bad_value.error().code == ErrorCode::InvalidArgument);
+    CHECK(system.environment_variable(variable) == "value-42");
     bool listed = false;
     for (const EnvEntry &entry : system.environment()) {
         if (entry.name == variable && entry.value == "value-42")
@@ -640,7 +769,74 @@ void test_process(ISystem &system) {
     if (!system.supports(Capability::ProcessSpawn))
         return;
 
+    const auto child_directory = join_path(system.temp_directory(), "process-" + unique_suffix(system));
+    CHECK(system.create_directory(child_directory).ok());
+    CHECK(system.set_environment_variable(ProcessParentVariable, "parent-value").ok());
+    ProcessOptions direct_options;
+    direct_options.executable = system.info().executable_path;
+    direct_options.arguments = {"--platform-test-process-child", "", std::string(ProcessPathArgument),
+                                std::string(ProcessQuotedArgument)};
+    direct_options.working_directory = child_directory;
+    direct_options.inherit_environment = false;
+    direct_options.environment = {{ProcessChildVariable, "child-value"}};
+    const auto direct_child = system.spawn_process(direct_options);
+    CHECK(direct_child.ok());
+    if (direct_child.ok()) {
+        CHECK(direct_child.value()->wait_for(seconds(15)));
+        CHECK(direct_child.value()->exit_code() == 0);
+        CHECK(read_file(system, join_path(child_directory, ProcessMarker)) == "ok");
+    }
+    direct_options.arguments = {"--platform-test-empty-environment"};
+    direct_options.environment.clear();
+    const auto empty_environment_child = system.spawn_process(direct_options);
+    CHECK(empty_environment_child.ok());
+    if (empty_environment_child.ok()) {
+        CHECK(empty_environment_child.value()->wait_for(seconds(15)));
+        CHECK(empty_environment_child.value()->exit_code() == 0);
+    }
+
+    // Keep the child mode intact even if a backend mistakenly accepts invalid input.
+    auto expect_spawn_failure = [&](const ProcessOptions &options, bool invalid_argument) {
+        const auto result = system.spawn_process(options);
+        CHECK(!result.ok());
+        if (result.ok())
+            CHECK(result.value()->wait_for(seconds(15)));
+        else if (invalid_argument)
+            CHECK(result.error().code == ErrorCode::InvalidArgument);
+    };
+    ProcessOptions invalid = direct_options;
+    invalid.executable = join_path(child_directory, "missing-executable");
+    expect_spawn_failure(invalid, false);
+    invalid = direct_options;
+    invalid.working_directory = join_path(child_directory, "missing-directory");
+    expect_spawn_failure(invalid, false);
+    invalid = direct_options;
+    invalid.arguments.emplace_back("a\0b", 3);
+    expect_spawn_failure(invalid, true);
+    invalid = direct_options;
+    invalid.environment = {{"BAD=NAME", "value"}};
+    expect_spawn_failure(invalid, true);
+    invalid.environment = {{ProcessChildVariable, std::string("a\0b", 3)}};
+    expect_spawn_failure(invalid, true);
+
+    CHECK(system.unset_environment_variable(ProcessParentVariable).ok());
+    CHECK(system.remove_directory(child_directory, true).ok());
+
 #if defined(SHINKOU_PLATFORM_WINDOWS)
+    direct_options.arguments = {"--platform-test-exit-259"};
+    direct_options.working_directory.clear();
+    direct_options.inherit_environment = true;
+    const auto exit_259_child = system.spawn_process(direct_options);
+    CHECK(exit_259_child.ok());
+    if (exit_259_child.ok()) {
+        const bool exited = exit_259_child.value()->wait_for(seconds(15));
+        CHECK(exited);
+        if (exited) {
+            CHECK(!exit_259_child.value()->is_running());
+            CHECK(exit_259_child.value()->wait().ok());
+            CHECK(exit_259_child.value()->exit_code() == 259);
+        }
+    }
     const std::string command_processor = system.environment_variable("ComSpec");
     const std::string shell_flag = "/c";
     const std::string child_environment_echo = "echo %SHINKOU_CHILD_VARIABLE%";
@@ -654,18 +850,42 @@ void test_process(ISystem &system) {
         return;
     }
 
-    ProcessOptions exit_options;
-    exit_options.executable = command_processor;
-    exit_options.arguments = {shell_flag, "exit 7"};
-    auto exit_process = system.spawn_process(exit_options);
-    CHECK(exit_process.ok());
-    if (exit_process.ok()) {
-        CHECK(exit_process.value()->wait_for(seconds(15)));
-        CHECK(!exit_process.value()->is_running());
-        CHECK(exit_process.value()->exit_code() == 7);
+    // A successful exec followed by exit 127 is distinct from a launch failure.
+    for (int code : {7, 127}) {
+        ProcessOptions exit_options;
+        exit_options.executable = command_processor;
+        exit_options.arguments = {shell_flag, "exit " + std::to_string(code)};
+        auto exit_process = system.spawn_process(exit_options);
+        CHECK(exit_process.ok());
+        if (!exit_process.ok())
+            continue;
+        const bool exited = exit_process.value()->wait_for(seconds(15));
+        CHECK(exited);
+        if (exited) {
+            CHECK(!exit_process.value()->is_running());
+            CHECK(exit_process.value()->wait().ok());
+            CHECK(exit_process.value()->exit_code() == code);
+        }
     }
 
     if (system.supports(Capability::ProcessCapture)) {
+        ProcessOptions stdin_options;
+        stdin_options.executable = command_processor;
+        stdin_options.arguments = {shell_flag, "exit 7"};
+        stdin_options.redirect_stdin = true;
+        auto stdin_process = system.spawn_process(stdin_options);
+        CHECK(stdin_process.ok());
+        if (stdin_process.ok()) {
+            const bool exited = stdin_process.value()->wait_for(seconds(15));
+            CHECK(exited);
+            if (exited) {
+                const auto status = stdin_process.value()->write_stdin("x", 1);
+                CHECK(!status.ok());
+                if (!status.ok())
+                    CHECK(status.error().code == ErrorCode::IoError);
+            }
+        }
+
         ProcessOptions echo_options;
         echo_options.executable = command_processor;
         echo_options.arguments = {shell_flag, "echo platform-hello"};
@@ -704,21 +924,6 @@ void test_process(ISystem &system) {
             CHECK(output.find("child-value") != std::string::npos);
         }
     }
-
-    ProcessOptions invalid_options;
-    invalid_options.executable = "shinkou-definitely-missing-" + unique_suffix(system);
-    const auto invalid = system.spawn_process(invalid_options);
-    if (system.backend() == BackendKind::Native) {
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        CHECK(!invalid.ok());
-#else
-        // fork/exec reports a missing executable through the child exit code.
-        if (invalid.ok()) {
-            CHECK(invalid.value()->wait_for(seconds(15)));
-            CHECK(invalid.value()->exit_code() != 0);
-        }
-#endif
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +950,8 @@ void test_modules(ISystem &system) {
         CHECK(static_cast<std::uint64_t>(function()) == system.current_process_id());
     }
     CHECK(!library.value()->symbol("ShinkouDefinitelyMissingSymbol").ok());
+    CHECK(!library.value()->symbol(std::string("GetCurrentProcessId") + '\0' + "tail").ok());
+    CHECK(!system.load_library(std::string("kernel32.dll") + '\0' + "tail").ok());
     CHECK(!library.value()->path().empty());
 
     if (system.supports(Capability::ModuleEnumeration)) {
@@ -869,7 +1076,7 @@ void test_singleton() {
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
-void run_suite(ISystem &system, const std::string &name) {
+void run_suite(ISystem &system, const std::string &name, bool quick) {
     g_backend = name;
     std::cout << "[platform] " << name << ": " << system.backend_name() << "\n";
     test_identity(system);
@@ -881,8 +1088,10 @@ void run_suite(ISystem &system, const std::string &name) {
     test_files(system);
     test_process(system);
     test_modules(system);
-    test_diagnostics(system);
-    test_crash_handler(system);
+    if (!quick) {
+        test_diagnostics(system);
+        test_crash_handler(system);
+    }
 }
 
 } // namespace
@@ -890,16 +1099,26 @@ void run_suite(ISystem &system, const std::string &name) {
 int main(int argc, char **argv) {
     if (argc >= 3 && std::string(argv[1]) == "--platform-test-crash-child")
         return run_crash_child(argv[2]);
+    if (argc >= 2) {
+        const std::string_view mode(argv[1]);
+        if (mode == "--platform-test-process-child")
+            return run_process_child(argc, argv);
+        if (mode == "--platform-test-empty-environment")
+            return std::getenv(ProcessParentVariable) == nullptr ? 0 : 1;
+        if (mode == "--platform-test-exit-259")
+            return 259;
+    }
 
+    const bool quick = argc == 2 && std::string_view(argv[1]) == "--quick";
     test_factory();
 
     if (auto native = make_system(BackendKind::Native, nullptr))
-        run_suite(*native, "native");
+        run_suite(*native, "native", quick);
     else
         std::cout << "[platform] native backend unavailable; running portable only\n";
 
     if (auto portable = make_system(BackendKind::Portable, nullptr))
-        run_suite(*portable, "portable");
+        run_suite(*portable, "portable", quick);
 
     test_singleton();
 
@@ -907,6 +1126,7 @@ int main(int argc, char **argv) {
         std::cerr << "[platform] " << g_failures << " check(s) failed\n";
         return 1;
     }
-    std::cout << "[platform] all platform system checks passed\n";
+    std::cout << (quick ? "[platform] quick checks passed\n"
+                        : "[platform] all platform system checks passed\n");
     return 0;
 }

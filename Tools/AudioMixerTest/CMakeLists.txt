@@ -1,0 +1,51 @@
+# Optional standalone entry point. No engine configure, dependency downloads,
+# shader generation, editor, or rendering libraries are needed.
+cmake_minimum_required(VERSION 3.20)
+project(ShinkouAudio LANGUAGES CXX)
+get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(audio "${root}/engine/src/audio")
+add_library(shinkou_audio STATIC
+    "${audio}/AudioBackend.cpp"
+    "${audio}/AudioCodec.cpp"
+    "${audio}/AudioDSP.cpp"
+    "${audio}/AudioMixer.cpp"
+    "${audio}/AudioSystem.cpp")
+target_compile_features(shinkou_audio PUBLIC cxx_std_17)
+target_include_directories(shinkou_audio PUBLIC "${root}/engine/include" "${root}/core/include")
+if(MSVC)
+    target_compile_options(shinkou_audio PUBLIC /utf-8)
+endif()
+if(WIN32)
+    target_compile_definitions(shinkou_audio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(shinkou_audio PRIVATE ole32 avrt winmm)
+endif()
+if(MINGW)
+    target_link_options(shinkou_audio INTERFACE -static)
+endif()
+
+set(MINIAUDIO_INCLUDE_DIR "" CACHE PATH "Local directory containing miniaudio.h (optional)")
+if(MINIAUDIO_INCLUDE_DIR)
+    if(NOT EXISTS "${MINIAUDIO_INCLUDE_DIR}/miniaudio.h")
+        message(FATAL_ERROR "MINIAUDIO_INCLUDE_DIR must contain miniaudio.h")
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(shinkou_audio PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(shinkou_audio SYSTEM PRIVATE "${MINIAUDIO_INCLUDE_DIR}")
+    target_compile_definitions(shinkou_audio PRIVATE SHINKOU_WITH_MINIAUDIO=1)
+    if(WIN32)
+        add_executable(shinkou_audio_mixer_test WIN32 EXCLUDE_FROM_ALL AudioMixerTest.cpp)
+        target_link_libraries(shinkou_audio_mixer_test PRIVATE shinkou_audio comctl32 comdlg32 gdi32 user32)
+    endif()
+else()
+    message(STATUS "Audio tests use the silent backend, PCM mixer and WAV codec")
+endif()
+
+enable_testing()
+add_executable(shinkou_audio_tests "${root}/engine/tests/AudioSystemTests.cpp")
+target_link_libraries(shinkou_audio_tests PRIVATE shinkou_audio)
+if(MSVC)
+    target_compile_options(shinkou_audio_tests PRIVATE /UNDEBUG)
+else()
+    target_compile_options(shinkou_audio_tests PRIVATE -UNDEBUG)
+endif()
+add_test(NAME shinkou_audio_tests COMMAND shinkou_audio_tests)

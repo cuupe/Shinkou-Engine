@@ -40,9 +40,9 @@ std::size_t portable_allocation_granularity();
 
 std::string portable_executable_path();
 std::string portable_computer_name();
-std::string portable_user_name();
 std::string portable_command_line();
 std::uint64_t portable_process_id();
+std::uint64_t portable_current_thread_id() noexcept;
 Nanoseconds portable_uptime();
 
 SystemError portable_error(std::error_code code, ErrorCode fallback, const char *context);

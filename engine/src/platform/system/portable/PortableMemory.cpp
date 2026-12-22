@@ -1,59 +1,57 @@
-// Portable virtual memory: reserve/commit/protect/lock on top of the standard
-// allocator plus the platform's page-protection and instruction-cache calls.
+// Reserve whole OS pages in both backends. Heap allocations cannot safely
+// be decommitted or returned to the allocator while still protected.
 
 #include "PortableBackend.h"
-
 #include "PortableCommon.h"
+
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+#include "../windows/WindowsBackend.h"
+#else
+#include "MemoryCommon.h"
+#include <unistd.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+#endif
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <new>
-
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
+#include <utility>
 
 namespace shinkou::platform::detail {
+#if !defined(SHINKOU_PLATFORM_WINDOWS)
 namespace {
-
-constexpr std::size_t round_up_to(std::size_t value, std::size_t alignment) {
-    return alignment == 0 ? value : (value + alignment - 1) / alignment * alignment;
-}
-
-} // namespace
 
 class PortableReservedRegion final : public IReservedRegion {
   public:
     PortableReservedRegion(std::size_t bytes, MemoryFlags flags) {
-        if (bytes == 0) {
-            error_ = make_error(ErrorCode::InvalidArgument, 0, "reservation size is zero");
-            return;
-        }
-        if ((static_cast<std::uint32_t>(flags) &
-             static_cast<std::uint32_t>(MemoryFlags::LargePages)) != 0) {
-            error_ = make_error(ErrorCode::NotSupported, 0,
-                                "large pages are not available in the portable backend");
-            return;
-        }
+        // LargePages is a hint. Use standard pages when no huge-page pool is supported.
         page_ = portable_page_size();
-        size_ = round_up_to(bytes, page_);
-        base_ = ::operator new(size_, std::align_val_t{page_});
-        if (base_ == nullptr) {
-            error_ = make_error(ErrorCode::OutOfMemory, 0, "aligned allocation failed");
+        size_ = round_up_to_page(bytes, page_);
+        if (!size_ || !valid_memory_flags(flags)) {
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid reservation size or flags");
             return;
         }
-        committed_ = (static_cast<std::uint32_t>(flags) &
-                      static_cast<std::uint32_t>(MemoryFlags::CommitOnReserve)) != 0
-                         ? size_
-                         : 0;
+        const bool commit = (static_cast<std::uint32_t>(flags) &
+                             static_cast<std::uint32_t>(MemoryFlags::CommitOnReserve)) != 0;
+        if (commit && !committed_.prepare()) {
+            error_ = make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
+            return;
+        }
+        const int protection = commit ? (PROT_READ | PROT_WRITE) : PROT_NONE;
+        void *region = mmap(nullptr, size_, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (region == MAP_FAILED) {
+            error_ = portable_last_error(ErrorCode::OutOfMemory, "mmap(reserve)");
+            return;
+        }
+        base_ = region;
+        if (commit)
+            committed_.commit(0, size_, size_);
     }
 
     ~PortableReservedRegion() override {
-        release_storage();
+        (void)release();
     }
 
     bool valid() const noexcept {
@@ -73,7 +71,7 @@ class PortableReservedRegion final : public IReservedRegion {
     }
 
     std::size_t committed_size() const noexcept override {
-        return committed_;
+        return committed_.size();
     }
 
     bool uses_large_pages() const noexcept override {
@@ -81,73 +79,78 @@ class PortableReservedRegion final : public IReservedRegion {
     }
 
     Status commit(std::size_t offset, std::size_t bytes) override {
-        if (base_ == nullptr || !in_range(offset, bytes))
+        if (base_ == nullptr)
+            return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
+        if (!in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "commit range is outside the reservation");
-        committed_ = committed_ > offset + bytes ? committed_ : offset + bytes;
+        if (offset % page_ != 0)
+            return make_error(ErrorCode::InvalidArgument, 0, "commit offset is not page aligned");
+        const std::size_t length = round_up_to_page(bytes, page_);
+        if (!committed_.prepare())
+            return make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
+        if (mprotect(static_cast<std::uint8_t *>(base_) + offset, length, PROT_READ | PROT_WRITE) !=
+            0)
+            return portable_last_error(ErrorCode::OutOfMemory, "mprotect(commit)");
+        committed_.commit(offset, offset + length, size_);
         return Status{};
     }
 
     Status decommit(std::size_t offset, std::size_t bytes) override {
-        if (base_ == nullptr || !in_range(offset, bytes))
-            return make_error(ErrorCode::OutOfRange, 0, "decommit range is outside the reservation");
-        committed_ = committed_ > offset ? offset : 0;
+        if (base_ == nullptr)
+            return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
+        if (!in_range(offset, bytes))
+            return make_error(ErrorCode::OutOfRange, 0,
+                              "decommit range is outside the reservation");
+        if (offset % page_ != 0)
+            return make_error(ErrorCode::InvalidArgument, 0, "decommit offset is not page aligned");
+        const std::size_t length = round_up_to_page(bytes, page_);
+        auto *address = static_cast<std::uint8_t *>(base_) + offset;
+        if (!committed_.prepare_decommit(offset, offset + length))
+            return make_error(ErrorCode::OutOfMemory, 0, "cannot track committed pages");
+        if (mprotect(address, length, PROT_NONE) != 0)
+            return portable_last_error(ErrorCode::SystemFailure, "mprotect(decommit)");
+#if defined(MADV_DONTNEED)
+        (void)madvise(address, length, MADV_DONTNEED);
+#elif defined(MADV_FREE)
+        (void)madvise(address, length, MADV_FREE);
+#endif
+        committed_.decommit(offset, offset + length);
         return Status{};
     }
 
     Status protect(std::size_t offset, std::size_t bytes, MemoryProtection protection) override {
-        if (base_ == nullptr || !in_range(offset, bytes))
+        if (base_ == nullptr)
+            return make_error(ErrorCode::InvalidArgument, 0, "region was not reserved");
+        if (!in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "protect range is outside the reservation");
-        auto *address = static_cast<std::uint8_t *>(base_) + offset;
-        const std::size_t rounded = round_up_to(bytes, page_);
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        DWORD previous = 0;
-        if (!VirtualProtect(address, rounded, win32_page_protection(protection), &previous))
-            return win32_error(ErrorCode::AccessDenied, "VirtualProtect");
-#else
-        const auto flags = static_cast<std::uint32_t>(protection);
-        const bool read = (flags & static_cast<std::uint32_t>(MemoryProtection::Read)) != 0;
-        const bool write = (flags & static_cast<std::uint32_t>(MemoryProtection::Write)) != 0;
-        const bool execute = (flags & static_cast<std::uint32_t>(MemoryProtection::Execute)) != 0;
-        int native = PROT_NONE;
-        if (read && write)
-            native = PROT_READ | PROT_WRITE;
-        else if (read)
-            native = PROT_READ;
-        else if (write)
-            native = PROT_WRITE;
-        if (execute)
-            native |= PROT_EXEC;
-        if (mprotect(address, rounded, native) != 0)
-            return portable_last_error(ErrorCode::AccessDenied, "mprotect");
-#endif
+        if (offset % page_ != 0)
+            return make_error(ErrorCode::InvalidArgument, 0, "protect offset is not page aligned");
+        if (!valid_memory_protection(protection))
+            return make_error(ErrorCode::InvalidArgument, 0, "invalid memory protection");
+        const std::size_t length = round_up_to_page(bytes, page_);
+        if (!committed_.contains(offset, offset + length))
+            return make_error(ErrorCode::InvalidArgument, 0, "protect requires committed pages");
+        if (mprotect(static_cast<std::uint8_t *>(base_) + offset, length,
+                     mmap_protection(protection)) != 0)
+            return portable_last_error(ErrorCode::AccessDenied, "mprotect(protect)");
         return Status{};
     }
 
     Status lock(std::size_t offset, std::size_t bytes) override {
         if (base_ == nullptr || !in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "lock range is outside the reservation");
-        auto *address = static_cast<std::uint8_t *>(base_) + offset;
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        if (!VirtualLock(address, bytes))
-            return win32_error(ErrorCode::AccessDenied, "VirtualLock");
-#else
-        if (mlock(address, bytes) != 0)
+        if (!committed_.contains(offset, offset + bytes))
+            return make_error(ErrorCode::InvalidArgument, 0, "lock requires committed pages");
+        if (mlock(static_cast<std::uint8_t *>(base_) + offset, bytes) != 0)
             return portable_last_error(ErrorCode::AccessDenied, "mlock");
-#endif
         return Status{};
     }
 
     Status unlock(std::size_t offset, std::size_t bytes) override {
         if (base_ == nullptr || !in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0, "unlock range is outside the reservation");
-        auto *address = static_cast<std::uint8_t *>(base_) + offset;
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        if (!VirtualUnlock(address, bytes))
-            return win32_error(ErrorCode::AccessDenied, "VirtualUnlock");
-#else
-        if (munlock(address, bytes) != 0)
+        if (munlock(static_cast<std::uint8_t *>(base_) + offset, bytes) != 0)
             return portable_last_error(ErrorCode::AccessDenied, "munlock");
-#endif
         return Status{};
     }
 
@@ -155,22 +158,24 @@ class PortableReservedRegion final : public IReservedRegion {
         if (base_ == nullptr || !in_range(offset, bytes))
             return make_error(ErrorCode::OutOfRange, 0,
                               "instruction-cache range is outside the reservation");
-        auto *address = static_cast<std::uint8_t *>(base_) + offset;
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        if (!FlushInstructionCache(GetCurrentProcess(), address, bytes))
-            return win32_error(ErrorCode::SystemFailure, "FlushInstructionCache");
-#elif defined(SHINKOU_COMPILER_GCC) || defined(SHINKOU_COMPILER_CLANG)
-        __builtin___clear_cache(reinterpret_cast<char *>(address),
-                                reinterpret_cast<char *>(address) + bytes);
+#if defined(__GNUC__) || defined(__clang__)
+        auto *start = static_cast<char *>(base_) + offset;
+        __builtin___clear_cache(start, start + bytes);
 #else
-        (void)address;
+        (void)offset;
         (void)bytes;
 #endif
         return Status{};
     }
 
     Status release() override {
-        release_storage();
+        if (base_ == nullptr)
+            return Status{};
+        if (munmap(base_, size_) != 0)
+            return portable_last_error(ErrorCode::SystemFailure, "munmap");
+        base_ = nullptr;
+        size_ = 0;
+        committed_ = {};
         return Status{};
     }
 
@@ -179,54 +184,30 @@ class PortableReservedRegion final : public IReservedRegion {
     }
 
   private:
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-    static DWORD win32_page_protection(MemoryProtection protection) noexcept {
-        const auto flags = static_cast<std::uint32_t>(protection);
-        constexpr auto read = static_cast<std::uint32_t>(MemoryProtection::Read);
-        constexpr auto write = static_cast<std::uint32_t>(MemoryProtection::Write);
-        constexpr auto execute = static_cast<std::uint32_t>(MemoryProtection::Execute);
-        if ((flags & (read | write | execute)) == 0)
-            return PAGE_NOACCESS;
-        if (flags & execute) {
-            if ((flags & write) != 0)
-                return PAGE_EXECUTE_READWRITE;
-            if ((flags & read) != 0)
-                return PAGE_EXECUTE_READ;
-            return PAGE_EXECUTE;
-        }
-        if ((flags & write) != 0)
-            return PAGE_READWRITE;
-        return PAGE_READONLY;
-    }
-#endif
-
     bool in_range(std::size_t offset, std::size_t bytes) const noexcept {
         return bytes != 0 && offset <= size_ && bytes <= size_ - offset;
     }
 
-    void release_storage() noexcept {
-        if (base_ == nullptr)
-            return;
-        ::operator delete(base_, std::align_val_t{page_});
-        base_ = nullptr;
-        size_ = 0;
-        committed_ = 0;
-    }
-
     void *base_{nullptr};
     std::size_t size_{0};
-    std::size_t committed_{0};
+    CommittedRanges committed_;
     std::size_t page_{4096};
-    bool commit_on_reserve_{false};
     SystemError error_;
 };
 
+} // namespace
+#endif
+
 Result<std::unique_ptr<IReservedRegion>> make_portable_reserved_region(std::size_t bytes,
                                                                        MemoryFlags flags) {
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+    return make_windows_reserved_region(bytes, flags);
+#else
     auto region = std::make_unique<PortableReservedRegion>(bytes, flags);
     if (!region->valid())
         return region->error();
     return std::unique_ptr<IReservedRegion>(std::move(region));
+#endif
 }
 
 } // namespace shinkou::platform::detail

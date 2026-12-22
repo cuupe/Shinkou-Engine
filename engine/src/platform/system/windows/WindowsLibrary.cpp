@@ -17,8 +17,7 @@ namespace shinkou::platform::detail {
 
 class WindowsLibrary final : public ILibrary {
   public:
-    WindowsLibrary(HMODULE module, std::string path)
-        : module_(module), path_(std::move(path)) {
+    WindowsLibrary(HMODULE module, std::string path) : module_(module), path_(std::move(path)) {
     }
 
     ~WindowsLibrary() override {
@@ -29,8 +28,8 @@ class WindowsLibrary final : public ILibrary {
     Result<void *> symbol(std::string_view name) override {
         if (module_ == nullptr)
             return make_error(ErrorCode::LibraryError, 0, "library is not loaded");
-        if (name.empty())
-            return make_error(ErrorCode::InvalidArgument, 0, "symbol name is empty");
+        if (name.empty() || name.find('\0') != std::string_view::npos)
+            return make_error(ErrorCode::InvalidArgument, 0, "invalid symbol name");
         const std::string narrow{name};
         SetLastError(0);
         FARPROC address = GetProcAddress(module_, narrow.c_str());
@@ -59,8 +58,8 @@ class WindowsLibrary final : public ILibrary {
 };
 
 Result<std::unique_ptr<ILibrary>> make_windows_library(const std::string &path) {
-    if (path.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "library path is empty");
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid library path");
     const std::wstring wide = wide_from_utf8(path);
     if (wide.empty())
         return make_error(ErrorCode::InvalidArgument, 0, "library path is not valid UTF-8");
@@ -79,8 +78,8 @@ Result<std::unique_ptr<ILibrary>> WindowsSystem::load_library(const std::string 
 
 std::vector<ModuleInfo> WindowsSystem::modules() const {
     std::vector<ModuleInfo> modules;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
-                                               GetCurrentProcessId());
+    HANDLE snapshot =
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snapshot == INVALID_HANDLE_VALUE)
         return modules;
     MODULEENTRY32W entry{};

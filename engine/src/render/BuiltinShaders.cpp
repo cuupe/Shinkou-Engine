@@ -26,7 +26,14 @@ ShaderDesc pbr_shader(BackendApi api, ShaderStage stage, const char *variant) {
 ShaderDesc builtin_pbr_shader(BackendApi api, ShaderStage stage) {
     return pbr_shader(api, stage, stage == ShaderStage::Vertex ? "PBR_VERTEX" : "PBR_FRAGMENT");
 }
-ShaderDesc builtin_shadow_fragment_shader(BackendApi api) {
-    return pbr_shader(api, ShaderStage::Fragment, "SHADOW_FRAGMENT");
+ShaderDesc builtin_fog_shader(BackendApi api) {
+    return pbr_shader(api, ShaderStage::Fragment, "PBR_FOG");
+}
+ShaderDesc builtin_coverage_shader(BackendApi api) {
+    return pbr_shader(api, ShaderStage::Fragment, "PBR_COVERAGE");
+}
+ShaderDesc builtin_shadow_fragment_shader(BackendApi api, bool alphaTest) {
+    return pbr_shader(api, ShaderStage::Fragment,
+                      alphaTest ? "PBR_MASK_FRAGMENT" : "SHADOW_FRAGMENT");
 }
 } // namespace shinkou::render

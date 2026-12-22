@@ -1,0 +1,22 @@
+{
+  "width": 1280,
+  "height": 720,
+  "hdr": true,
+  "gpuVendor": "any",
+  "enableRayTracing": true,
+  "rayReflections": true,
+  "rayGI": true,
+  "rayDenoise": true,
+  "rayPolicy": "hardware",
+  "rayMaxDimension": 160,
+  "raySamples": 2,
+  "rayDistance": 100,
+  "rayBias": 0.001,
+  "rayReflectionStrength": 1,
+  "rayIndirectStrength": 1,
+  "ssr": false,
+  "antiAliasing": "fsr",
+  "upscaleQuality": "quality",
+  "allowAAFallback": false,
+  "dlss": "off"
+}

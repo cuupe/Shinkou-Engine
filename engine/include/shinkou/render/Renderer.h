@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shinkou/render/RenderGraph.h"
+#include "shinkou/render/ShaderCompiler.h"
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -8,6 +9,8 @@
 
 namespace shinkou::render {
 class Renderer {
+    // Internal factory access only. Native handles stay inside the render module.
+    friend class RayLighting;
     std::unique_ptr<IRenderBackend> backend_;
     RenderGraph graph_;
 
@@ -15,10 +18,17 @@ class Renderer {
     struct PersistentResource {
         ResourceHandle handle;
         ResourceDesc description;
+        // Cached create_* calls alias one legacy owner. Each independent
+        // acquire_* call holds an additional reference until release_resource.
+        std::size_t sharedOwners{};
+        bool cachedOwner{};
     };
 
   private:
     std::vector<PersistentResource> persistentResources_;
+    // Preserve creation order for device recovery. Indices survive vector growth.
+    std::unordered_map<std::uint32_t, std::size_t> persistentIndex_;
+    std::unordered_map<std::uint32_t, std::vector<ShaderBinding>> pipelineBindings_;
     std::unordered_map<std::string, ResourceHandle> pipelineCache_;
     std::unordered_map<std::string, ResourceHandle> shaderCache_;
     struct PersistentBindlessTable {
@@ -35,20 +45,28 @@ class Renderer {
     ImDrawData *imguiDrawData_{nullptr};
     bool imguiReady_{false};
     bool initialized_{false};
+    std::uint64_t deviceGeneration_{};
     bool editorFrameActive_{false};
     EditorViewportSeam editorViewport_{};
     std::string lastError_;
     BackendApi api_{BackendApi::Null};
     RenderBackendConfig config_{};
     ResourceHandle allocate_persistent_resource(ResourceKind kind) noexcept;
+    ResourceHandle register_resource(ResourceKind kind, ResourceDesc description);
+    bool validate_material_bindings(const MaterialDesc &description, std::string &error);
     PersistentResource *find_persistent_resource(ResourceHandle handle) noexcept;
     const PersistentResource *find_persistent_resource(ResourceHandle handle) const noexcept;
     bool restore_persistent_state(IRenderBackend &backend);
+    ResourceHandle cached_shader(const ShaderDesc &);
+    ResourceHandle cached_pipeline(const PipelineDesc &);
+    ResourceHandle claim_program(ResourceHandle, bool shared);
 
   public:
     explicit Renderer(BackendApi api = BackendApi::Null, RenderBackendConfig config = {});
     ~Renderer();
     bool initialize();
+    // Release the device and swapchain while retaining persistent resource descriptions.
+    void shutdown();
     bool initialize_imgui();
     bool new_imgui_frame();
     void invalidate_imgui_fonts();
@@ -74,6 +92,13 @@ class Renderer {
         return editorFrameActive_;
     }
     bool recover();
+    // Synchronous batch query, called outside a render pass on the submission thread.
+    RayResults trace_rays(const RayScene &, const std::vector<TraceRay> &,
+                          RayPolicy policy = RayPolicy::RequireHardware);
+    // Persistent handles survive recovery, but GPU history and vendor contexts do not.
+    std::uint64_t device_generation() const noexcept {
+        return deviceGeneration_;
+    }
     bool resize(std::uint32_t width, std::uint32_t height);
     void set_config(RenderBackendConfig config);
     void begin_graph();
@@ -90,6 +115,15 @@ class Renderer {
     ResourceHandle create_shader(const ShaderDesc &description);
     bool reload_shader(ResourceHandle shader, const ShaderDesc &description);
     ResourceHandle create_pipeline(const PipelineDesc &description);
+    // Independent renderers sharing this device should acquire one reference
+    // per program and pair each successful acquisition with release_resource.
+    // Existing create_* / destroy_resource calls retain their cache semantics.
+    ResourceHandle acquire_shader(const ShaderDesc &);
+    ResourceHandle acquire_pipeline(const PipelineDesc &);
+    void release_resource(ResourceHandle);
+    // Borrow the merged layout until pipeline release or shader reload.
+    // An empty layout means reflection is unavailable. Null signals failure.
+    const std::vector<ShaderBinding> *pipeline_bindings(ResourceHandle handle);
     ResourceHandle create_material(const MaterialDesc &description);
     bool update_material(ResourceHandle material, const MaterialDesc &description);
     bool update_material_binding(ResourceHandle material, const DescriptorBinding &binding);
@@ -109,6 +143,17 @@ class Renderer {
     }
     const RenderCapabilities capabilities() const noexcept;
     const RenderStats stats() const noexcept;
+    GpuTimeSample gpu_time_sample() const noexcept {
+        return initialized_ ? backend_->gpu_time_sample() : GpuTimeSample{};
+    }
+    bool prepare_upscaler(AntiAliasing provider, UpscaleQuality quality, unsigned width, unsigned height,
+                           unsigned &w, unsigned &h, std::string &error) {
+        return initialized_ && backend_->prepare_upscaler(provider, quality, width, height, w, h, error);
+    }
+    bool dlss_resolution(DlssMode mode, std::uint32_t width, std::uint32_t height,
+                         std::uint32_t &inputWidth, std::uint32_t &inputHeight) {
+        return initialized_ && backend_->dlss_resolution(mode, width, height, inputWidth, inputHeight);
+    }
     // Executes an explicitly supplied graph through the active renderer. This
     // is the public graph seam for tools and tests; callers do not need (and
     // must not obtain) the concrete backend object.

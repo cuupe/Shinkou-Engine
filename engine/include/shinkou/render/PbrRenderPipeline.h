@@ -2,9 +2,11 @@
 
 #include "shinkou/render/PostProcess.h"
 #include "shinkou/render/RenderScene.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace shinkou::render {
@@ -23,6 +25,21 @@ struct IblParameters {
     ResourceHandle brdfLut{};
     float intensity{1.0f};
     float rotation{0.0f};
+};
+
+// Common prefix of MaterialParameters (b4) in ForwardCommon.hlsli.
+struct alignas(16) ForwardMaterialParameters {
+    math::Vec4 baseColor{}, emissiveMetallic{}, surface{}, ibl{}, flags{};
+};
+static_assert(sizeof(ForwardMaterialParameters) == 80);
+
+// The factory supplies an opaque fragment shader for the active API and
+// alpha coverage mode. It must follow the shared depth, fog and binding
+// contract. Constants append whole float4 registers after the prefix.
+struct ForwardMaterialProgram {
+    using Factory = ShaderDesc (*)(BackendApi api, bool coverage);
+    Factory fragment{};
+    std::vector<math::Vec4> constants;
 };
 
 // The PBR model deliberately contains only shader-facing values and resource
@@ -45,6 +62,9 @@ struct PbrMaterialDesc {
     ResourceHandle occlusionTexture{};
     ResourceHandle emissiveTexture{};
     IblParameters ibl{};
+    bool castsShadow{true};
+    bool visibleInRays{true};
+    float indirectDiffuseScale{1.0f};
 };
 
 RenderDescriptorValidationResult validate_pbr_material(const PbrMaterialDesc &material);
@@ -63,18 +83,31 @@ class PbrMaterialLibrary {
     std::vector<ResourceHandle> owned_;
     ResourceHandle vertex_{}, fragment_{}, sampler_{}, white_{}, normal_{}, black_{};
     ResourceHandle scene_{}, object_{}, lights_{}, shadowFrame_{}, shadowPipeline_{};
+    std::unordered_map<ForwardMaterialProgram::Factory, std::array<ResourceHandle, 2>> programs_;
+    ResourceHandle maskedFragment_{}, coverageFragment_{};
+    std::array<ResourceHandle, 4> depthPipelines_{};
+    std::unordered_map<std::uint32_t, unsigned> depthVariants_;
     std::string colorFormat_;
+    unsigned samples_{1};
     std::string error_;
 
   public:
-    bool initialize(Renderer &renderer, std::string colorFormat = "rgba16f");
-    ResourceHandle create_material(Renderer &renderer, const PbrMaterialDesc &material);
+    bool initialize(Renderer &renderer, std::string colorFormat = "rgba16f",
+                    unsigned anisotropy = 1, unsigned samples = 1);
+    ResourceHandle create_material(Renderer &renderer, const PbrMaterialDesc &material,
+                                   const ForwardMaterialProgram &program = {});
     void release(Renderer &renderer);
     const std::string &last_error() const noexcept {
         return error_;
     }
     ResourceHandle shadow_pipeline() const noexcept {
         return shadowPipeline_;
+    }
+    // An empty result leaves non-PBR materials on the caller's depth pipeline.
+    ResourceHandle depth_pipeline(ResourceHandle material, bool &alphaTest) const noexcept;
+    bool casts_shadow(ResourceHandle material) const noexcept {
+        const auto it = depthVariants_.find(material.id);
+        return it==depthVariants_.end() || (it->second & 4u)==0;
     }
 };
 

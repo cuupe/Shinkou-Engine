@@ -17,6 +17,8 @@ namespace shinkou::platform::detail {
 namespace {
 
 std::wstring normalize_wide_path(const std::string &path) {
+    if (path.find('\0') != std::string::npos)
+        return {};
     std::wstring wide = wide_from_utf8(path);
     for (wchar_t &character : wide) {
         if (character == L'/')
@@ -92,34 +94,48 @@ Status create_directory_tree(const std::wstring &path) {
 }
 
 Status remove_directory_tree(const std::wstring &path) {
-    WIN32_FIND_DATAW data{};
-    const std::wstring pattern = path + L"\\*";
-    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            const std::wstring name = data.cFileName;
-            if (name == L"." || name == L"..")
-                continue;
-            const std::wstring child = path + L"\\" + name;
-            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-                    // Delete the junction/link itself, never its target.
-                    if (!RemoveDirectoryW(child.c_str()))
-                        return win32_error(ErrorCode::IoError, "RemoveDirectoryW(link)");
-                } else {
-                    const Status nested = remove_directory_tree(child);
-                    if (!nested.ok())
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND)
+            return Status{};
+        return win32_error(error, ErrorCode::IoError, "GetFileAttributesW");
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return make_error(ErrorCode::TypeMismatch, 0, "path is not a directory");
+    // A directory link itself can be removed by RemoveDirectoryW.
+    if (!(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        WIN32_FIND_DATAW data{};
+        struct DirectorySearch {
+            HANDLE handle;
+            ~DirectorySearch() {
+                if (handle != INVALID_HANDLE_VALUE)
+                    FindClose(handle);
+            }
+        } search{FindFirstFileW((path + L"\\*").c_str(), &data)};
+        if (search.handle != INVALID_HANDLE_VALUE) {
+            do {
+                const std::wstring name = data.cFileName;
+                if (name == L"." || name == L"..")
+                    continue;
+                const std::wstring child = path + L"\\" + name;
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (const Status nested = remove_directory_tree(child); !nested)
                         return nested;
-                }
-            } else {
-                if (!DeleteFileW(child.c_str())) {
+                } else if (!DeleteFileW(child.c_str())) {
                     const DWORD error = GetLastError();
                     if (error != ERROR_FILE_NOT_FOUND)
                         return win32_error(error, ErrorCode::IoError, "DeleteFileW");
                 }
-            }
-        } while (FindNextFileW(find, &data) != FALSE);
-        FindClose(find);
+            } while (FindNextFileW(search.handle, &data));
+            const DWORD error = GetLastError();
+            if (error != ERROR_NO_MORE_FILES)
+                return win32_error(error, ErrorCode::IoError, "FindNextFileW");
+        } else {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND)
+                return win32_error(error, ErrorCode::IoError, "FindFirstFileW");
+        }
     }
     if (!RemoveDirectoryW(path.c_str())) {
         const DWORD error = GetLastError();
@@ -136,10 +152,10 @@ Status remove_directory_tree(const std::wstring &path) {
 // ---------------------------------------------------------------------------
 class WindowsFileStream final : public IFileStream {
   public:
-    WindowsFileStream(const std::string &path, const OpenOptions &options) {
+    WindowsFileStream(const std::string &path, const OpenOptions &options) : mode_(options.mode) {
         const std::wstring wide_path = normalize_wide_path(path);
         if (wide_path.empty()) {
-            error_ = make_error(ErrorCode::InvalidArgument, 0, "file path is empty");
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid file path");
             return;
         }
 
@@ -159,7 +175,7 @@ class WindowsFileStream final : public IFileStream {
 
         DWORD creation = OPEN_EXISTING;
         if (options.truncate && options.mode != OpenMode::Read)
-            creation = CREATE_ALWAYS;
+            creation = options.create_if_missing ? CREATE_ALWAYS : TRUNCATE_EXISTING;
         else if (options.create_if_missing && options.mode != OpenMode::Read)
             creation = OPEN_ALWAYS;
 
@@ -179,8 +195,9 @@ class WindowsFileStream final : public IFileStream {
             break;
         }
 
-        const DWORD attributes = options.write_through ? FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH
-                                                       : FILE_ATTRIBUTE_NORMAL;
+        const DWORD attributes = options.write_through
+                                     ? FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH
+                                     : FILE_ATTRIBUTE_NORMAL;
         handle_ = CreateFileW(wide_path.c_str(), desired_access, sharing, nullptr, creation,
                               attributes, nullptr);
         if (handle_ == INVALID_HANDLE_VALUE) {
@@ -216,6 +233,12 @@ class WindowsFileStream final : public IFileStream {
     Result<std::size_t> read(void *buffer, std::size_t bytes) override {
         if (handle_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "file is not open");
+        if (bytes == 0)
+            return std::size_t{0};
+        if (buffer == nullptr)
+            return make_error(ErrorCode::InvalidArgument, 0, "null read buffer");
+        if (mode_ == OpenMode::Write || mode_ == OpenMode::Append)
+            return make_error(ErrorCode::AccessDenied, 0, "file is not readable");
         if (bytes > 0xFFFFFFFFu)
             return make_error(ErrorCode::InvalidArgument, 0, "read size exceeds 4 GiB");
         DWORD read = 0;
@@ -227,10 +250,21 @@ class WindowsFileStream final : public IFileStream {
     Result<std::size_t> write(const void *buffer, std::size_t bytes) override {
         if (handle_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "file is not open");
+        if (bytes == 0)
+            return std::size_t{0};
+        if (buffer == nullptr)
+            return make_error(ErrorCode::InvalidArgument, 0, "null write buffer");
+        if (mode_ == OpenMode::Read)
+            return make_error(ErrorCode::AccessDenied, 0, "file is not writable");
         if (bytes > 0xFFFFFFFFu)
             return make_error(ErrorCode::InvalidArgument, 0, "write size exceeds 4 GiB");
+        // Ask the kernel to select EOF for each append, even after a seek
+        // or another handle's write. The handle itself remains synchronous.
+        OVERLAPPED at_end{};
+        at_end.Offset = at_end.OffsetHigh = MAXDWORD;
         DWORD written = 0;
-        if (!WriteFile(handle_, buffer, static_cast<DWORD>(bytes), &written, nullptr))
+        if (!WriteFile(handle_, buffer, static_cast<DWORD>(bytes), &written,
+                       mode_ == OpenMode::Append ? &at_end : nullptr))
             return win32_error(ErrorCode::IoError, "WriteFile");
         return static_cast<std::size_t>(written);
     }
@@ -239,7 +273,7 @@ class WindowsFileStream final : public IFileStream {
         const auto *bytes_pointer = static_cast<const std::uint8_t *>(buffer);
         std::size_t remaining = bytes;
         while (remaining > 0) {
-            const auto result = write(bytes_pointer, remaining);
+            const auto result = write(bytes_pointer, std::min<std::size_t>(remaining, 1u << 30));
             if (!result.ok())
                 return result.error();
             if (result.value() == 0)
@@ -294,6 +328,8 @@ class WindowsFileStream final : public IFileStream {
     Status flush() override {
         if (handle_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "file is not open");
+        if (mode_ == OpenMode::Read)
+            return Status{};
         if (!FlushFileBuffers(handle_))
             return win32_error(ErrorCode::IoError, "FlushFileBuffers");
         return Status{};
@@ -302,12 +338,15 @@ class WindowsFileStream final : public IFileStream {
     Status truncate(std::uint64_t size) override {
         if (handle_ == nullptr)
             return make_error(ErrorCode::InvalidArgument, 0, "file is not open");
-        LARGE_INTEGER distance{};
-        distance.QuadPart = static_cast<LONGLONG>(size);
-        if (!SetFilePointerEx(handle_, distance, nullptr, FILE_BEGIN))
-            return win32_error(ErrorCode::IoError, "SetFilePointerEx(truncate)");
-        if (!SetEndOfFile(handle_))
-            return win32_error(ErrorCode::IoError, "SetEndOfFile");
+        if (mode_ == OpenMode::Read)
+            return make_error(ErrorCode::AccessDenied, 0, "file is not writable");
+        if (size > INT64_MAX)
+            return make_error(ErrorCode::InvalidArgument, 0, "file size out of range");
+        // Match ftruncate: changing EOF leaves the current position intact.
+        FILE_END_OF_FILE_INFO end{};
+        end.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
+        if (!SetFileInformationByHandle(handle_, FileEndOfFileInfo, &end, sizeof(end)))
+            return win32_error(ErrorCode::IoError, "SetFileInformationByHandle(truncate)");
         return Status{};
     }
 
@@ -316,6 +355,7 @@ class WindowsFileStream final : public IFileStream {
     }
 
   private:
+    OpenMode mode_;
     HANDLE handle_{nullptr};
     SystemError error_;
 };
@@ -328,7 +368,7 @@ class WindowsDirectoryIterator final : public IDirectoryIterator {
     explicit WindowsDirectoryIterator(const std::string &path) : base_(path) {
         const std::wstring wide = normalize_wide_path(path);
         if (wide.empty()) {
-            error_ = make_error(ErrorCode::InvalidArgument, 0, "directory path is empty");
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid directory path");
             return;
         }
         std::wstring pattern = wide;
@@ -349,6 +389,7 @@ class WindowsDirectoryIterator final : public IDirectoryIterator {
     }
 
     bool next(FileInfo &entry, SystemError &error) override {
+        error = {};
         if (find_ == INVALID_HANDLE_VALUE) {
             error = error_;
             return false;
@@ -383,16 +424,17 @@ class WindowsDirectoryIterator final : public IDirectoryIterator {
 // ---------------------------------------------------------------------------
 class WindowsFileWatcher final : public IFileWatcher {
   public:
-    WindowsFileWatcher(const std::string &path, bool recursive) : base_(path), recursive_(recursive) {
+    WindowsFileWatcher(const std::string &path, bool recursive)
+        : base_(path), recursive_(recursive) {
         const std::wstring wide = normalize_wide_path(path);
         if (wide.empty()) {
-            error_ = make_error(ErrorCode::InvalidArgument, 0, "watch path is empty");
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid watch path");
             return;
         }
-        directory_ = CreateFileW(wide.c_str(), FILE_LIST_DIRECTORY,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-                                 nullptr);
+        directory_ =
+            CreateFileW(wide.c_str(), FILE_LIST_DIRECTORY,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
         if (directory_ == INVALID_HANDLE_VALUE) {
             directory_ = nullptr;
             error_ = win32_error(ErrorCode::IoError, "CreateFileW(watch)");
@@ -459,10 +501,9 @@ class WindowsFileWatcher final : public IFileWatcher {
                                   FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
         for (;;) {
             DWORD returned = 0;
-            const BOOL issued =
-                ReadDirectoryChangesW(directory_, buffer.data(), static_cast<DWORD>(buffer.size()),
-                                      recursive_ ? TRUE : FALSE, kFilter, &returned, &overlapped,
-                                      nullptr);
+            const BOOL issued = ReadDirectoryChangesW(
+                directory_, buffer.data(), static_cast<DWORD>(buffer.size()),
+                recursive_ ? TRUE : FALSE, kFilter, &returned, &overlapped, nullptr);
             if (!issued && GetLastError() != ERROR_IO_PENDING)
                 break;
 
@@ -471,12 +512,13 @@ class WindowsFileWatcher final : public IFileWatcher {
             // synchronous completion signals it immediately.
             HANDLE handles[2] = {overlapped.hEvent, stop_event_};
             const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-            if (wait == WAIT_OBJECT_0 + 1) {
+            if (wait != WAIT_OBJECT_0) {
                 (void)CancelIoEx(directory_, &overlapped);
+                // Cancellation may return while the kernel still owns both
+                // the OVERLAPPED and the notification buffer.
+                (void)GetOverlappedResult(directory_, &overlapped, &returned, TRUE);
                 break;
             }
-            if (wait != WAIT_OBJECT_0)
-                break;
             if (!GetOverlappedResult(directory_, &overlapped, &returned, FALSE)) {
                 const DWORD error = GetLastError();
                 if (error == ERROR_OPERATION_ABORTED)
@@ -625,7 +667,7 @@ WindowsSystem::enumerate_directory(const std::string &path) {
 Result<FileInfo> WindowsSystem::stat(const std::string &path) {
     const std::wstring wide = normalize_wide_path(path);
     if (wide.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid path");
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &data))
         return win32_error(ErrorCode::IoError, "GetFileAttributesExW");
@@ -642,7 +684,7 @@ bool WindowsSystem::exists(const std::string &path) {
 Status WindowsSystem::create_directory(const std::string &path, bool recursive) {
     const std::wstring wide = normalize_wide_path(path);
     if (wide.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "directory path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid directory path");
     if (recursive)
         return create_directory_tree(wide);
     if (CreateDirectoryW(wide.c_str(), nullptr))
@@ -656,7 +698,7 @@ Status WindowsSystem::create_directory(const std::string &path, bool recursive) 
 Status WindowsSystem::remove_file(const std::string &path) {
     const std::wstring wide = normalize_wide_path(path);
     if (wide.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "file path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid file path");
     if (!DeleteFileW(wide.c_str())) {
         const DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND)
@@ -670,7 +712,7 @@ Status WindowsSystem::remove_file(const std::string &path) {
 Status WindowsSystem::remove_directory(const std::string &path, bool recursive) {
     const std::wstring wide = normalize_wide_path(path);
     if (wide.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "directory path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid directory path");
     if (recursive)
         return remove_directory_tree(wide);
     if (!RemoveDirectoryW(wide.c_str())) {
@@ -687,7 +729,7 @@ Status WindowsSystem::rename(const std::string &from, const std::string &to) {
     const std::wstring wide_from = normalize_wide_path(from);
     const std::wstring wide_to = normalize_wide_path(to);
     if (wide_from.empty() || wide_to.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "rename path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid rename path");
     if (!MoveFileExW(wide_from.c_str(), wide_to.c_str(), MOVEFILE_REPLACE_EXISTING))
         return win32_error(ErrorCode::IoError, "MoveFileExW");
     return Status{};
@@ -697,7 +739,7 @@ Status WindowsSystem::copy_file(const std::string &from, const std::string &to, 
     const std::wstring wide_from = normalize_wide_path(from);
     const std::wstring wide_to = normalize_wide_path(to);
     if (wide_from.empty() || wide_to.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "copy path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid copy path");
     if (!CopyFileW(wide_from.c_str(), wide_to.c_str(), overwrite ? FALSE : TRUE)) {
         const DWORD error = GetLastError();
         if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
@@ -725,7 +767,7 @@ std::string WindowsSystem::current_directory() const {
 Status WindowsSystem::set_current_directory(const std::string &path) {
     const std::wstring wide = normalize_wide_path(path);
     if (wide.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "directory path is empty");
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid directory path");
     if (!SetCurrentDirectoryW(wide.c_str()))
         return win32_error(ErrorCode::IoError, "SetCurrentDirectoryW");
     return Status{};
@@ -782,8 +824,8 @@ Result<std::string> WindowsSystem::create_temp_file(const std::string &prefix) {
     return make_error(ErrorCode::IoError, 0, "could not create a temporary file");
 }
 
-Result<std::unique_ptr<IFileWatcher>>
-WindowsSystem::watch_directory(const std::string &path, bool recursive) {
+Result<std::unique_ptr<IFileWatcher>> WindowsSystem::watch_directory(const std::string &path,
+                                                                     bool recursive) {
     return make_windows_file_watcher(path, recursive);
 }
 

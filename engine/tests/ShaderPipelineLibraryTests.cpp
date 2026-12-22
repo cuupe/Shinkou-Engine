@@ -28,6 +28,19 @@ ShaderPipelineCompileRequest request_for(const std::filesystem::path& root) {
 }
 
 int main() {
+    // Null reflection uses the unpreprocessed source shared with Vulkan.
+    ShaderDesc attributed;
+    attributed.source = "#define SLOT(n) [[vk::binding(n,0)]]\n"
+                        "SLOT(2) cbuffer Scene : register(b2) { float4 value; };\n"
+                        "[[vk::binding(4,0)]] Texture2D Images[3] : register(t4);";
+    const auto reflected = create_shader_compiler()->compile(attributed, BackendApi::Null);
+    assert(reflected.valid && reflected.bindings.size() == 2);
+    assert(reflected.bindings[0].name == "Scene" && reflected.bindings[0].count == 1);
+    assert(reflected.bindings[1].name == "Images" && reflected.bindings[1].count == 3);
+    attributed.name = "independent_async_lifetime";
+    auto compilation = create_shader_compiler()->compile_async(attributed, BackendApi::Null);
+    const auto asyncResult = compilation.get();
+    assert(asyncResult.valid && asyncResult.bindings.size() == 2);
     const auto directory = std::filesystem::temp_directory_path() / "shinkou_shader_pipeline_library_test";
     std::error_code error;
     std::filesystem::remove_all(directory, error);

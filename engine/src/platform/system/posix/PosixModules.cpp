@@ -55,8 +55,8 @@ int collect_module(dl_phdr_info *info, std::size_t, void *data) {
     for (int index = 0; index < info->dlpi_phnum; ++index) {
         const auto &header = info->dlpi_phdr[index];
         if (header.p_type == PT_LOAD)
-            size = std::max<std::size_t>(
-                size, static_cast<std::size_t>(header.p_vaddr + header.p_memsz));
+            size = std::max<std::size_t>(size,
+                                         static_cast<std::size_t>(header.p_vaddr + header.p_memsz));
     }
     module.size = size;
     modules->push_back(std::move(module));

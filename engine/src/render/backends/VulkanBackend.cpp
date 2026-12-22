@@ -1,8 +1,12 @@
 #if defined(SHINKOU_WITH_VULKAN)
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 #include <windows.h>
+#elif defined(SHINKOU_WITH_INPUT)
+#include "shinkou_input/ShinkouInputApi.h"
 #endif
 #include <vulkan/vulkan.h>
+#include "VulkanQueries.h"
+#include "VulkanLighting.h"
 #if defined(SHINKOU_WITH_IMGUI)
 #include <backends/imgui_impl_vulkan.h>
 #include <imgui.h>
@@ -11,12 +15,13 @@
 #include "BackendCommon.h"
 #include "EditorGpuCapture.h"
 #include "NativeTextureCache.h"
+#include "DlssRuntime.h"
 #include <cstdio>
 
 #if defined(SHINKOU_WITH_VULKAN)
 namespace shinkou::render {
 namespace {
-class VulkanBackend final : public IRenderBackend {
+class VulkanBackend final : public IRenderBackend, public VulkanRayTarget {
     using DebugUtilsMessengerCallback = VkBool32(VKAPI_PTR *)(
         VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
         const VkDebugUtilsMessengerCallbackDataEXT *, void *);
@@ -77,7 +82,6 @@ class VulkanBackend final : public IRenderBackend {
         bool concurrentSharing{false};
         RenderQueue ownerQueue{RenderQueue::Graphics};
         std::uint32_t ownerBatch{UINT32_MAX};
-        ~ResourceRecord() = default;
     };
     struct BufferState {
         ResourceUsage usage{ResourceUsage::Unknown};
@@ -100,6 +104,7 @@ class VulkanBackend final : public IRenderBackend {
     VkFence imguiPlatformFence_{VK_NULL_HANDLE};
     bool uiCaptureWritten_{false};
     bool swapchainReadbackSupported_{false};
+    bool requestHDR_{false};
 #if defined(SHINKOU_WITH_IMGUI)
     void (*imguiRenderWindow_)(ImGuiViewport *, void *){nullptr};
 #endif
@@ -132,6 +137,7 @@ class VulkanBackend final : public IRenderBackend {
     VkSampler defaultSampler_{VK_NULL_HANDLE};
     std::vector<ResourceHandle> imguiTextures_;
     VkFormat swapchainFormat_{VK_FORMAT_UNDEFINED};
+    VkFormat depthStencilFormat_{VK_FORMAT_D24_UNORM_S8_UINT};
     VkExtent2D swapchainExtent_{};
     std::vector<bool> swapchainInitialized_;
     std::vector<VkImage> swapchainImages_;
@@ -150,7 +156,11 @@ class VulkanBackend final : public IRenderBackend {
     std::uint32_t currentBatchIndex_{0};
     bool swapchainPrepared_{false};
     bool currentBatchWaitsForAcquire_{false};
-    std::vector<VkCommandBuffer> transientBatchCommands_;
+    struct BatchCommands {
+        std::vector<VkCommandBuffer> buffers;
+        std::size_t used{};
+    };
+    std::unordered_map<VkCommandPool, BatchCommands> batchCommands_;
     VkCommandBuffer pendingCommandBuffer_{VK_NULL_HANDLE};
     VkQueue pendingQueue_{VK_NULL_HANDLE};
     VkCommandPool pendingCommandPool_{VK_NULL_HANDLE};
@@ -165,10 +175,12 @@ class VulkanBackend final : public IRenderBackend {
     VkSemaphore renderFinished_{VK_NULL_HANDLE};
     VkFence frameFence_{VK_NULL_HANDLE};
     VkPhysicalDeviceFeatures fixedFunctionFeatures_{};
+    std::uint32_t maxIndirectDrawCount_{1};
+    float maxAnisotropy_{1};
     VkQueryPool timestampPool_{VK_NULL_HANDLE};
     std::uint32_t timestampCursor_{0};
     std::uint32_t submittedTimestampCount_{0};
-    bool timestampPoolResetThisFrame_{false};
+    std::uint32_t timestampEnd_{0};
     float timestampPeriod_{0.0f};
     std::uint32_t imageIndex_{0};
     bool frameActive_{false};
@@ -214,7 +226,6 @@ class VulkanBackend final : public IRenderBackend {
     RenderStats stats_{};
     std::string lastError_;
     bool descriptorIndexingEnabled_{false};
-    std::unordered_map<std::uint32_t, std::string> debugNames_;
     std::unordered_map<std::uint32_t, BindlessTableRecord> bindlessTables_;
     std::vector<BindlessTableRecord> retiredBindlessTables_;
     std::uint32_t nextBindlessTable_{1};
@@ -479,7 +490,8 @@ class VulkanBackend final : public IRenderBackend {
     static VkImageAspectFlags image_aspect_mask(const ResourceRecord &resource) noexcept {
         if (!resource.depthStencil)
             return VK_IMAGE_ASPECT_COLOR_BIT;
-        return resource.format == VK_FORMAT_D24_UNORM_S8_UINT
+        return resource.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                       resource.format == VK_FORMAT_D32_SFLOAT_S8_UINT
                    ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
                    : VK_IMAGE_ASPECT_DEPTH_BIT;
     }
@@ -535,57 +547,80 @@ class VulkanBackend final : public IRenderBackend {
         ++stats_.barriers;
         return true;
     }
-    bool finalize_pending_queue_batch() {
-        if (pendingCommandBuffer_ == VK_NULL_HANDLE)
-            return true;
-        const auto command = pendingCommandBuffer_;
-        const auto queue = pendingQueue_;
-        const auto batchIndex = pendingBatchIndex_;
-        if (vkEndCommandBuffer(command) != VK_SUCCESS) {
-            lastError_ = "Vulkan pending queue command buffer finalization failed";
-            capabilities_.deviceState = RenderDeviceState::NeedsResize;
-            pendingCommandBuffer_ = VK_NULL_HANDLE;
-            pendingQueue_ = VK_NULL_HANDLE;
+    bool submit_batch(VkCommandBuffer command, VkQueue queue, std::uint32_t batchIndex,
+                      const std::vector<std::uint32_t> &dependencies, bool waitForAcquire,
+                      std::uint64_t uploadValue, bool lastBatch, bool willPresent) {
+        const auto fail = [&](const char *message) {
+            lastError_ = message;
+            // Recorded resource states may not match the device after a failed
+            // submit. Never retry the same command buffer, fence or WSI signal.
+            capabilities_.deviceState = RenderDeviceState::Lost;
             return false;
-        }
+        };
+        if (!command || !queue || frameFenceSubmitted_ ||
+            batchIndex < batchSignals_.size() || batchIndex == UINT32_MAX)
+            return fail("Vulkan batch submission order is invalid");
+        if (vkEndCommandBuffer(command) != VK_SUCCESS)
+            return fail("Vulkan batch command buffer finalization failed");
+
         std::vector<VkSemaphore> waits;
         std::vector<VkPipelineStageFlags> stages;
-        if (pendingBatchWaitsForAcquire_ && imageAvailable_ != VK_NULL_HANDLE) {
-            waits.push_back(imageAvailable_);
-            stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        }
-        for (const auto waitBatch : pendingWaitBatches_) {
-            if (waitBatch >= batchSignals_.size() || batchSignals_[waitBatch] == VK_NULL_HANDLE) {
-                lastError_ = "Vulkan pending queue batch wait references an unsignaled batch";
-                capabilities_.deviceState = RenderDeviceState::NeedsResize;
-                pendingCommandBuffer_ = VK_NULL_HANDLE;
-                pendingQueue_ = VK_NULL_HANDLE;
-                return false;
+        std::vector<std::uint64_t> waitValues;
+        const auto wait = [&](VkSemaphore semaphore, VkPipelineStageFlags stage,
+                              std::uint64_t value) {
+            waits.push_back(semaphore);
+            stages.push_back(stage);
+            if (timelineSemaphoreSupported_)
+                waitValues.push_back(value);
+        };
+        if (waitForAcquire)
+            wait(imageAvailable_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
+        if (timelineSemaphoreSupported_) {
+            // Every producer has its own timeline. Any number of consumers
+            // can wait for value 1, regardless of completion order on other queues.
+            for (const auto producer : dependencies) {
+                if (producer >= batchSignals_.size() || !batchSignals_[producer])
+                    return fail("Vulkan queue batch wait references an unsignaled batch");
+                wait(batchSignals_[producer], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 1);
             }
-            waits.push_back(batchSignals_[waitBatch]);
-            stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            if (uploadValue)
+                wait(uploadTimeline_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, uploadValue);
+        } else if (!batchSignals_.empty()) {
+            // Binary semaphores have one consumer. A chain preserves every
+            // earlier dependency even on devices without timeline support.
+            wait(batchSignals_.back(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0);
         }
-        const bool hasUploadWait =
-            pendingBatchUploadWaitValue_ != 0 && uploadTimeline_ != VK_NULL_HANDLE;
-        if (hasUploadWait) {
-            waits.push_back(uploadTimeline_);
-            stages.push_back(pendingQueueKind_ == RenderQueue::Copy
-                                 ? VK_PIPELINE_STAGE_TRANSFER_BIT
-                                 : (pendingQueueKind_ == RenderQueue::Compute
-                                        ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
-        }
+
+        VkFence fence = frameFence_;
         VkSemaphore signal = VK_NULL_HANDLE;
-        VkSemaphoreCreateInfo semaphoreInfo{};
-        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        if (vkCreateSemaphore(device_, &semaphoreInfo, nullptr, &signal) != VK_SUCCESS) {
-            lastError_ = "Vulkan pending queue signal semaphore creation failed";
-            pendingCommandBuffer_ = VK_NULL_HANDLE;
-            pendingQueue_ = VK_NULL_HANDLE;
-            return false;
+        std::array<VkSemaphore, 2> signals{};
+        std::array<std::uint64_t, 2> signalValues{};
+        std::uint32_t signalCount = 0;
+        if (!lastBatch) {
+            batchSignals_.resize(static_cast<std::size_t>(batchIndex) + 1, VK_NULL_HANDLE);
+            VkSemaphoreTypeCreateInfo type{};
+            type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            if (timelineSemaphoreSupported_)
+                info.pNext = &type;
+            if (vkCreateSemaphore(device_, &info, nullptr, &signal) != VK_SUCCESS)
+                return fail("Vulkan batch semaphore creation failed");
+            VkFenceCreateInfo fenceInfo{};
+            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            if (vkCreateFence(device_, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+                vkDestroySemaphore(device_, signal, nullptr);
+                return fail("Vulkan batch fence creation failed");
+            }
+            signalValues[signalCount] = timelineSemaphoreSupported_ ? 1 : 0;
+            signals[signalCount++] = signal;
+        } else if (vkResetFences(device_, 1, &frameFence_) != VK_SUCCESS) {
+            return fail("Vulkan frame fence reset failed");
         }
-        if (batchSignals_.size() <= batchIndex)
-            batchSignals_.resize(batchIndex + 1, VK_NULL_HANDLE);
+        if (willPresent)
+            signals[signalCount++] = presentSemaphores_[imageIndex_];
+
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.waitSemaphoreCount = static_cast<std::uint32_t>(waits.size());
@@ -593,47 +628,52 @@ class VulkanBackend final : public IRenderBackend {
         submit.pWaitDstStageMask = stages.data();
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &command;
-        submit.signalSemaphoreCount = 1;
-        submit.pSignalSemaphores = &signal;
-        VkTimelineSemaphoreSubmitInfo timelineWait{};
-        std::vector<std::uint64_t> waitValues;
-        const std::uint64_t binarySignalValue = 0;
-        if (hasUploadWait) {
-            waitValues.assign(waits.size(), 0);
-            waitValues.back() = pendingBatchUploadWaitValue_;
-            timelineWait.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-            timelineWait.waitSemaphoreValueCount = static_cast<std::uint32_t>(waitValues.size());
-            timelineWait.pWaitSemaphoreValues = waitValues.data();
-            timelineWait.signalSemaphoreValueCount = 1;
-            timelineWait.pSignalSemaphoreValues = &binarySignalValue;
-            submit.pNext = &timelineWait;
+        submit.signalSemaphoreCount = signalCount;
+        submit.pSignalSemaphores = signals.data();
+        VkTimelineSemaphoreSubmitInfo timeline{};
+        if (timelineSemaphoreSupported_ && (!lastBatch || !dependencies.empty() || uploadValue)) {
+            // Binary acquisition and presentation semaphores occupy zero-valued
+            // slots in the same arrays as timeline waits and signals.
+            timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+            timeline.waitSemaphoreValueCount = submit.waitSemaphoreCount;
+            timeline.pWaitSemaphoreValues = waitValues.data();
+            timeline.signalSemaphoreValueCount = signalCount;
+            timeline.pSignalSemaphoreValues = signalValues.data();
+            submit.pNext = &timeline;
         }
-        VkFence fence = VK_NULL_HANDLE;
-        VkFenceCreateInfo fenceInfo{};
-        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        if (vkCreateFence(device_, &fenceInfo, nullptr, &fence) != VK_SUCCESS ||
-            vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) {
-            lastError_ = "Vulkan pending queue submission failed";
-            capabilities_.deviceState = RenderDeviceState::Lost;
-            if (fence != VK_NULL_HANDLE)
+        if (vkQueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) {
+            if (!lastBatch) {
                 vkDestroyFence(device_, fence, nullptr);
-            vkDestroySemaphore(device_, signal, nullptr);
-            pendingCommandBuffer_ = VK_NULL_HANDLE;
-            pendingQueue_ = VK_NULL_HANDLE;
-            return false;
+                vkDestroySemaphore(device_, signal, nullptr);
+            }
+            return fail("Vulkan queue submission failed");
         }
-        batchSignals_[batchIndex] = signal;
-        batchFences_.push_back(fence);
+        if (lastBatch) {
+            frameFenceSubmitted_ = true;
+            pendingUploadWaitValue_ = 0;
+            submittedTimestampCount_ = timestampCursor_;
+        } else {
+            // Publish handles only after the submission that owns them succeeds.
+            batchSignals_[batchIndex] = signal;
+            batchFences_.push_back(fence);
+        }
         ++stats_.queueSubmissions;
-        if (hasUploadWait)
-            pendingBatchUploadWaitValue_ = 0;
+        return true;
+    }
+    bool finalize_pending_queue_batch(bool lastBatch = false) {
+        if (pendingCommandBuffer_ == VK_NULL_HANDLE)
+            return true;
+        const bool submitted = submit_batch(pendingCommandBuffer_, pendingQueue_, pendingBatchIndex_,
+                                            pendingWaitBatches_, pendingBatchWaitsForAcquire_,
+                                            pendingBatchUploadWaitValue_, lastBatch, false);
+        pendingBatchUploadWaitValue_ = 0;
         pendingCommandBuffer_ = VK_NULL_HANDLE;
         pendingQueue_ = VK_NULL_HANDLE;
         pendingCommandPool_ = VK_NULL_HANDLE;
         pendingBatchIndex_ = UINT32_MAX;
         pendingWaitBatches_.clear();
         pendingBatchWaitsForAcquire_ = false;
-        return true;
+        return submitted;
     }
     bool record_ownership_transfer(ResourceHandle handle, ResourceRecord &resource,
                                    ResourceUsage before, ResourceUsage after) {
@@ -808,6 +848,10 @@ class VulkanBackend final : public IRenderBackend {
         if (device_ != VK_NULL_HANDLE)
             vkDeviceWaitIdle(device_);
         release_completed_uploads(true);
+        rayCopies_.clear();
+        for (auto &weak : rayLighting_)
+            if (auto lighting=weak.lock()) lighting->detach();
+        rayQueries_.reset();
         save_pipeline_cache();
         while (!resources_.empty())
             destroy_resource(
@@ -903,12 +947,113 @@ class VulkanBackend final : public IRenderBackend {
             vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         if (debugMessenger_ != VK_NULL_HANDLE)
             destroy_debug_messenger(instance_, debugMessenger_);
-        if (device_ != VK_NULL_HANDLE)
-            vkDestroyDevice(device_, nullptr);
         if (surface_ != VK_NULL_HANDLE)
             vkDestroySurfaceKHR(instance_, surface_, nullptr);
-        if (instance_ != VK_NULL_HANDLE)
-            vkDestroyInstance(instance_, nullptr);
+        dlss_.shutdown([device = device_, instance = instance_] {
+            if (device != VK_NULL_HANDLE)
+                vkDestroyDevice(device, nullptr);
+            if (instance != VK_NULL_HANDLE)
+                vkDestroyInstance(instance, nullptr);
+        });
+    }
+
+  private:
+    DlssRuntime dlss_;
+    std::unique_ptr<VulkanQueries> rayQueries_;
+    std::vector<std::weak_ptr<VulkanLighting>> rayLighting_;
+    std::vector<std::shared_ptr<void>> rayCopies_;
+    std::shared_ptr<DxrLighting> create_ray_lighting() override {
+        if (!rayQueries_ || frameActive_ || !graphicsQueue_)
+            throw std::runtime_error("Vulkan lighting requires enabled ray queries outside a frame");
+        auto lighting=std::make_shared<VulkanLighting>(*this,device_,physicalDevice_,
+                                                       graphicsFamily_,graphicsQueue_);
+        rayLighting_.erase(std::remove_if(rayLighting_.begin(),rayLighting_.end(),
+            [](const auto &weak){return weak.expired();}),rayLighting_.end());
+        rayLighting_.push_back(lighting);
+        return lighting;
+    }
+    void copy_ray_buffer(VkBuffer buffer, std::shared_ptr<void> keepAlive,
+                         ResourceHandle target, unsigned width, unsigned height,
+                         unsigned rowPixels) override {
+        const auto it=resources_.find(target.id);
+        if (!frameActive_ || !activeCommandBuffer_ || activeQueue_!=graphicsQueue_ ||
+            !buffer || target.kind!=ResourceKind::Texture2D || it==resources_.end())
+            throw std::runtime_error("Vulkan ray transfer requires the graphics queue");
+        const auto &dst=it->second;
+        const auto usage=imageUsages_.find(dst.image);
+        if (!dst.image || dst.width!=width || dst.height!=height ||
+            dst.format!=VK_FORMAT_R16G16B16A16_SFLOAT || dst.samples!=VK_SAMPLE_COUNT_1_BIT ||
+            dst.layers!=1 || dst.mipLevels!=1 || usage==imageUsages_.end() ||
+            usage->second!=ResourceUsage::CopyDestination)
+            throw std::runtime_error("Invalid Vulkan ray transfer target or layout");
+        if (renderPassActive_) {
+            vkCmdEndRenderPass(activeCommandBuffer_);
+            renderPassActive_=false;
+            activeRenderPass_=VK_NULL_HANDLE;
+        }
+        rayCopies_.push_back(std::move(keepAlive));
+        VkBufferImageCopy copy{};
+        copy.bufferRowLength=rowPixels;
+        copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        copy.imageExtent={width,height,1};
+        vkCmdCopyBufferToImage(activeCommandBuffer_,buffer,dst.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
+    }
+    bool trace_rays(const RayScene &scene, const std::vector<TraceRay> &rays,
+                    std::vector<RayHit> &hits, std::string &error) override {
+        if (!rayQueries_ || frameActive_) {
+            error = "Vulkan ray queries require an enabled device outside a frame";
+            return false;
+        }
+        try {
+            rayQueries_->trace(graphicsQueue_, scene, rays, hits);
+            return true;
+        } catch (const std::exception &e) {
+            error = e.what();
+            capabilities_.hardware.rayDiagnostic = error;
+            rayQueries_.reset();
+            capabilities_.supportsRayTracing = false;
+            capabilities_.hardware.rayApi = RayTracingApi::None;
+            return false;
+        }
+    }
+    static bool ray_shader_available() {
+#ifdef SHINKOU_RAY_SPIRV
+        return true;
+#else
+        return false;
+#endif
+    }
+
+  public:
+    bool dlss_resolution(DlssMode mode, unsigned width, unsigned height, unsigned &w,
+                         unsigned &h) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        wait_idle();
+        return dlss_.resolution(mode, width, height, w, h);
+    }
+    bool evaluate_dlss(const DlssFrame &frame) override {
+        if (!capabilities_.supportsDlss)
+            return false;
+        if (renderPassActive_) {
+            vkCmdEndRenderPass(recording_command());
+            renderPassActive_ = false;
+            activeRenderPass_ = VK_NULL_HANDLE;
+        }
+        boundPipeline_ = nullptr;
+        const bool success = dlss_.evaluate(frame, recording_command(), [&](ResourceHandle handle) {
+            const auto &record = resources_.at(handle.id);
+            return ngx::Image{
+                reinterpret_cast<void *>(record.image),
+                reinterpret_cast<void *>(record.sampledView ? record.sampledView : record.view),
+                static_cast<unsigned>(record.format)};
+        });
+        if (!success)
+            capabilities_.supportsDlss = false;
+        else
+            ++stats_.dispatchCalls;
+        return success;
     }
     RenderCapabilities capabilities() const noexcept override {
         return capabilities_;
@@ -1061,7 +1206,13 @@ class VulkanBackend final : public IRenderBackend {
         app.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
         app.pEngineName = "ShinkouEngine";
         app.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-        app.apiVersion = VK_API_VERSION_1_1;
+        std::uint32_t loaderVersion = VK_API_VERSION_1_0;
+        if (auto query = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion")))
+            query(&loaderVersion);
+        app.apiVersion = config.enableRayTracing && loaderVersion >= VK_API_VERSION_1_2
+                             ? VK_API_VERSION_1_2
+                             : VK_API_VERSION_1_1;
         VkInstanceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         createInfo.pApplicationInfo = &app;
@@ -1071,6 +1222,17 @@ class VulkanBackend final : public IRenderBackend {
             instanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
             instanceExtensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
         }
+#elif defined(SHINKOU_WITH_INPUT)
+        if (config.nativeWindow) {
+            std::uint32_t count = 0;
+            const auto extensions = shinkou_vulkan_extensions(&count);
+            if (!extensions || !count)
+                return false;
+            instanceExtensions.assign(extensions, extensions + count);
+        }
+#else
+        if (config.nativeWindow)
+            return false;
 #endif
         std::uint32_t instanceExtensionCount = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &instanceExtensionCount, nullptr);
@@ -1083,6 +1245,16 @@ class VulkanBackend final : public IRenderBackend {
                                    return std::strcmp(extension.extensionName, name) == 0;
                                });
         };
+#ifdef VK_KHR_portability_enumeration
+        if (hasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+            instanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+            createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        }
+#endif
+        requestHDR_ = config.requestHDR && config.nativeWindow &&
+                      hasInstanceExtension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        if (requestHDR_)
+            instanceExtensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         std::uint32_t layerCount = 0;
         vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
         std::vector<VkLayerProperties> layers(layerCount);
@@ -1095,6 +1267,10 @@ class VulkanBackend final : public IRenderBackend {
                              hasInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         if (validationEnabled_)
             instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        bool dlssExtensions = config.enableDlss &&
+                              (config.adapter.vendor == GpuVendor::Any ||
+                               config.adapter.vendor == GpuVendor::Nvidia) &&
+                              dlss_.extensions(instanceExtensions, hasInstanceExtension);
         createInfo.enabledExtensionCount = static_cast<std::uint32_t>(instanceExtensions.size());
         createInfo.ppEnabledExtensionNames = instanceExtensions.data();
         const char *validationLayer = "VK_LAYER_KHRONOS_validation";
@@ -1129,6 +1305,10 @@ class VulkanBackend final : public IRenderBackend {
             if (vkCreateWin32SurfaceKHR(instance_, &surfaceInfo, nullptr, &surface_) != VK_SUCCESS)
                 return false;
         }
+#elif defined(SHINKOU_WITH_INPUT)
+        if (config.nativeWindow &&
+            !shinkou_vulkan_surface(config.nativeWindow, instance_, &surface_))
+            return false;
 #endif
 
         std::uint32_t count = 0;
@@ -1142,10 +1322,22 @@ class VulkanBackend final : public IRenderBackend {
         std::uint32_t bestPresentFamily = 0;
         std::uint32_t bestComputeFamily = UINT32_MAX;
         std::uint32_t bestCopyFamily = UINT32_MAX;
+        bool graphicsSupportsCompute = false;
         std::int64_t bestScore = std::numeric_limits<std::int64_t>::min();
         for (const auto device : devices) {
             VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(device, &properties);
+            VkPhysicalDeviceIDProperties id{};
+            id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+            VkPhysicalDeviceProperties2 info{};
+            info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            info.pNext = &id;
+            vkGetPhysicalDeviceProperties2(device, &info);
+            properties = info.properties;
+            std::uint64_t luid{};
+            if (id.deviceLUIDValid)
+                std::memcpy(&luid, id.deviceLUID, sizeof(luid));
+            if (!config.adapter.matches(properties.vendorID, properties.deviceID, luid))
+                continue;
             std::uint32_t familyCount = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, nullptr);
             std::vector<VkQueueFamilyProperties> families(familyCount);
@@ -1155,8 +1347,12 @@ class VulkanBackend final : public IRenderBackend {
             std::uint32_t dedicatedComputeFamily = UINT32_MAX;
             std::uint32_t dedicatedCopyFamily = UINT32_MAX;
             for (std::uint32_t i = 0; i < familyCount; ++i) {
-                if (graphicsFamily == UINT32_MAX &&
-                    (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+                // Prefer a graphics family which can also serve the compute
+                // queue when the device has no dedicated compute family.
+                if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                    (graphicsFamily == UINT32_MAX ||
+                     (!(families[graphicsFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+                      (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))))
                     graphicsFamily = i;
                 if (dedicatedComputeFamily == UINT32_MAX &&
                     (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
@@ -1199,15 +1395,41 @@ class VulkanBackend final : public IRenderBackend {
             if (score > bestScore) {
                 bestScore = score;
                 bestDevice = device;
+                auto &gpu = capabilities_.hardware.adapter;
+                gpu = {properties.deviceName,
+                       properties.vendorID,
+                       properties.deviceID,
+                       luid,
+                       properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? localMemory
+                                                                                     : 0,
+                       0,
+                       properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU};
+#if defined(SHINKOU_PLATFORM_WINDOWS)
+                if (luid)
+                    for (const auto &dx : enumerate_windows_adapters())
+                        if (dx.luid == luid)
+                            gpu = dx;
+#endif
                 bestGraphicsFamily = graphicsFamily;
+                graphicsSupportsCompute =
+                    (families[graphicsFamily].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
                 bestPresentFamily = presentFamily;
                 bestComputeFamily = dedicatedComputeFamily;
                 bestCopyFamily = dedicatedCopyFamily;
             }
         }
-        if (bestDevice == VK_NULL_HANDLE)
+        if (bestDevice == VK_NULL_HANDLE) {
+            lastError_="no matching Vulkan adapter with graphics and presentation support";
             return false;
+        }
         physicalDevice_ = bestDevice;
+        // D24S8 is optional on Vulkan, including some portability devices.
+        VkFormatProperties depthProps{};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice_, depthStencilFormat_, &depthProps);
+        constexpr auto depthFeatures =
+            VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if ((depthProps.optimalTilingFeatures & depthFeatures) != depthFeatures)
+            depthStencilFormat_ = VK_FORMAT_D32_SFLOAT_S8_UINT;
         graphicsFamily_ = bestGraphicsFamily;
         presentFamily_ = bestPresentFamily;
         computeFamily_ = bestComputeFamily;
@@ -1249,6 +1471,22 @@ class VulkanBackend final : public IRenderBackend {
                                    return std::strcmp(extension.extensionName, name) == 0;
                                });
         };
+        auto &hw = capabilities_.hardware;
+        const auto sampleMask = [&](VkFormat fmt, VkImageUsageFlags usage) {
+            VkImageFormatProperties properties{};
+            return vkGetPhysicalDeviceImageFormatProperties(
+                       physicalDevice_, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                       usage | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &properties) == VK_SUCCESS
+                       ? unsigned(properties.sampleCounts) & 15u
+                       : 0u;
+        };
+        query_sample_masks(hw, [&](std::string_view format, bool depth) {
+            return sampleMask(format_of(format), depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                                       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                             VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        });
+        dlssExtensions = dlssExtensions && hw.adapter.vendor() == GpuVendor::Nvidia;
         const bool descriptorExtension = hasExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
         VkPhysicalDeviceFeatures2 supportedFeatures{};
         supportedFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1274,12 +1512,61 @@ class VulkanBackend final : public IRenderBackend {
                                      supportedIndexing.descriptorBindingVariableDescriptorCount &&
                                      supportedIndexing.descriptorBindingSampledImageUpdateAfterBind;
         std::vector<const char *> deviceExtensions;
+        if (hasExtension("VK_KHR_portability_subset"))
+            deviceExtensions.push_back("VK_KHR_portability_subset");
         if (surface_)
             deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         if (descriptorIndexingEnabled_ && descriptorExtension)
             deviceExtensions.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
         if (timelineSemaphoreSupported_ && timelineExtension)
             deviceExtensions.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+        address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        const bool queryExtensions = hasExtension(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                                     hasExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+                                     hasExtension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{};
+        accel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        VkPhysicalDeviceRayQueryFeaturesKHR ray{};
+        ray.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        if (hasExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
+            VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipeline{};
+            pipeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+            supportedFeatures.pNext = &pipeline;
+            vkGetPhysicalDeviceFeatures2(physicalDevice_, &supportedFeatures);
+            hw.rayPipeline = pipeline.rayTracingPipeline;
+        }
+        if (queryExtensions && graphicsSupportsCompute && apiVersion >= VK_API_VERSION_1_2) {
+            ray.pNext = &accel;
+            accel.pNext = &address;
+            supportedFeatures.pNext = &ray;
+            vkGetPhysicalDeviceFeatures2(physicalDevice_,&supportedFeatures);
+            hw.accelerationStructure=accel.accelerationStructure;
+            hw.inlineRayQuery=hw.accelerationStructure && address.bufferDeviceAddress && ray.rayQuery;
+        }
+        if (dlssExtensions && hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+            supportedFeatures.pNext = &address;
+            vkGetPhysicalDeviceFeatures2(physicalDevice_, &supportedFeatures);
+        }
+        dlssExtensions =
+            dlssExtensions && address.bufferDeviceAddress &&
+            dlss_.extensions(deviceExtensions, hasExtension, instance_, physicalDevice_);
+        if (dlssExtensions &&
+            std::none_of(deviceExtensions.begin(), deviceExtensions.end(), [](const char *name) {
+                return std::strcmp(name, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0;
+            }))
+            deviceExtensions.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+        const bool useRay = config.enableRayTracing && app.apiVersion >= VK_API_VERSION_1_2 &&
+                            hw.inlineRayQuery && ray_shader_available();
+        hw.rayShaderAvailable = ray_shader_available();
+        if (useRay) {
+            for (auto name :
+                 {VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                  VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME})
+                if (std::none_of(deviceExtensions.begin(),deviceExtensions.end(),
+                    [&](const char *existing){return std::strcmp(existing,name)==0;}))
+                    deviceExtensions.push_back(name);
+        }
         deviceInfo.enabledExtensionCount = static_cast<std::uint32_t>(deviceExtensions.size());
         deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
         VkPhysicalDeviceDescriptorIndexingFeatures enabledIndexing{};
@@ -1299,12 +1586,34 @@ class VulkanBackend final : public IRenderBackend {
                 descriptorIndexingEnabled_ ? static_cast<void *>(&enabledIndexing) : nullptr;
             deviceInfo.pNext = &enabledTimeline;
         }
+        if (dlssExtensions || useRay) {
+            address.bufferDeviceAddressCaptureReplay = VK_FALSE;
+            address.bufferDeviceAddressMultiDevice = VK_FALSE;
+            address.pNext = const_cast<void *>(deviceInfo.pNext);
+            deviceInfo.pNext = &address;
+        }
+        if (useRay) {
+            accel.accelerationStructureCaptureReplay = VK_FALSE;
+            accel.accelerationStructureIndirectBuild = VK_FALSE;
+            accel.accelerationStructureHostCommands = VK_FALSE;
+            accel.descriptorBindingAccelerationStructureUpdateAfterBind = VK_FALSE;
+            deviceInfo.pNext = &ray;
+        }
+        fixedFunctionFeatures_.samplerAnisotropy = supportedFeatures.features.samplerAnisotropy;
+        if (fixedFunctionFeatures_.samplerAnisotropy)
+            maxAnisotropy_ = physicalProperties.limits.maxSamplerAnisotropy;
+        hw.maxAnisotropy = fixedFunctionFeatures_.samplerAnisotropy ? unsigned(maxAnisotropy_) : 1;
         fixedFunctionFeatures_.independentBlend = supportedFeatures.features.independentBlend;
         fixedFunctionFeatures_.dualSrcBlend = supportedFeatures.features.dualSrcBlend;
         fixedFunctionFeatures_.depthClamp = supportedFeatures.features.depthClamp;
         fixedFunctionFeatures_.depthBiasClamp = supportedFeatures.features.depthBiasClamp;
         fixedFunctionFeatures_.fillModeNonSolid = supportedFeatures.features.fillModeNonSolid;
         fixedFunctionFeatures_.multiDrawIndirect = supportedFeatures.features.multiDrawIndirect;
+        fixedFunctionFeatures_.drawIndirectFirstInstance =
+            supportedFeatures.features.drawIndirectFirstInstance;
+        maxIndirectDrawCount_ = fixedFunctionFeatures_.multiDrawIndirect
+                                    ? std::max(1u, physicalProperties.limits.maxDrawIndirectCount)
+                                    : 1u;
         deviceInfo.pEnabledFeatures = &fixedFunctionFeatures_;
         if (vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_) != VK_SUCCESS)
             return false;
@@ -1315,6 +1624,18 @@ class VulkanBackend final : public IRenderBackend {
         cmdEndDebugUtilsLabel_ = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
             vkGetDeviceProcAddr(device_, "vkCmdEndDebugUtilsLabelEXT"));
         vkGetDeviceQueue(device_, graphicsFamily_, 0, &graphicsQueue_);
+        if (useRay && vkGetDeviceProcAddr(device_, "vkCmdBuildAccelerationStructuresKHR")) {
+            try {
+                rayQueries_ = std::make_unique<VulkanQueries>();
+                rayQueries_->initialize(device_,physicalDevice_,graphicsFamily_);
+                hw.rayApi=RayTracingApi::VulkanRayQuery;
+                capabilities_.supportsRayTracing=true;
+            } catch (const std::exception &e) {
+                hw.rayDiagnostic=e.what();
+                std::fprintf(stderr,"Vulkan ray queries unavailable: %s\n",e.what());
+                rayQueries_.reset();
+            }
+        }
         vkGetDeviceQueue(device_, presentFamily_, 0, &presentQueue_);
         if (computeFamily_ != UINT32_MAX)
             vkGetDeviceQueue(device_, computeFamily_, 0, &computeQueue_);
@@ -1413,6 +1734,8 @@ class VulkanBackend final : public IRenderBackend {
         }
         capabilities_.api = BackendApi::Vulkan;
         capabilities_.deviceReady = true;
+        capabilities_.supportsDlss = dlssExtensions && dlss_.initialize(ngx::Api::Vulkan, device_,
+                                                                        instance_, physicalDevice_);
         capabilities_.deviceState = RenderDeviceState::Ready;
         capabilities_.supportsImGui = false;
 #if defined(SHINKOU_WITH_IMGUI)
@@ -1422,9 +1745,20 @@ class VulkanBackend final : public IRenderBackend {
         capabilities_.supportsEditorOffscreenTarget = true;
         capabilities_.supportsEditorModelRendering = true;
         capabilities_.supportsTextureReadback = true;
-        capabilities_.supportsCompute = true;
+        capabilities_.supportsCompute = graphicsSupportsCompute || computeQueue_ != VK_NULL_HANDLE;
+        const auto &limits = physicalProperties.limits;
+        // The skinning kernel uses two read-only storage buffers and one
+        // writable stream, with 64 threads in each one-dimensional group.
+        capabilities_.supportsComputeSkinning =
+            capabilities_.supportsCompute && limits.maxPerStageDescriptorStorageBuffers >= 3 &&
+            limits.maxDescriptorSetStorageBuffers >= 3 && limits.maxComputeWorkGroupSize[0] >= 64 &&
+            limits.maxComputeWorkGroupInvocations >= 64 &&
+            limits.maxComputeWorkGroupCount[0] >= 65535 &&
+            limits.maxStorageBufferRange >= 128u * 1024u * 1024u;
         capabilities_.supportsBindless = descriptorIndexingEnabled_;
-        capabilities_.supportsMultiDrawIndirect = true;
+        capabilities_.supportsMultiDrawIndirect = maxIndirectDrawCount_ > 1;
+        capabilities_.supportsIndirectFirstInstance =
+            fixedFunctionFeatures_.drawIndirectFirstInstance == VK_TRUE;
         capabilities_.supportsDedicatedComputeQueue = computeFamily_ != UINT32_MAX;
         capabilities_.supportsDedicatedCopyQueue = copyFamily_ != UINT32_MAX;
         capabilities_.supportsValidation = validationEnabled_;
@@ -1541,6 +1875,7 @@ class VulkanBackend final : public IRenderBackend {
             copyCommandPool_ = VK_NULL_HANDLE;
         }
         commandBuffers_.clear();
+        batchCommands_.clear();
         frameActive_ = false;
         frameFenceSubmitted_ = false;
         imageAcquired_ = false;
@@ -1565,11 +1900,24 @@ class VulkanBackend final : public IRenderBackend {
         std::vector<VkSurfaceFormatKHR> formats(formatCount);
         vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice_, surface_, &formatCount,
                                              formats.data());
-        VkSurfaceFormatKHR format = formats.front();
-        for (const auto candidate : formats) {
-            if (candidate.format == VK_FORMAT_B8G8R8A8_UNORM) {
-                format = candidate;
-                break;
+        const auto findFormat = [&](VkFormat target, VkColorSpaceKHR space) {
+            return std::find_if(formats.begin(), formats.end(), [&](const auto &item) {
+                       return (item.format == target || item.format == VK_FORMAT_UNDEFINED) &&
+                              item.colorSpace == space;
+                   }) != formats.end();
+        };
+        VkSurfaceFormatKHR format{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        if (requestHDR_ &&
+            findFormat(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT))
+            format = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT};
+        else if (requestHDR_ &&
+                 findFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT))
+            format = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT};
+        else if (!findFormat(format.format, format.colorSpace)) {
+            format.format = VK_FORMAT_R8G8B8A8_UNORM;
+            if (!findFormat(format.format, format.colorSpace)) {
+                lastError_ = "Vulkan surface has no compatible display format";
+                return false;
             }
         }
         VkExtent2D extent = capabilities.currentExtent;
@@ -1591,7 +1939,7 @@ class VulkanBackend final : public IRenderBackend {
         info.imageColorSpace = format.colorSpace;
         info.imageExtent = extent;
         info.imageArrayLayers = 1;
-        info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         swapchainReadbackSupported_ =
             (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
         if (swapchainReadbackSupported_)
@@ -1605,7 +1953,15 @@ class VulkanBackend final : public IRenderBackend {
             info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         }
         info.preTransform = capabilities.currentTransform;
-        info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        for (const auto alpha :
+             {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+              VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+              VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR}) {
+            if (capabilities.supportedCompositeAlpha & alpha) {
+                info.compositeAlpha = alpha;
+                break;
+            }
+        }
         info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
         if (!vsync_) {
             std::uint32_t presentModeCount = 0;
@@ -1623,8 +1979,17 @@ class VulkanBackend final : public IRenderBackend {
             }
         }
         info.clipped = VK_TRUE;
-        if (vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain_) != VK_SUCCESS)
-            return false;
+        if (vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain_) != VK_SUCCESS) {
+            if (format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+                return false;
+            requestHDR_ = false;
+            return create_swapchain(width, height);
+        }
+        capabilities_.displayEncoding =
+            format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? DisplayEncoding::ScRGB
+            : format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT       ? DisplayEncoding::HDR10
+                                                                         : DisplayEncoding::SDR;
+        capabilities_.rgbaPresentation = format.format == VK_FORMAT_R8G8B8A8_UNORM;
         std::uint32_t imageCount = 0;
         vkGetSwapchainImagesKHR(device_, swapchain_, &imageCount, nullptr);
         swapchainImages_.resize(imageCount);
@@ -1651,7 +2016,7 @@ class VulkanBackend final : public IRenderBackend {
         VkImageCreateInfo depthInfo{};
         depthInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         depthInfo.imageType = VK_IMAGE_TYPE_2D;
-        depthInfo.format = VK_FORMAT_D24_UNORM_S8_UINT;
+        depthInfo.format = depthStencilFormat_;
         depthInfo.extent = {extent.width, extent.height, 1};
         depthInfo.mipLevels = 1;
         depthInfo.arrayLayers = 1;
@@ -1908,15 +2273,19 @@ class VulkanBackend final : public IRenderBackend {
         resource.gpuAllocation = {};
         resource.pooledMemory = false;
     }
-    static VkFormat format_of(std::string_view format) {
+    VkFormat format_of(std::string_view format) const {
         if (format == "bgra8")
             return VK_FORMAT_B8G8R8A8_UNORM;
         if (format == "rgba16f")
             return VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (format == "rgb10a2")
+            return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        if (format == "rg16f")
+            return VK_FORMAT_R16G16_SFLOAT;
         if (format == "r32f")
             return VK_FORMAT_R32_SFLOAT;
         if (format == "d24s8")
-            return VK_FORMAT_D24_UNORM_S8_UINT;
+            return depthStencilFormat_;
         if (format == "d32f")
             return VK_FORMAT_D32_SFLOAT;
         if (format == "bc1")
@@ -2031,13 +2400,16 @@ class VulkanBackend final : public IRenderBackend {
         }
         if (!create_resource(handle, description))
             return false;
-        transientTextures_.track(handle, description);
+        if (std::holds_alternative<TextureDesc>(description))
+            transientTextures_.track(handle, description, resources_.at(handle.id).size);
         return true;
     }
     void retire_transient_resource(ResourceHandle handle, bool reusable) override {
         const auto found = resources_.find(handle.id);
         if (reusable && found != resources_.end() && !found->second.alias &&
-            transientTextures_.recycle(handle, found->second)) {
+            transientTextures_.recycle(handle, found->second, [this](auto &old) {
+                retiredResources_.push_back(std::move(old));
+            })) {
             resources_.erase(found);
             return;
         }
@@ -2060,7 +2432,7 @@ class VulkanBackend final : public IRenderBackend {
                 using T = std::decay_t<decltype(desc)>;
                 if constexpr (std::is_same_v<T, TextureDesc>) {
                     TexturePhysicalImagePlan plan;
-                    if (!prepare_backend_texture(desc, BackendApi::Vulkan, plan, lastError_))
+                    if (!prepare_backend_texture(desc, BackendApi::Vulkan, capabilities_.hardware, plan, lastError_))
                         return;
                     const VkFormat format = format_of(texture_format_name(plan.format));
                     const bool depth = texture_format_is_depth(plan.format);
@@ -2126,6 +2498,8 @@ class VulkanBackend final : public IRenderBackend {
                         return;
                     VkMemoryRequirements requirements{};
                     vkGetImageMemoryRequirements(device_, record.image, &requirements);
+                    record.size = static_cast<std::size_t>(
+                        std::min<VkDeviceSize>(requirements.size, SIZE_MAX));
                     if (!allocate_resource_memory(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                                   record.memory, record.gpuAllocation,
                                                   record.pooledMemory)) {
@@ -2190,6 +2564,10 @@ class VulkanBackend final : public IRenderBackend {
                     if (!desc.vertexBuffer && !desc.indexBuffer)
                         bufferInfo.usage |=
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                    // Structured SRVs and UAVs are both storage buffers in
+                    // Vulkan. This flag is independent of input assembly.
+                    if (desc.structuredBuffer || desc.storageBuffer)
+                        bufferInfo.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
                     const std::array<std::uint32_t, 3> resourceFamilies{
                         graphicsFamily_, computeFamily_, copyFamily_};
                     std::vector<std::uint32_t> sharingFamilies;
@@ -2252,8 +2630,10 @@ class VulkanBackend final : public IRenderBackend {
                     samplerInfo.addressModeW = desc.addressW == "clamp"
                                                    ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
                                                    : VK_SAMPLER_ADDRESS_MODE_REPEAT;
-                    samplerInfo.anisotropyEnable = desc.maxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
-                    samplerInfo.maxAnisotropy = std::max(1.0f, desc.maxAnisotropy);
+                    samplerInfo.maxAnisotropy =
+                        std::clamp(desc.maxAnisotropy, 1.0f, maxAnisotropy_);
+                    samplerInfo.anisotropyEnable =
+                        desc.filter != "nearest" && samplerInfo.maxAnisotropy > 1.0f;
                     samplerInfo.compareEnable = desc.compareEnable ? VK_TRUE : VK_FALSE;
                     samplerInfo.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
                     samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
@@ -2584,13 +2964,20 @@ class VulkanBackend final : public IRenderBackend {
         before.size = update.data.size();
         vkCmdPipelineBarrier(command, buffer_stage_of(previous), VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                              0, nullptr, 1, &before, 0, nullptr);
-        VkBufferCopy copy{0, 0, update.data.size()};
+        VkBufferCopy copy{0, update.offset, update.data.size()};
         vkCmdCopyBuffer(command, staging, resource.buffer, 1, &copy);
         VkBufferMemoryBarrier after = before;
         after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         after.dstAccessMask = buffer_access_of(previous);
-        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, buffer_stage_of(previous), 0,
-                             0, nullptr, 1, &after, 0, nullptr);
+        auto nextStages = buffer_stage_of(previous);
+        if (previous == ResourceUsage::Unknown) {
+            // A new palette or source mesh has no prior stage to restore.
+            // Publish its initial upload before the first graph consumer.
+            after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            nextStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        }
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, nextStages, 0, 0, nullptr, 1,
+                             &after, 0, nullptr);
         if (vkEndCommandBuffer(command) != VK_SUCCESS) {
             vkFreeCommandBuffers(device_, commandPool_, 1, &command);
             vkFreeMemory(device_, stagingMemory, nullptr);
@@ -2629,9 +3016,9 @@ class VulkanBackend final : public IRenderBackend {
             vkDestroyBuffer(device_, staging, nullptr);
             return false;
         }
+        pendingUploadWaitValue_ = std::max(pendingUploadWaitValue_, signalValue);
         if (uploadBatchActive_) {
             pendingUploads_.push_back({uploadFence, command, staging, stagingMemory, signalValue});
-            pendingUploadWaitValue_ = std::max(pendingUploadWaitValue_, signalValue);
             bufferUsages_[resource.buffer] = previous;
             return true;
         }
@@ -3157,14 +3544,21 @@ class VulkanBackend final : public IRenderBackend {
         resources_.erase(it);
     }
     void collect_garbage() override {
-        if (device_ == VK_NULL_HANDLE)
+        if (device_ == VK_NULL_HANDLE || frameActive_)
             return;
         if (frameFence_ != VK_NULL_HANDLE && vkGetFenceStatus(device_, frameFence_) != VK_SUCCESS)
             return;
+        // Independent compute/copy work need not be a dependency of the last
+        // graphics batch. Its resources stay alive until that queue finishes.
+        for (const auto fence : batchFences_)
+            if (fence && vkGetFenceStatus(device_, fence) != VK_SUCCESS)
+                return;
         if (imguiPlatformFencePending_ &&
             vkGetFenceStatus(device_, imguiPlatformFence_) != VK_SUCCESS)
             return;
         release_completed_uploads();
+        if (!pendingUploads_.empty())
+            return;
         clear_dynamic_framebuffers();
         for (auto &resource : retiredResources_) {
             release_resource(resource);
@@ -3194,7 +3588,7 @@ class VulkanBackend final : public IRenderBackend {
                 return true;
             if (vkWaitForFences(device_, 1, &fence, VK_TRUE, 5'000'000'000ull) == VK_SUCCESS)
                 return true;
-            lastError_ = "Vulkan frame-resource fence wait failed before host upload";
+            lastError_ = "Vulkan frame-resource fence wait failed";
             capabilities_.deviceState = RenderDeviceState::Lost;
             return false;
         };
@@ -3359,14 +3753,14 @@ class VulkanBackend final : public IRenderBackend {
                VK_SUCCESS;
     }
     void read_timestamps() {
+        stats_.gpuPassNanoseconds.clear();
         if (!timestampPool_ || submittedTimestampCount_ < 2)
             return;
-        std::vector<std::uint64_t> values(submittedTimestampCount_);
+        std::array<std::uint64_t, 512> values;
         if (vkGetQueryPoolResults(device_, timestampPool_, 0, submittedTimestampCount_,
-                                  values.size() * sizeof(std::uint64_t), values.data(),
+                                  submittedTimestampCount_ * sizeof(std::uint64_t), values.data(),
                                   sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
             return;
-        stats_.gpuPassNanoseconds.clear();
         stats_.gpuPassNanoseconds.reserve(submittedTimestampCount_ / 2);
         for (std::uint32_t i = 0; i + 1 < submittedTimestampCount_; i += 2) {
             const auto ticks = values[i + 1] >= values[i] ? values[i + 1] - values[i] : 0;
@@ -3400,16 +3794,25 @@ class VulkanBackend final : public IRenderBackend {
                 }
                 VkBufferMemoryBarrier barrier{};
                 barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                barrier.srcAccessMask = buffer_access_of(previous);
+                // Concurrent buffers rely on graph semaphore waits between
+                // queues and the previous frame's fences across frames. A
+                // compute-only queue cannot name a prior vertex-input access.
+                const bool otherQueue = resource.concurrentSharing &&
+                                        resource.ownerBatch != UINT32_MAX &&
+                                        queue_for(resource.ownerQueue) != activeQueue_;
+                VkPipelineStageFlags sourceStages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                if (!otherQueue)
+                    sourceStages = queue_buffer_stage_mask(previous);
+                const auto destinationStages = queue_buffer_stage_mask(usage);
+                barrier.srcAccessMask = otherQueue ? 0u : buffer_access_of(previous);
                 barrier.dstAccessMask = buffer_access_of(usage);
                 barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 barrier.buffer = resource.buffer;
                 barrier.offset = 0;
                 barrier.size = VK_WHOLE_SIZE;
-                vkCmdPipelineBarrier(activeCommandBuffer_, queue_buffer_stage_mask(previous),
-                                     queue_buffer_stage_mask(usage), 0, 0, nullptr, 1, &barrier, 0,
-                                     nullptr);
+                vkCmdPipelineBarrier(activeCommandBuffer_, sourceStages, destinationStages, 0, 0,
+                                     nullptr, 1, &barrier, 0, nullptr);
                 ++stats_.barriers;
             }
             bufferUsages_[resource.buffer] = usage;
@@ -3773,7 +4176,7 @@ class VulkanBackend final : public IRenderBackend {
             const auto found = resources_.find(depth.id);
             if (found == resources_.end())
                 return false;
-            if (found->second.format == VK_FORMAT_D24_UNORM_S8_UINT)
+            if (found->second.format == depthStencilFormat_)
                 clear.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
             clear.clearValue.depthStencil = {1, 0};
             attachments.push_back(clear);
@@ -3830,127 +4233,53 @@ class VulkanBackend final : public IRenderBackend {
     }
     void begin_frame() override {
         ++stats_.frames;
-        if (imguiPlatformFencePending_) {
-            const auto result =
-                vkWaitForFences(device_, 1, &imguiPlatformFence_, VK_TRUE, 5'000'000'000ull);
-            if (result != VK_SUCCESS) {
-                lastError_ = "Vulkan secondary-window fence wait failed";
+        if (!wait_for_frame_writes())
+            return;
+        rayCopies_.clear();
+        transientTextures_.begin_frame(
+            [this](auto &old) { retiredResources_.push_back(std::move(old)); });
+        imguiPlatformFencePending_ = false;
+        // Upload commands share the graphics pool, including offscreen and
+        // recovery frames. The previous frame fence does not cover new uploads.
+        for (const auto &upload : pendingUploads_) {
+            if (vkWaitForFences(device_, 1, &upload.fence, VK_TRUE, 5'000'000'000ull) != VK_SUCCESS) {
+                lastError_ = "Vulkan upload fence wait failed before command pool reset";
                 capabilities_.deviceState = RenderDeviceState::Lost;
                 return;
             }
-            imguiPlatformFencePending_ = false;
         }
-        if (!swapchain_) {
-            if (frameFence_ != VK_NULL_HANDLE) {
-                const auto waitResult =
-                    vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, 5'000'000'000ull);
-                if (waitResult != VK_SUCCESS) {
-                    lastError_ = "Vulkan off-screen frame fence wait failed";
-                    capabilities_.deviceState = RenderDeviceState::Lost;
-                    return;
-                }
-            }
-            for (const auto fence : batchFences_) {
-                if (fence == VK_NULL_HANDLE)
-                    continue;
-                const auto waitResult =
-                    vkWaitForFences(device_, 1, &fence, VK_TRUE, 5'000'000'000ull);
-                if (waitResult != VK_SUCCESS) {
-                    lastError_ = "Vulkan off-screen batch fence wait failed result=" +
-                                 std::to_string(static_cast<int>(waitResult));
-                    capabilities_.deviceState = waitResult == VK_ERROR_DEVICE_LOST
-                                                    ? RenderDeviceState::Lost
-                                                    : RenderDeviceState::NeedsResize;
-                    return;
-                }
-            }
-            read_timestamps();
-            collect_garbage();
-            for (const auto semaphore : batchSignals_) {
-                if (semaphore != VK_NULL_HANDLE)
-                    vkDestroySemaphore(device_, semaphore, nullptr);
-            }
-            batchSignals_.clear();
-            for (const auto fence : batchFences_) {
-                if (fence != VK_NULL_HANDLE)
-                    vkDestroyFence(device_, fence, nullptr);
-            }
-            batchFences_.clear();
-            if (commandPool_ != VK_NULL_HANDLE &&
-                vkResetCommandPool(device_, commandPool_, 0) != VK_SUCCESS) {
-                lastError_ = "Vulkan off-screen command pool reset failed";
-                capabilities_.deviceState = RenderDeviceState::Lost;
-                return;
-            }
-            if (computeCommandPool_ != VK_NULL_HANDLE)
-                vkResetCommandPool(device_, computeCommandPool_, 0);
-            if (copyCommandPool_ != VK_NULL_HANDLE)
-                vkResetCommandPool(device_, copyCommandPool_, 0);
-            if (frameFence_ != VK_NULL_HANDLE)
-                vkResetFences(device_, 1, &frameFence_);
-            frameFenceSubmitted_ = false;
-            timestampCursor_ = 0;
-            timestampPoolResetThisFrame_ = false;
-            frameActive_ = true;
-            activeCommandBuffer_ = VK_NULL_HANDLE;
-            transientBatchCommands_.clear();
-            currentBatchIndex_ = 0;
-            currentRenderTarget_ = 0;
-            return;
-        }
-        const auto frameWaitResult =
-            vkWaitForFences(device_, 1, &frameFence_, VK_TRUE, 5'000'000'000ull);
-        if (frameWaitResult != VK_SUCCESS) {
-            lastError_ = "Vulkan frame fence wait failed result=" +
-                         std::to_string(static_cast<int>(frameWaitResult));
-            capabilities_.deviceState = frameWaitResult == VK_ERROR_DEVICE_LOST
-                                            ? RenderDeviceState::Lost
-                                            : RenderDeviceState::NeedsResize;
-            return;
-        }
-        for (const auto fence : batchFences_) {
-            if (fence != VK_NULL_HANDLE)
-                vkWaitForFences(device_, 1, &fence, VK_TRUE, 5'000'000'000ull);
-        }
-        // Upload command buffers use the graphics command pool. Reclaim them
-        // at the batch boundary before resetting that pool for this frame.
-        release_completed_uploads(true);
+        release_completed_uploads();
         read_timestamps();
+        submittedTimestampCount_ = 0;
         collect_garbage();
-        for (const auto semaphore : batchSignals_) {
+        for (const auto semaphore : batchSignals_)
             if (semaphore != VK_NULL_HANDLE)
                 vkDestroySemaphore(device_, semaphore, nullptr);
-        }
         batchSignals_.clear();
-        for (const auto fence : batchFences_) {
+        for (const auto fence : batchFences_)
             if (fence != VK_NULL_HANDLE)
                 vkDestroyFence(device_, fence, nullptr);
-        }
         batchFences_.clear();
-        if (commandPool_ != VK_NULL_HANDLE)
-            vkResetCommandPool(device_, commandPool_, 0);
-        if (computeCommandPool_ != VK_NULL_HANDLE)
-            vkResetCommandPool(device_, computeCommandPool_, 0);
-        if (copyCommandPool_ != VK_NULL_HANDLE)
-            vkResetCommandPool(device_, copyCommandPool_, 0);
-        vkResetFences(device_, 1, &frameFence_);
-        frameFenceSubmitted_ = false;
-        const auto acquireResult = vkAcquireNextImageKHR(
-            device_, swapchain_, UINT64_MAX, imageAvailable_, VK_NULL_HANDLE, &imageIndex_);
-        if (acquireResult != VK_SUCCESS && acquireResult != VK_SUBOPTIMAL_KHR) {
-            lastError_ =
-                "Vulkan acquire failed result=" + std::to_string(static_cast<int>(acquireResult));
-            capabilities_.deviceState = acquireResult == VK_ERROR_DEVICE_LOST
-                                            ? RenderDeviceState::Lost
-                                            : RenderDeviceState::NeedsResize;
-            return;
+        // A pool reset recycles storage but keeps its command buffers allocated.
+        // Reuse those handles rather than allocating a new set on every frame.
+        for (const auto pool : {commandPool_, computeCommandPool_, copyCommandPool_}) {
+            if (!pool)
+                continue;
+            if (vkResetCommandPool(device_, pool, 0) != VK_SUCCESS) {
+                lastError_ = "Vulkan command pool reset failed";
+                capabilities_.deviceState = RenderDeviceState::Lost;
+                return;
+            }
+            batchCommands_[pool].used = 0;
         }
-        imageAcquired_ = true;
+        // No submission means no fence reset. An empty frame or a failed
+        // acquisition leaves the previous, already-signaled fence intact.
+        frameFenceSubmitted_ = false;
+        imageAcquired_ = false;
         timestampCursor_ = 0;
-        timestampPoolResetThisFrame_ = false;
+        timestampEnd_ = 0;
         frameActive_ = true;
         activeCommandBuffer_ = VK_NULL_HANDLE;
-        transientBatchCommands_.clear();
         currentBatchIndex_ = 0;
         swapchainPrepared_ = false;
         currentBatchWaitsForAcquire_ = false;
@@ -3979,32 +4308,46 @@ class VulkanBackend final : public IRenderBackend {
         const auto pool = pool_for(queue);
         if (pool == VK_NULL_HANDLE)
             return false;
-        VkCommandBufferAllocateInfo allocation{};
-        allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        allocation.commandPool = pool;
-        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        allocation.commandBufferCount = 1;
-        VkCommandBuffer command = VK_NULL_HANDLE;
-        if (vkAllocateCommandBuffers(device_, &allocation, &command) != VK_SUCCESS)
-            return false;
+        auto &batch = batchCommands_[pool];
+        if (batch.used == batch.buffers.size()) {
+            VkCommandBufferAllocateInfo allocation{};
+            allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocation.commandPool = pool;
+            allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocation.commandBufferCount = 1;
+            VkCommandBuffer next = VK_NULL_HANDLE;
+            if (vkAllocateCommandBuffers(device_, &allocation, &next) != VK_SUCCESS)
+                return false;
+            batch.buffers.push_back(next);
+        }
+        const auto command = batch.buffers[batch.used++];
         VkCommandBufferBeginInfo begin{};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        if (vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) {
-            vkFreeCommandBuffers(device_, pool, 1, &command);
+        if (vkBeginCommandBuffer(command, &begin) != VK_SUCCESS)
             return false;
+        // Compute-only, copy-only and fully culled graphs never acquire WSI
+        // images. Acquire only after a graphics command buffer is available.
+        const bool acquire = queue == RenderQueue::Graphics && !swapchainPrepared_ &&
+                             swapchain_ != VK_NULL_HANDLE;
+        if (acquire) {
+            const auto result = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
+                                                      imageAvailable_, VK_NULL_HANDLE, &imageIndex_);
+            if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
+                lastError_ =
+                    "Vulkan acquire failed result=" + std::to_string(static_cast<int>(result));
+                capabilities_.deviceState = result == VK_ERROR_DEVICE_LOST
+                                                ? RenderDeviceState::Lost
+                                                : RenderDeviceState::NeedsResize;
+                return false;
+            }
+            imageAcquired_ = true;
         }
         activeCommandBuffer_ = command;
         activeQueue_ = queue_for(queue);
         activeQueueKind_ = queue;
-        currentBatchWaitsForAcquire_ = queue == RenderQueue::Graphics && !swapchainPrepared_ &&
-                                       swapchain_ != VK_NULL_HANDLE &&
-                                       imageAvailable_ != VK_NULL_HANDLE;
-        transientBatchCommands_.push_back(command);
-        if (timestampPool_ && queue != RenderQueue::Copy && !timestampPoolResetThisFrame_) {
-            vkCmdResetQueryPool(command, timestampPool_, 0, 512);
-            timestampPoolResetThisFrame_ = true;
-        }
-        if (queue == RenderQueue::Graphics && !swapchainPrepared_ && swapchain_ != VK_NULL_HANDLE) {
+        currentBatchWaitsForAcquire_ = acquire;
+        timestampEnd_ = timestampCursor_;
+        if (acquire) {
             VkImageMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barrier.srcAccessMask = 0;
@@ -4037,7 +4380,9 @@ class VulkanBackend final : public IRenderBackend {
             activeRenderPass_ = VK_NULL_HANDLE;
             currentRenderTarget_ = 0;
         }
-        if (present && swapchain_ != VK_NULL_HANDLE && activeQueueKind_ == RenderQueue::Graphics) {
+        const bool willPresent =
+            present && imageAcquired_ && activeQueueKind_ == RenderQueue::Graphics;
+        if (willPresent) {
             VkImageMemoryBarrier barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4063,9 +4408,10 @@ class VulkanBackend final : public IRenderBackend {
             pendingQueueKind_ = activeQueueKind_;
             pendingBatchIndex_ = batchIndex;
             pendingWaitBatches_ = currentWaitBatches_;
+            // A later independent queue may be the first reader of uploaded
+            // data. All batches can wait on this same timeline value.
             pendingBatchUploadWaitValue_ = pendingUploadWaitValue_;
             pendingBatchWaitsForAcquire_ = currentBatchWaitsForAcquire_;
-            pendingUploadWaitValue_ = 0;
             activeCommandBuffer_ = VK_NULL_HANDLE;
             activeQueue_ = VK_NULL_HANDLE;
             currentBatchWaitsForAcquire_ = false;
@@ -4074,108 +4420,15 @@ class VulkanBackend final : public IRenderBackend {
         }
         if (!finalize_pending_queue_batch())
             return false;
-        const auto endResult = vkEndCommandBuffer(activeCommandBuffer_);
-        if (endResult != VK_SUCCESS) {
-            lastError_ = "Vulkan command buffer finalization failed result=" +
-                         std::to_string(static_cast<int>(endResult));
-            capabilities_.deviceState = endResult == VK_ERROR_DEVICE_LOST
-                                            ? RenderDeviceState::Lost
-                                            : RenderDeviceState::NeedsResize;
-            activeCommandBuffer_ = VK_NULL_HANDLE;
-            return false;
-        }
-        std::vector<VkSemaphore> waits;
-        std::vector<VkPipelineStageFlags> stages;
-        if (currentBatchWaitsForAcquire_) {
-            waits.push_back(imageAvailable_);
-            stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-        }
-        for (const auto waitBatch : currentWaitBatches_) {
-            if (waitBatch < batchSignals_.size() && batchSignals_[waitBatch] != VK_NULL_HANDLE) {
-                waits.push_back(batchSignals_[waitBatch]);
-                stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-            }
-        }
-        if (pendingUploadWaitValue_ != 0 && uploadTimeline_ != VK_NULL_HANDLE) {
-            waits.push_back(uploadTimeline_);
-            stages.push_back(activeQueueKind_ == RenderQueue::Copy
-                                 ? VK_PIPELINE_STAGE_TRANSFER_BIT
-                                 : (activeQueueKind_ == RenderQueue::Compute
-                                        ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
-        }
-        VkSemaphore signal = VK_NULL_HANDLE;
-        VkSemaphoreCreateInfo semaphoreInfo{};
-        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        if (vkCreateSemaphore(device_, &semaphoreInfo, nullptr, &signal) != VK_SUCCESS) {
-            activeCommandBuffer_ = VK_NULL_HANDLE;
-            return false;
-        }
-        if (batchSignals_.size() <= batchIndex)
-            batchSignals_.resize(batchIndex + 1, VK_NULL_HANDLE);
-        batchSignals_[batchIndex] = signal;
-        VkSubmitInfo submit{};
-        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submit.waitSemaphoreCount = static_cast<std::uint32_t>(waits.size());
-        submit.pWaitSemaphores = waits.data();
-        submit.pWaitDstStageMask = stages.data();
-        submit.commandBufferCount = 1;
-        submit.pCommandBuffers = &activeCommandBuffer_;
-        const bool willPresent = present && swapchain_ != VK_NULL_HANDLE;
-        const std::array<VkSemaphore, 2> signals{
-            signal, willPresent ? presentSemaphores_[imageIndex_] : VK_NULL_HANDLE};
-        submit.signalSemaphoreCount = willPresent ? 2u : 1u;
-        submit.pSignalSemaphores = signals.data();
-        VkTimelineSemaphoreSubmitInfo timelineWait{};
-        std::vector<std::uint64_t> waitValues;
-        const std::array<std::uint64_t, 2> signalValues{}; // Binary semaphore placeholders.
-        if (pendingUploadWaitValue_ != 0 && uploadTimeline_ != VK_NULL_HANDLE) {
-            timelineWait.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-            timelineWait.waitSemaphoreValueCount = static_cast<std::uint32_t>(waits.size());
-            waitValues.assign(waits.size(), 0);
-            waitValues.back() = pendingUploadWaitValue_;
-            timelineWait.pWaitSemaphoreValues = waitValues.data();
-            timelineWait.signalSemaphoreValueCount = submit.signalSemaphoreCount;
-            timelineWait.pSignalSemaphoreValues = signalValues.data();
-            submit.pNext = &timelineWait;
-        }
-        VkFence batchFence = frameFence_;
-        if (!lastBatch) {
-            VkFenceCreateInfo fenceInfo{};
-            fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-            if (vkCreateFence(device_, &fenceInfo, nullptr, &batchFence) != VK_SUCCESS) {
-                vkDestroySemaphore(device_, signal, nullptr);
-                activeCommandBuffer_ = VK_NULL_HANDLE;
-                return false;
-            }
-        }
-        const auto submitResult = vkQueueSubmit(activeQueue_, 1, &submit, batchFence);
-        if (submitResult != VK_SUCCESS) {
-            lastError_ = "Vulkan queue submission failed";
-            capabilities_.deviceState = RenderDeviceState::Lost;
-            if (!lastBatch)
-                vkDestroyFence(device_, batchFence, nullptr);
-            batchSignals_[batchIndex] = VK_NULL_HANDLE;
-            vkDestroySemaphore(device_, signal, nullptr);
-            activeCommandBuffer_ = VK_NULL_HANDLE;
-            activeQueue_ = VK_NULL_HANDLE;
-            currentBatchWaitsForAcquire_ = false;
-            return false;
-        } else {
-            ++stats_.queueSubmissions;
-            if (!lastBatch)
-                batchFences_.push_back(batchFence);
-            if (lastBatch || present)
-                submittedTimestampCount_ = timestampCursor_;
-            if (lastBatch)
-                pendingUploadWaitValue_ = 0;
-            if (lastBatch)
-                frameFenceSubmitted_ = true;
-        }
+        const bool submitted = submit_batch(activeCommandBuffer_, activeQueue_, batchIndex,
+                                            currentWaitBatches_, currentBatchWaitsForAcquire_,
+                                            pendingUploadWaitValue_, lastBatch, willPresent);
         activeCommandBuffer_ = VK_NULL_HANDLE;
         activeQueue_ = VK_NULL_HANDLE;
         currentBatchWaitsForAcquire_ = false;
-        if (present && swapchain_ != VK_NULL_HANDLE) {
+        if (!submitted)
+            return false;
+        if (willPresent) {
             if (swapchainReadbackSupported_)
                 capture_ui_surface(swapchainImages_[imageIndex_], swapchainFormat_,
                                    swapchainExtent_, 0);
@@ -4202,22 +4455,31 @@ class VulkanBackend final : public IRenderBackend {
     void execute(const RenderPassContext &) override {
         ++stats_.passes;
     }
+    void prepare_pass_timestamps(std::size_t passCount) override {
+        if (!timestampPool_ || !activeCommandBuffer_ || activeQueueKind_ == RenderQueue::Copy)
+            return;
+        // Independent batches may execute concurrently. Reset only the slots
+        // written by this command buffer, before opening its first render pass.
+        const auto pairs = std::min<std::size_t>(passCount, (512 - timestampCursor_) / 2);
+        if (pairs) {
+            timestampEnd_ = timestampCursor_ + static_cast<std::uint32_t>(pairs * 2);
+            vkCmdResetQueryPool(activeCommandBuffer_, timestampPool_, timestampCursor_,
+                                timestampEnd_ - timestampCursor_);
+        }
+    }
     void begin_pass() override {
-        if (timestampPool_ && activeQueueKind_ != RenderQueue::Copy && frameActive_ &&
-            timestampCursor_ < 511) {
+        if (frameActive_ && timestampCursor_ + 1 < timestampEnd_) {
             vkCmdWriteTimestamp(recording_command(), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                 timestampPool_, timestampCursor_++);
         }
     }
     void end_pass() override {
-        if (timestampPool_ && activeQueueKind_ != RenderQueue::Copy && frameActive_ &&
-            timestampCursor_ < 512) {
+        if (frameActive_ && timestampCursor_ < timestampEnd_) {
             vkCmdWriteTimestamp(recording_command(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                 timestampPool_, timestampCursor_++);
         }
     }
     void set_debug_name(ResourceHandle handle, std::string_view name) override {
-        debugNames_[handle.id] = std::string(name);
         if (!setDebugUtilsObjectName_ || device_ == VK_NULL_HANDLE)
             return;
         const auto resource = resources_.find(handle.id);
@@ -4244,7 +4506,8 @@ class VulkanBackend final : public IRenderBackend {
         info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         info.objectType = objectType;
         info.objectHandle = objectHandle;
-        info.pObjectName = debugNames_[handle.id].c_str();
+        const std::string label(name);
+        info.pObjectName = label.c_str();
         setDebugUtilsObjectName_(device_, &info);
     }
     void begin_debug_label(std::string_view name) override {
@@ -4432,13 +4695,7 @@ class VulkanBackend final : public IRenderBackend {
             std::any_of(
                 record.pipeline.colorFormats.begin(), record.pipeline.colorFormats.end(),
                 [](const std::string &format) { return !is_supported_color_format(format); }) ||
-            ((!record.pipeline.colorFormats.empty() &&
-              std::any_of(record.pipeline.colorFormats.begin(), record.pipeline.colorFormats.end(),
-                          [](const std::string &format) {
-                              return format != "rgba8" && format != "bgra8" &&
-                                     format != "rgba16f" && format != "r32f";
-                          })) ||
-             !is_supported_color_format(record.pipeline.colorFormat)) ||
+            !is_supported_color_format(record.pipeline.colorFormat) ||
             !is_supported_pipeline_depth_format(record.pipeline.depthFormat)) {
             lastError_ = "Vulkan pipeline fixed-function state or attachment format is unsupported";
             return false;
@@ -5196,8 +5453,6 @@ class VulkanBackend final : public IRenderBackend {
         return true;
     }
     void draw_mesh_indirect(const IndirectMeshDraw &draw) override {
-        ++stats_.drawCalls;
-        ++stats_.meshCalls;
         const auto vertex = resources_.find(draw.vertexBuffer.id);
         const auto index = resources_.find(draw.indexBuffer.id);
         const auto arguments = resources_.find(draw.argumentBuffer.id);
@@ -5219,20 +5474,53 @@ class VulkanBackend final : public IRenderBackend {
         if (!bind_mesh_vertices(draw.vertexBuffer, draw.vertexBindings))
             return;
         vkCmdBindIndexBuffer(recording_command(), index->second.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexedIndirect(recording_command(), arguments->second.buffer, draw.argumentOffset,
-                                 draw.maxDrawCount, draw.stride);
-        ++stats_.indirectDrawCalls;
+        // The range check above covers all commands, including the last byte
+        // of the final chunk. Devices without multiDrawIndirect use count 1.
+        for (std::uint32_t first = 0; first < draw.maxDrawCount;) {
+            const auto count = std::min(draw.maxDrawCount - first, maxIndirectDrawCount_);
+            const auto offset = draw.argumentOffset + static_cast<VkDeviceSize>(first) * draw.stride;
+            vkCmdDrawIndexedIndirect(recording_command(), arguments->second.buffer, offset, count,
+                                     draw.stride);
+            ++stats_.drawCalls;
+            ++stats_.meshCalls;
+            ++stats_.indirectDrawCalls;
+            first += count;
+        }
+    }
+    // Complete partially recorded frames through the same submission path.
+    // If a non-graphics batch failed after the window image was acquired,
+    // finish it and use a graphics command buffer for the return-to-WSI barrier.
+    bool finish_frame_commands() {
+        if (frameFenceSubmitted_)
+            return true;
+        if (capabilities_.deviceState == RenderDeviceState::Lost)
+            return false;
+        if (imageAcquired_ &&
+            (!activeCommandBuffer_ || activeQueueKind_ != RenderQueue::Graphics)) {
+            if (activeCommandBuffer_ &&
+                !end_queue(activeQueueKind_, currentBatchIndex_, false, false))
+                return false;
+            const auto next = pendingCommandBuffer_
+                                  ? pendingBatchIndex_ + 1
+                                  : static_cast<std::uint32_t>(batchSignals_.size());
+            if (!begin_queue(RenderQueue::Graphics, next, {})) {
+                lastError_ = "Vulkan could not return the acquired swapchain image";
+                capabilities_.deviceState = RenderDeviceState::NeedsResize;
+                return false;
+            }
+        }
+        if (activeCommandBuffer_)
+            return end_queue(activeQueueKind_, currentBatchIndex_, true, imageAcquired_);
+        // An acquire error can leave a pending compute/copy producer. Its
+        // command buffer still needs to be submitted and fenced exactly once.
+        return finalize_pending_queue_batch(true);
     }
     void end_frame() override {
         if (!frameActive_)
             return;
-        if (activeCommandBuffer_ != VK_NULL_HANDLE)
-            end_queue(activeQueueKind_, currentBatchIndex_, true, swapchain_ != VK_NULL_HANDLE);
-        if (pendingCommandBuffer_ != VK_NULL_HANDLE)
-            finalize_pending_queue_batch();
-        if (batchSignals_.empty() && frameFence_ != VK_NULL_HANDLE) {
-            vkQueueSubmit(graphicsQueue_, 0, nullptr, frameFence_);
-            frameFenceSubmitted_ = true;
+        if (!finish_frame_commands()) {
+            discard_frame();
+            return;
         }
         frameActive_ = false;
 #if defined(SHINKOU_WITH_IMGUI)
@@ -5263,112 +5551,21 @@ class VulkanBackend final : public IRenderBackend {
             return;
         ++stats_.discardedFrames;
         imguiPlatformPending_ = false;
-        // Present may report OUT_OF_DATE after the final command buffer has
-        // already been submitted. Never resubmit its fence or acquired image.
-        if (frameFenceSubmitted_ && activeCommandBuffer_ == VK_NULL_HANDLE &&
-            pendingCommandBuffer_ == VK_NULL_HANDLE) {
-            frameActive_ = false;
-            return;
-        }
-        if (pendingCommandBuffer_ != VK_NULL_HANDLE && !finalize_pending_queue_batch())
-            return;
-        const auto discardedQueue = activeQueue_ != VK_NULL_HANDLE ? activeQueue_ : graphicsQueue_;
-        const bool discardPresent = imageAcquired_ && swapchain_ != VK_NULL_HANDLE &&
-                                    activeQueueKind_ == RenderQueue::Graphics &&
-                                    imageAvailable_ != VK_NULL_HANDLE;
-        VkSemaphore discardSignal = VK_NULL_HANDLE;
-        if (activeCommandBuffer_ != VK_NULL_HANDLE) {
-            if (renderPassActive_) {
-                vkCmdEndRenderPass(activeCommandBuffer_);
-                renderPassActive_ = false;
-            }
-            if (discardPresent && swapchainPrepared_) {
-                VkImageMemoryBarrier barrier{};
-                barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                barrier.dstAccessMask = 0;
-                barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-                barrier.image = swapchainImages_[imageIndex_];
-                barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                barrier.subresourceRange.levelCount = 1;
-                barrier.subresourceRange.layerCount = 1;
-                vkCmdPipelineBarrier(
-                    activeCommandBuffer_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-            }
-            vkEndCommandBuffer(activeCommandBuffer_);
-            std::vector<VkSemaphore> waits;
-            std::vector<VkPipelineStageFlags> stages;
-            if (currentBatchWaitsForAcquire_ && imageAvailable_ != VK_NULL_HANDLE) {
-                waits.push_back(imageAvailable_);
-                stages.push_back(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-            }
-            for (const auto waitBatch : currentWaitBatches_) {
-                if (waitBatch < batchSignals_.size() &&
-                    batchSignals_[waitBatch] != VK_NULL_HANDLE) {
-                    waits.push_back(batchSignals_[waitBatch]);
-                    stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-                }
-            }
-            VkSubmitInfo submit{};
-            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submit.waitSemaphoreCount = static_cast<std::uint32_t>(waits.size());
-            submit.pWaitSemaphores = waits.data();
-            submit.pWaitDstStageMask = stages.data();
-            submit.commandBufferCount = 1;
-            submit.pCommandBuffers = &activeCommandBuffer_;
-            if (discardPresent) {
-                discardSignal = presentSemaphores_[imageIndex_];
-                submit.signalSemaphoreCount = 1;
-                submit.pSignalSemaphores = &discardSignal;
-            }
-            if (discardedQueue == VK_NULL_HANDLE || frameFence_ == VK_NULL_HANDLE ||
-                vkQueueSubmit(discardedQueue, 1, &submit, frameFence_) != VK_SUCCESS) {
-                lastError_ = "Vulkan discarded frame submission failed";
-                capabilities_.deviceState = RenderDeviceState::Lost;
-                discardSignal = VK_NULL_HANDLE;
-            }
-            activeCommandBuffer_ = VK_NULL_HANDLE;
-        } else if (discardedQueue != VK_NULL_HANDLE && frameFence_ != VK_NULL_HANDLE) {
-            if (discardPresent)
-                discardSignal = presentSemaphores_[imageIndex_];
-            VkSemaphore waits[] = {imageAvailable_};
-            VkPipelineStageFlags stages[] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
-            VkSubmitInfo submit{};
-            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-            submit.waitSemaphoreCount = discardPresent ? 1u : 0u;
-            submit.pWaitSemaphores = discardPresent ? waits : nullptr;
-            submit.pWaitDstStageMask = discardPresent ? stages : nullptr;
-            submit.signalSemaphoreCount = discardSignal != VK_NULL_HANDLE ? 1u : 0u;
-            submit.pSignalSemaphores = discardSignal != VK_NULL_HANDLE ? &discardSignal : nullptr;
-            if (vkQueueSubmit(discardedQueue, 1, &submit, frameFence_) != VK_SUCCESS) {
-                lastError_ = "Vulkan discarded empty frame submission failed";
-                capabilities_.deviceState = RenderDeviceState::Lost;
-                discardSignal = VK_NULL_HANDLE;
-            }
-        }
-        if (discardSignal != VK_NULL_HANDLE) {
-            VkPresentInfoKHR present{};
-            present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-            present.waitSemaphoreCount = 1;
-            present.pWaitSemaphores = &discardSignal;
-            present.swapchainCount = 1;
-            present.pSwapchains = &swapchain_;
-            present.pImageIndices = &imageIndex_;
-            const auto presentResult = vkQueuePresentKHR(presentQueue_, &present);
-            imageAcquired_ = false;
-            if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
-                lastError_ = "Vulkan discarded frame present failed result=" +
-                             std::to_string(static_cast<int>(presentResult));
-                capabilities_.deviceState = presentResult == VK_ERROR_DEVICE_LOST
-                                                ? RenderDeviceState::Lost
-                                                : RenderDeviceState::NeedsResize;
-            }
-            discardSignal = VK_NULL_HANDLE;
-        }
+        // OUT_OF_DATE can arrive after submission. Do not resubmit a fence,
+        // consume an acquisition twice, or wait on a binary semaphore twice.
+        if (!frameFenceSubmitted_ && capabilities_.deviceState != RenderDeviceState::Lost &&
+            (!imageAcquired_ || capabilities_.deviceState == RenderDeviceState::Ready))
+            finish_frame_commands();
+        if (imageAcquired_ && capabilities_.deviceState == RenderDeviceState::Ready)
+            capabilities_.deviceState = RenderDeviceState::NeedsResize;
+        activeCommandBuffer_ = VK_NULL_HANDLE;
+        pendingCommandBuffer_ = VK_NULL_HANDLE;
+        pendingQueue_ = VK_NULL_HANDLE;
+        pendingCommandPool_ = VK_NULL_HANDLE;
+        pendingBatchIndex_ = UINT32_MAX;
+        pendingWaitBatches_.clear();
+        pendingBatchUploadWaitValue_ = 0;
+        pendingBatchWaitsForAcquire_ = false;
         activeQueue_ = VK_NULL_HANDLE;
         currentBatchWaitsForAcquire_ = false;
         currentWaitBatches_.clear();
@@ -5384,6 +5581,12 @@ class VulkanBackend final : public IRenderBackend {
             vkDeviceWaitIdle(device_);
             collect_garbage();
         }
+    }
+    GpuTimeSample gpu_time_sample() const noexcept override {
+        return GpuTimeSample::from_passes(stats_.frames, stats_.gpuPassNanoseconds);
+    }
+    RenderPassCounters pass_counters() const noexcept override {
+        return {stats_.drawCalls, stats_.barriers};
     }
     RenderStats stats() const noexcept override {
         return stats_;

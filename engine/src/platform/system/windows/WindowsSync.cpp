@@ -20,7 +20,9 @@ struct SyncBackendToken {
 };
 SyncBackendToken g_sync_backend_token;
 
-constexpr DWORD kThreadResumeFailed = 0xFFFFFFFFu;
+bool invalid_kernel_name(const std::string &name, const std::wstring &wide) {
+    return !name.empty() && (wide.empty() || wide.find(L'\0') != std::wstring::npos);
+}
 
 } // namespace
 
@@ -35,6 +37,10 @@ class WindowsMutex final : public IMutex {
         if (!options.name.empty()) {
             // Named objects must be kernel mutexes so they can be shared.
             const std::wstring wide_name = wide_from_utf8(options.name);
+            if (invalid_kernel_name(options.name, wide_name)) {
+                error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid mutex name");
+                return;
+            }
             handle_ = CreateMutexW(nullptr, FALSE, wide_name.c_str());
             if (handle_ == nullptr) {
                 error_ = win32_error(ErrorCode::SystemFailure, "CreateMutexW");
@@ -109,8 +115,11 @@ class WindowsMutex final : public IMutex {
             return TryEnterCriticalSection(&critical_section_) != FALSE;
         case Kind::SrwLock:
             return TryAcquireSRWLockExclusive(&srw_lock_) != FALSE;
-        case Kind::KernelMutex:
-            return WaitForSingleObject(handle_, 0) == WAIT_OBJECT_0;
+        case Kind::KernelMutex: {
+            const auto result = WaitForSingleObject(handle_, 0);
+            // Both results transfer ownership and require a matching unlock.
+            return result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+        }
         case Kind::Invalid:
             return false;
         }
@@ -183,8 +192,8 @@ class WindowsConditionVariable final : public IConditionVariable {
         const DWORD milliseconds = win32_timeout(timeout);
         switch (native_mutex->kind()) {
         case WindowsMutex::Kind::CriticalSection:
-            return SleepConditionVariableCS(&condition_variable_,
-                                            native_mutex->critical_section(), milliseconds) != FALSE;
+            return SleepConditionVariableCS(&condition_variable_, native_mutex->critical_section(),
+                                            milliseconds) != FALSE;
         case WindowsMutex::Kind::SrwLock:
             return SleepConditionVariableSRW(&condition_variable_, native_mutex->srw_lock(),
                                              milliseconds, 0) != FALSE;
@@ -224,6 +233,10 @@ class WindowsSemaphore final : public ISemaphore {
             return;
         }
         const std::wstring wide_name = wide_from_utf8(options.name);
+        if (invalid_kernel_name(options.name, wide_name)) {
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid semaphore name");
+            return;
+        }
         handle_ = CreateSemaphoreW(nullptr, options.initial_count, options.maximum_count,
                                    wide_name.empty() ? nullptr : wide_name.c_str());
         if (handle_ == nullptr)
@@ -249,8 +262,8 @@ class WindowsSemaphore final : public ISemaphore {
     }
 
     bool wait_for(Nanoseconds timeout) override {
-        return handle_ != nullptr && WaitForSingleObject(handle_, win32_timeout(timeout)) ==
-                                        WAIT_OBJECT_0;
+        return handle_ != nullptr &&
+               WaitForSingleObject(handle_, win32_timeout(timeout)) == WAIT_OBJECT_0;
     }
 
     bool try_wait() override {
@@ -258,8 +271,21 @@ class WindowsSemaphore final : public ISemaphore {
     }
 
     void post(std::int32_t count) override {
-        if (handle_ != nullptr && count > 0)
-            (void)ReleaseSemaphore(handle_, count, nullptr);
+        if (handle_ == nullptr || count <= 0 || ReleaseSemaphore(handle_, count, nullptr))
+            return;
+        if (GetLastError() != ERROR_TOO_MANY_POSTS)
+            return;
+        // Win32 rejects the entire overfull batch. Fill the remaining capacity
+        // in logarithmically many calls, including for existing named objects
+        // whose maximum might differ from the options passed to the factory.
+        for (std::int32_t step = 1 << 30; step > 0; step >>= 1) {
+            if (step > count)
+                continue;
+            if (ReleaseSemaphore(handle_, step, nullptr))
+                count -= step;
+            else if (GetLastError() != ERROR_TOO_MANY_POSTS)
+                break;
+        }
     }
 
     void *native_handle() noexcept override {
@@ -280,11 +306,17 @@ class WindowsEvent final : public IEvent {
         : manual_reset_(options.manual_reset),
           auto_signalled_(!options.manual_reset && options.initial_state) {
         const std::wstring wide_name = wide_from_utf8(options.name);
+        if (invalid_kernel_name(options.name, wide_name)) {
+            error_ = make_error(ErrorCode::InvalidArgument, 0, "invalid event name");
+            return;
+        }
         handle_ = CreateEventW(nullptr, options.manual_reset ? TRUE : FALSE,
                                options.initial_state ? TRUE : FALSE,
                                wide_name.empty() ? nullptr : wide_name.c_str());
         if (handle_ == nullptr)
             error_ = win32_error(ErrorCode::SystemFailure, "CreateEventW");
+        else if (!wide_name.empty() && GetLastError() == ERROR_ALREADY_EXISTS)
+            auto_signalled_ = false; // The caller's initial_state was ignored.
     }
 
     ~WindowsEvent() override {
@@ -303,17 +335,26 @@ class WindowsEvent final : public IEvent {
     void set() override {
         if (handle_ == nullptr)
             return;
-        (void)SetEvent(handle_);
+        if (manual_reset_) {
+            (void)SetEvent(handle_);
+            return;
+        }
+        // A woken waiter must not clear the signal before we publish it locally.
         std::lock_guard<std::mutex> lock(mutex_);
-        auto_signalled_ = true;
+        if (SetEvent(handle_))
+            auto_signalled_ = true;
     }
 
     void reset() override {
         if (handle_ == nullptr)
             return;
-        (void)ResetEvent(handle_);
+        if (manual_reset_) {
+            (void)ResetEvent(handle_);
+            return;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
-        auto_signalled_ = false;
+        if (ResetEvent(handle_))
+            auto_signalled_ = false;
     }
 
     void wait() override {
@@ -412,20 +453,16 @@ namespace {
 
 struct ThreadStartContext {
     ThreadFunction function;
-    ThreadDesc description;
+    std::mutex start;
 };
 
 DWORD WINAPI windows_thread_entry(LPVOID parameter) {
     std::unique_ptr<ThreadStartContext> context(static_cast<ThreadStartContext *>(parameter));
-    if (!context || !context->function)
-        return 0;
-    if (!context->description.name.empty())
-        (void)set_win32_thread_name(GetCurrentThread(), context->description.name);
-    if (context->description.affinity_mask != 0)
-        (void)SetThreadAffinityMask(
-            GetCurrentThread(), static_cast<DWORD_PTR>(context->description.affinity_mask));
-    (void)SetThreadPriority(GetCurrentThread(),
-                            win32_thread_priority(context->description.priority));
+    // The creator sets the initial attributes once, before the user callback.
+    // Avoid a suspended thread that would leak if ResumeThread failed.
+    {
+        std::lock_guard<std::mutex> ready(context->start);
+    }
     context->function();
     return 0;
 }
@@ -456,7 +493,9 @@ class WindowsThread final : public IThread {
     bool join_for(Nanoseconds timeout) override {
         if (handle_ == nullptr)
             return true;
-        const DWORD result = WaitForSingleObject(handle_, win32_timeout(timeout));
+        // Thread IDs can be reused after exit. A poll also handles that case.
+        const DWORD wait = GetCurrentThreadId() == id_ ? 0 : win32_timeout(timeout);
+        const DWORD result = WaitForSingleObject(handle_, wait);
         if (result != WAIT_OBJECT_0)
             return false;
         CloseHandle(handle_);
@@ -517,6 +556,7 @@ namespace {
 
 struct FiberThreadState {
     bool converted{false};
+    bool owns_conversion{false};
     void *owner{nullptr};
     void *current{nullptr};
     std::vector<void *> parents;
@@ -541,14 +581,16 @@ class WindowsFiber final : public IFiber {
     }
 
     void resume() override {
-        if (handle_ == nullptr || finished_)
+        if (handle_ == nullptr || finished_ || running_)
             return;
         if (!t_fiber_state.converted)
             return;
         return_fiber_ = t_fiber_state.current;
         t_fiber_state.parents.push_back(t_fiber_state.current);
+        running_ = true;
         t_fiber_state.current = handle_;
         SwitchToFiber(handle_);
+        running_ = false;
         if (!t_fiber_state.parents.empty())
             t_fiber_state.parents.pop_back();
         t_fiber_state.current = return_fiber_;
@@ -578,6 +620,7 @@ class WindowsFiber final : public IFiber {
     void *return_fiber_{nullptr};
     void *handle_{nullptr};
     bool finished_{false};
+    bool running_{false};
 };
 
 } // namespace
@@ -624,12 +667,12 @@ Result<std::unique_ptr<IThread>> make_windows_thread(const ThreadDesc &desc,
 
     auto context = std::make_unique<ThreadStartContext>();
     context->function = std::move(function);
-    context->description = desc;
-    ThreadStartContext *raw_context = context.get();
+    std::unique_lock<std::mutex> start(context->start);
 
     DWORD id = 0;
-    HANDLE handle = CreateThread(nullptr, desc.stack_size, &windows_thread_entry, raw_context,
-                                 CREATE_SUSPENDED, &id);
+    const DWORD flags = desc.stack_size ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0;
+    HANDLE handle = CreateThread(nullptr, desc.stack_size, &windows_thread_entry, context.get(),
+                                 flags, &id);
     if (handle == nullptr)
         return win32_error(ErrorCode::SystemFailure, "CreateThread");
 
@@ -639,13 +682,7 @@ Result<std::unique_ptr<IThread>> make_windows_thread(const ThreadDesc &desc,
     if (desc.affinity_mask != 0)
         (void)SetThreadAffinityMask(handle, static_cast<DWORD_PTR>(desc.affinity_mask));
     (void)SetThreadPriority(handle, win32_thread_priority(desc.priority));
-
-    if (ResumeThread(handle) == kThreadResumeFailed) {
-        const DWORD error = GetLastError();
-        CloseHandle(handle);
-        delete raw_context;
-        return win32_error(error, ErrorCode::SystemFailure, "ResumeThread");
-    }
+    start.unlock();
     return std::unique_ptr<IThread>(new WindowsThread(handle, id));
 }
 
@@ -666,6 +703,7 @@ bool WindowsSystem::convert_current_thread_to_fiber() {
     if (t_fiber_state.converted)
         return true;
     void *owner = ConvertThreadToFiber(nullptr);
+    const bool owns_conversion = owner != nullptr;
     if (owner == nullptr) {
         if (GetLastError() != ERROR_ALREADY_FIBER)
             return false;
@@ -674,6 +712,7 @@ bool WindowsSystem::convert_current_thread_to_fiber() {
             return false;
     }
     t_fiber_state.converted = true;
+    t_fiber_state.owns_conversion = owns_conversion;
     t_fiber_state.owner = owner;
     t_fiber_state.current = owner;
     t_fiber_state.parents.clear();
@@ -685,7 +724,7 @@ bool WindowsSystem::revert_current_thread_from_fiber() {
         return true;
     if (!t_fiber_state.parents.empty() || t_fiber_state.current != t_fiber_state.owner)
         return false;
-    if (!ConvertFiberToThread())
+    if (t_fiber_state.owns_conversion && !ConvertFiberToThread())
         return false;
     t_fiber_state = FiberThreadState{};
     return true;

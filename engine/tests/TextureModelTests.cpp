@@ -1,8 +1,49 @@
 #include "shinkou/render/TextureModel.h"
+#include "../src/render/backends/NativeTextureCache.h"
 #include <iostream>
 #include <limits>
 
 using namespace shinkou::render;
+
+namespace {
+bool cache_retires_old_textures() {
+    struct TextureRecord {
+        ResourceKind kind;
+        std::uint32_t id;
+    };
+    NativeTextureCache<TextureRecord> cache;
+    std::vector<std::uint32_t> retired;
+    const auto retire = [&](TextureRecord &record) { retired.push_back(record.id); };
+    constexpr std::size_t limit = 64u * 1024u * 1024u;
+    // Synthetic allocation costs exercise the real budget without allocating GPU memory.
+    for (std::uint32_t id = 1; id <= 5; ++id) {
+        const ResourceHandle handle{id, ResourceKind::Texture2D};
+        TextureRecord record{handle.kind, id};
+        cache.track(handle, TextureDesc{id, 1}, limit);
+        if (!cache.recycle(handle, record, retire))
+            return false;
+    }
+    const ResourceHandle next{6, ResourceKind::Texture2D};
+    if (retired != std::vector<std::uint32_t>{1} || cache.take(next, TextureDesc{1, 1}))
+        return false;
+    TextureDesc initialized{2, 1};
+    initialized.initialData.resize(8);
+    if (cache.take(next, initialized))
+        return false;
+    for (int frame = 0; frame < 3; ++frame)
+        cache.begin_frame(retire);
+    auto hit = cache.take(next, TextureDesc{2, 1});
+    if (!hit || hit->id != 2 || !cache.recycle(next, *hit, retire))
+        return false;
+    if (!cache.evict_one([](const auto &record) { return record.id == 4; }, retire))
+        return false;
+    cache.begin_frame(retire);
+    if (retired != std::vector<std::uint32_t>{1, 4, 3, 5})
+        return false;
+    cache.clear(retire);
+    return retired == std::vector<std::uint32_t>{1, 4, 3, 5, 2};
+}
+} // namespace
 
 int main() {
     const auto capabilities = TextureCapabilities::common();
@@ -132,6 +173,21 @@ int main() {
             TextureDimension::Texture2D, 1, TextureFormat::RGBA16Float}) != TextureFormat::RGBA16Float ||
         texture_format_bytes_per_pixel(TextureFormat::RGBA16Float) != 8u ||
         texture_format_bytes_per_pixel(TextureFormat::BC7RGBAUnorm) != 0u) return 11;
+
+    std::size_t bytes = 0;
+    if (!texture_storage_bytes(cubeArray, bytes) || bytes != 64u * 64u * 12u * 4u) return 26;
+    if (!texture_storage_bytes(msaa, bytes) || bytes != 1920u * 1920u * 4u * 4u) return 27;
+    // BC1 mips 7x5, 3x2 and 1x1 occupy four, one and one complete blocks.
+    if (!texture_storage_bytes(TextureDesc{7, 5, 1, 0, "bc1"}, bytes) || bytes != 48u) return 28;
+    if (texture_storage_bytes(TextureDesc{UINT32_MAX, UINT32_MAX}, bytes) || bytes) return 29;
+    if (!cache_retires_old_textures()) return 30;
+    TextureDesc uploaded = cubeArray;
+    uploaded.initialData.resize(16);
+    uploaded.initialSubresources.push_back({0, 1, 1, 1, 4, {1, 2, 3, 4}});
+    const auto metadata = std::get<TextureDesc>(resource_metadata(uploaded));
+    if (!metadata.initialData.empty() || !metadata.initialSubresources.empty() ||
+        metadata.dimension != uploaded.dimension || metadata.layers != uploaded.layers ||
+        uploaded.initialData.size() != 16 || uploaded.initialSubresources.size() != 1) return 31;
 
     std::cout << "texture model tests passed\n";
     return 0;

@@ -372,7 +372,7 @@ void SimplePhysicsWorld::simulate(float dt) {
 
             ShapeDesc fallback;
             const ShapeDesc &shape = shape_at(body.desc, 0, fallback);
-            if (shape.type == ShapeType::Box &&
+            if (shape.simulationEnabled && shape.type == ShapeType::Box &&
                 body.desc.position.y - std::abs(shape.halfExtents.y) < 0.0f) {
                 body.desc.position.y = std::abs(shape.halfExtents.y);
                 if (body.desc.velocity.y < 0.0f)
@@ -393,7 +393,7 @@ void SimplePhysicsWorld::simulate(float dt) {
             continue;
         ShapeDesc leftFallback;
         const ShapeDesc &leftShape = shape_at(left.desc, 0, leftFallback);
-        if (leftShape.type != ShapeType::Box)
+        if (!leftShape.simulationEnabled || leftShape.type != ShapeType::Box)
             continue;
 
         for (std::size_t rightIndex = leftIndex + 1; rightIndex < bodies_.size(); ++rightIndex) {
@@ -402,7 +402,8 @@ void SimplePhysicsWorld::simulate(float dt) {
                 continue;
             ShapeDesc rightFallback;
             const ShapeDesc &rightShape = shape_at(right.desc, 0, rightFallback);
-            if (rightShape.type != ShapeType::Box || !filters_allow(leftShape, rightShape))
+            if (!rightShape.simulationEnabled || rightShape.type != ShapeType::Box ||
+                !filters_allow(leftShape, rightShape))
                 continue;
 
             const BoxContact contact =

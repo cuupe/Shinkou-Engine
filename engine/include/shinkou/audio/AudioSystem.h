@@ -2,40 +2,23 @@
 
 #include "shinkou/Math.h"
 #include "shinkou/Types.h"
-#include "shinkou/core/Handle.h"
-#include "shinkou/audio/AudioDSP.h"
+#include "shinkou/audio/AudioMixer.h"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace shinkou::audio {
 
-using AudioAssetId = std::uint32_t;
-using AudioVoiceId = std::uint32_t;
-using AudioTrackId = std::uint32_t;
-
-constexpr std::uint32_t AudioHandleIndexBits = 16;
-constexpr std::uint32_t AudioHandleIndexMask = (1u << AudioHandleIndexBits) - 1u;
-constexpr std::uint32_t AudioHandleGenerationMask = AudioHandleIndexMask;
-using AudioHandleCodec = core::PackedHandleCodec<std::uint32_t, AudioHandleIndexBits>;
-constexpr std::uint32_t make_audio_handle(std::uint32_t index, std::uint32_t generation) noexcept {
-    return AudioHandleCodec::pack(index, generation);
-}
-constexpr std::uint32_t audio_handle_index(std::uint32_t handle) noexcept {
-    return AudioHandleCodec::index(handle);
-}
-constexpr std::uint32_t audio_handle_generation(std::uint32_t handle) noexcept {
-    return AudioHandleCodec::generation(handle);
-}
-
-enum class AudioBus : std::uint8_t { Master = 0, Music, Sfx, Voice, Ambient, UI, Count };
-
 enum class AudioVoiceState : std::uint8_t { Invalid, Playing, Paused, Stopped, Finished };
+
+enum class AudioVoicePolicy : std::uint8_t { Reject, StealLowestPriority };
+enum class AudioAttenuation : std::uint8_t { Inverse, Linear, Exponential, None };
 
 struct AudioConfig {
     std::filesystem::path assetRoot{};
@@ -46,6 +29,9 @@ struct AudioConfig {
     std::uint32_t outputChannels{2};
     std::uint32_t maxAssets{4096};
     std::uint32_t maxTracks{64};
+    AudioVoicePolicy voicePolicy{AudioVoicePolicy::Reject};
+    std::uint32_t mixerRampFrames{128};
+    bool enableMeters{true};
 };
 
 struct AudioAssetDesc {
@@ -53,6 +39,8 @@ struct AudioAssetDesc {
     bool streaming{false};
     bool preload{false};
     AudioFormat preferredFormat{};
+    // Optional immutable in-memory source. Mutually exclusive with files and streaming.
+    std::shared_ptr<const AudioPcmBuffer> pcm{};
 };
 
 // Runtime capability snapshot for one loaded audio resource. Metadata is
@@ -64,6 +52,8 @@ struct AudioAssetInfo {
     bool durationKnown{false};
     double durationSeconds{0.0};
     bool seekable{false};
+    std::uint32_t sampleRate{};
+    std::uint32_t channels{};
 };
 
 struct AudioPlayParams {
@@ -82,6 +72,16 @@ struct AudioPlayParams {
     float minDistance{1.0f};
     float maxDistance{100.0f};
     float rolloff{1.0f};
+    std::uint8_t priority{128}; // Higher wins. Oldest is evicted first on a tie.
+    std::uint32_t maxInstances{}; // Zero means no per-asset limit.
+    bool protectVoice{};
+    bool virtualizeBeyondMaxDistance{}; // Keep timeline, suspend mixing when out of range.
+    AudioAttenuation attenuation{AudioAttenuation::Inverse};
+    float dopplerFactor{1.0f};
+    math::Vec3 direction{0, 0, 1};
+    float innerConeRadians{math::TwoPi}, outerConeRadians{math::TwoPi}, outerConeGain{};
+    std::uint64_t startFrame{}; // Absolute mixer time. Zero starts immediately.
+    std::uint64_t loopBeginFrame{}, loopEndFrame{}; // Decoded mix-rate PCM, exclusive end, zero = full file.
 };
 
 struct AudioBusSnapshot {
@@ -114,6 +114,9 @@ struct AudioDiagnostics {
     std::uint64_t mixedFrames{0};
     std::uint64_t underruns{0};
     float mixCpuMilliseconds{0.0f};
+    float maxMixCpuMilliseconds{};
+    std::uint64_t overBudgetBlocks{}, rejectedGraphs{};
+    std::uint32_t stolenVoices{}, virtualVoices{};
 };
 
 struct AudioListener {
@@ -137,6 +140,12 @@ class IAudioBackend {
         info.streaming = asset.streaming;
         return info;
     }
+    virtual bool preload(const AudioAssetDesc &) { return true; }
+    virtual bool supports_pcm_assets() const noexcept { return false; }
+    virtual void release_asset(const AudioAssetDesc &) {}
+    virtual const AudioMixer *mixer() const noexcept { return nullptr; }
+    virtual bool apply_mix(AudioMixSnapshot, std::uint32_t) { return false; }
+    virtual bool render_offline(float *, std::uint32_t) { return false; }
     virtual AudioVoiceId play(const AudioAssetDesc &asset, const AudioPlayParams &params) = 0;
     virtual void stop(AudioVoiceId voice, Seconds fadeOutSeconds) = 0;
     virtual void pause(AudioVoiceId voice) = 0;
@@ -194,9 +203,21 @@ class AudioSystem final {
     std::unique_ptr<IAudioBackend> backend_;
     AudioConfig config_{};
     std::vector<AssetSlot> assets_;
+    std::array<std::unordered_map<std::filesystem::path, AudioAssetId>, 2> assetIndex_;
     std::vector<std::uint32_t> freeAssets_;
     std::vector<AudioVoiceId> voiceHandles_;
     std::vector<AudioAssetId> voiceAssets_;
+    struct VoiceMeta {
+        AudioBus bus{};
+        AudioTrackId track{};
+        std::uint64_t sequence{};
+        std::uint8_t priority{};
+        bool protect{};
+    };
+    std::vector<VoiceMeta> voiceMeta_;
+    std::uint64_t sequence_{};
+    std::uint32_t dropped_{}, stolen_{}, voiceCount_{};
+    std::array<AudioBusSnapshot, AudioBusCount> buses_{};
     struct TrackSlot {
         AudioTrackSnapshot snapshot{};
         std::string name{};
@@ -208,10 +229,8 @@ class AudioSystem final {
     std::uint32_t trackCount_{0};
     bool initialized_{false};
     std::string lastError_;
-    AudioDiagnostics diagnostics_{};
 
     std::filesystem::path resolve_path(const std::filesystem::path &path) const;
-    AudioAssetId find_asset(const std::filesystem::path &path, bool streaming) const;
     void forget_finished_voices();
 
   public:
@@ -228,6 +247,7 @@ class AudioSystem final {
 
     AudioAssetId load(const AudioAssetDesc &asset);
     AudioAssetId load(std::filesystem::path path, bool streaming = false);
+    AudioAssetId load_pcm(AudioPcmBuffer pcm);
     void unload(AudioAssetId asset);
     bool is_loaded(AudioAssetId asset) const noexcept;
     AudioAssetInfo asset_info(AudioAssetId asset) const noexcept;
@@ -256,6 +276,19 @@ class AudioSystem final {
     void set_bus_volume(AudioBus bus, float volume);
     void set_bus_muted(AudioBus bus, bool muted);
     void set_bus_effects(AudioBus bus, std::vector<AudioEffectDesc> effects);
+    bool try_set_bus_effects(AudioBus bus, std::vector<AudioEffectDesc> effects);
+    bool set_bus_solo(AudioBus bus, bool solo);
+    bool set_track_solo(AudioTrackId track, bool solo);
+    bool try_set_track_effects(AudioTrackId track, std::vector<AudioEffectDesc> effects);
+
+    // Capture and edit on the control thread. Apply requires the same set of live track IDs.
+    bool supports_mixing() const noexcept;
+    AudioMixSnapshot mix_snapshot() const;
+    bool apply_mix(AudioMixSnapshot snapshot, std::uint32_t rampFrames = 128);
+    AudioMeter bus_meter(AudioBus bus) const noexcept;
+    AudioMeter track_meter(AudioTrackId track) const noexcept;
+    // Only available on a device-free miniaudio engine (startDevice=false).
+    bool render_offline(AudioRealtimeBuffer output);
     AudioTrackId create_track(AudioTrackDesc desc = {});
     void destroy_track(AudioTrackId track);
     void set_track_volume(AudioTrackId track, float volume);
@@ -263,9 +296,7 @@ class AudioSystem final {
     void set_track_effects(AudioTrackId track, std::vector<AudioEffectDesc> effects);
     AudioTrackSnapshot track_snapshot(AudioTrackId track) const;
     AudioBusSnapshot bus_snapshot(AudioBus bus) const;
-    AudioDiagnostics diagnostics() const noexcept {
-        return diagnostics_;
-    }
+    AudioDiagnostics diagnostics() const noexcept;
 
     bool initialized() const noexcept {
         return initialized_;
@@ -279,4 +310,5 @@ class AudioSystem final {
 };
 
 std::unique_ptr<IAudioBackend> create_audio_backend();
+std::unique_ptr<IAudioBackend> create_null_audio_backend();
 } // namespace shinkou::audio

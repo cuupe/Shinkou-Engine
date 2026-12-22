@@ -11,8 +11,6 @@
 
 namespace shinkou::platform {
 
-
-
 const char *to_string(OperatingSystem value) noexcept {
     switch (value) {
     case OperatingSystem::Unknown:

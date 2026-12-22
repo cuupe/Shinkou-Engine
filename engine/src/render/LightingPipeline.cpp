@@ -254,6 +254,10 @@ LightBinningPlan build_light_binning(const RenderView &view,
         fail(error, validationError);
         return result;
     }
+    if (description.mode == LightBinningMode::Disabled) {
+        result.valid = true;
+        return result;
+    }
     result.tileCountX = 1u + (description.viewportWidth - 1u) / description.tileSize;
     result.tileCountY = 1u + (description.viewportHeight - 1u) / description.tileSize;
     result.sliceCount =
@@ -265,19 +269,36 @@ LightBinningPlan build_light_binning(const RenderView &view,
     }
     const auto binCount = static_cast<std::size_t>(tileCount) * result.sliceCount;
     result.bins.resize(binCount);
-    std::vector<std::vector<std::uint32_t>> perBin(binCount);
-    // Allocate a bin payload only when a light actually intersects it.
-    // Empty scenes must not allocate maxLightsPerBin for every screen cluster.
-
+    if (lights.empty()) {
+        result.valid = true;
+        return result;
+    }
+    // Count first, then fill a single compact index buffer in source order.
+    // Keep projected bounds per visible light, never a heap allocation per bin.
+    struct Coverage {
+        std::uint32_t light, x0, x1, y0, y1, z0, z1;
+    };
+    std::vector<Coverage> coverage;
+    const auto visit = [&](const Coverage &area, auto accept) {
+        for (auto z = area.z0; z <= area.z1; ++z) {
+            for (auto y = area.y0; y <= area.y1; ++y) {
+                auto index = result.bin_index(area.x0, y, z);
+                for (auto x = area.x0; x <= area.x1; ++x)
+                    if (!accept(result.bins[index++]))
+                        return false;
+            }
+        }
+        return true;
+    };
     std::size_t storedIndices = 0;
-    const auto append = [&](auto &bin, std::uint32_t lightIndex) {
-        if (bin.size() >= description.maxLightsPerBin) {
+    const auto count = [&](LightBinRange &bin) {
+        if (bin.count >= description.maxLightsPerBin) {
             ++result.droppedLightCount;
             return true;
         }
         if (storedIndices >= std::min<std::size_t>(UINT32_MAX, description.maxLightIndexCount))
             return false;
-        bin.push_back(lightIndex);
+        ++bin.count;
         ++storedIndices;
         return true;
     };
@@ -294,46 +315,36 @@ LightBinningPlan build_light_binning(const RenderView &view,
             ++result.directionalLightCount;
             if (!description.includeDirectionalLights)
                 continue;
-            for (auto &bin : perBin) {
-                if (!append(bin, static_cast<std::uint32_t>(lightIndex))) {
-                    fail(error, "light binning exceeds its index memory budget");
-                    return result;
-                }
-            }
-            continue;
+            coverage.push_back({static_cast<std::uint32_t>(lightIndex), 0, result.tileCountX - 1,
+                                0, result.tileCountY - 1, 0, result.sliceCount - 1});
+        } else {
+            const auto bounds = screen_bounds(view, light, description);
+            if (!bounds.visible)
+                continue;
+            coverage.push_back({static_cast<std::uint32_t>(lightIndex),
+                                bounds.minX / description.tileSize, bounds.maxX / description.tileSize,
+                                bounds.minY / description.tileSize, bounds.maxY / description.tileSize,
+                                depth_slice(bounds.minDepth, description, result.sliceCount),
+                                depth_slice(bounds.maxDepth, description, result.sliceCount)});
         }
-        const auto bounds = screen_bounds(view, light, description);
-        if (!bounds.visible)
-            continue;
-        const auto minTileX = bounds.minX / description.tileSize;
-        const auto maxTileX = std::min(result.tileCountX - 1u, bounds.maxX / description.tileSize);
-        const auto minTileY = bounds.minY / description.tileSize;
-        const auto maxTileY = std::min(result.tileCountY - 1u, bounds.maxY / description.tileSize);
-        const auto minSlice = depth_slice(bounds.minDepth, description, result.sliceCount);
-        const auto maxSlice = depth_slice(bounds.maxDepth, description, result.sliceCount);
-        for (std::uint32_t slice = minSlice; slice <= maxSlice; ++slice) {
-            for (std::uint32_t tileY = minTileY; tileY <= maxTileY; ++tileY) {
-                for (std::uint32_t tileX = minTileX; tileX <= maxTileX; ++tileX) {
-                    auto &bin = perBin[result.bin_index(tileX, tileY, slice)];
-                    if (!append(bin, static_cast<std::uint32_t>(lightIndex))) {
-                        fail(error, "light binning exceeds its index memory budget");
-                        return result;
-                    }
-                }
-            }
+        if (!visit(coverage.back(), count)) {
+            fail(error, "light binning exceeds its index memory budget");
+            return result;
         }
     }
-
-    std::size_t totalIndices = 0;
-    for (const auto &bin : perBin)
-        totalIndices += bin.size();
-    result.lightIndices.reserve(totalIndices);
-    for (std::size_t index = 0; index < perBin.size(); ++index) {
-        result.bins[index].offset = static_cast<std::uint32_t>(result.lightIndices.size());
-        result.bins[index].count = static_cast<std::uint32_t>(perBin[index].size());
-        result.lightIndices.insert(result.lightIndices.end(), perBin[index].begin(),
-                                   perBin[index].end());
+    result.lightIndices.resize(storedIndices);
+    std::uint32_t offset = 0;
+    for (auto &bin : result.bins) {
+        bin.offset = offset;
+        offset += bin.count;
+        bin.count = 0;
     }
+    for (const auto &area : coverage)
+        visit(area, [&](LightBinRange &bin) {
+            if (bin.count < description.maxLightsPerBin)
+                result.lightIndices[bin.offset + bin.count++] = area.light;
+            return true;
+        });
     result.valid = true;
     return result;
 }

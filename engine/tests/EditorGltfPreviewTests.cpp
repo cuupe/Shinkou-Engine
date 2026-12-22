@@ -1,8 +1,10 @@
 #include "shinkou/editor/EditorModelPreview.h"
+#include "shinkou/editor/EditorModelPreviewScene.h"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -112,6 +114,281 @@ std::string animated_triangle_json() {
     return json;
 }
 
+void check_animation_interpolation(const std::filesystem::path &root,
+                                   const shinkou::editor::FileSystemService &files) {
+    using namespace shinkou::animation;
+    auto bytes = triangle_binary();
+    bytes.resize(36); // POSITION only
+    const float channels[]{
+        0, 2, // seconds
+        0, 0, 0,  0, 1, 1,  0, 0, 4, // cubic translation (in, value, out)
+        0, 0, -2, 2, 3, 3,  0, 0, 0,
+        0, 0, 0, 0,  0, 0, 0, 1,  2, 3, 4, 0, // cubic rotation
+        0, -1, 0, 0, 0, 0, 0, 1,  0, 0, 0, 0,
+        2, 3, 4,  4, 6, 8 // stepped scale
+    };
+    for (float value : channels)
+        append_f32(bytes, value);
+    assert(bytes.size() == 236);
+    // Identity and a half turn about X, stored in all four packed formats.
+    bytes.insert(bytes.end(), {
+        0, 0, 0, 127,  128, 0, 0, 0,
+        0, 0, 0, 255,  255, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 255, 127,  0, 128, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 255, 255,  255, 255, 0, 0, 0, 0, 0, 0
+    });
+    assert(bytes.size() == 284);
+    {
+        std::ofstream binary(root / "assets/curves.bin", std::ios::binary);
+        binary.write(reinterpret_cast<const char *>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+    }
+    const std::string json = R"json({
+      "asset":{"version":"2.0"},
+      "buffers":[{"byteLength":284,"uri":"curves.bin"}],
+      "bufferViews":[
+        {"buffer":0,"byteOffset":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":8},
+        {"buffer":0,"byteOffset":44,"byteLength":72},
+        {"buffer":0,"byteOffset":116,"byteLength":96},
+        {"buffer":0,"byteOffset":212,"byteLength":24},
+        {"buffer":0,"byteOffset":236,"byteLength":48}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR"},
+        {"bufferView":2,"componentType":5126,"count":6,"type":"VEC3"},
+        {"bufferView":3,"componentType":5126,"count":6,"type":"VEC4"},
+        {"bufferView":4,"componentType":5126,"count":2,"type":"VEC3"}
+      ],
+      "nodes":[{"mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+      "animations":[{"samplers":[
+        {"input":1,"output":2,"interpolation":"CUBICSPLINE"},
+        {"input":1,"output":3,"interpolation":"CUBICSPLINE"},
+        {"input":1,"output":4,"interpolation":"STEP"}
+      ],"channels":[
+        {"sampler":0,"target":{"node":0,"path":"translation"}},
+        {"sampler":1,"target":{"node":0,"path":"rotation"}},
+        {"sampler":2,"target":{"node":0,"path":"scale"}}
+      ]}]
+    })json";
+    const auto load = [&](const std::string &source) {
+        return shinkou::editor::load_editor_gltf_preview_bytes(
+            files, "assets/curves.gltf", std::vector<std::uint8_t>(source.begin(), source.end()),
+            43, 103);
+    };
+    const auto curves = load(json);
+    assert(curves.snapshot && curves.snapshot->valid() && curves.snapshot->animationSkeleton);
+    const auto &animation = curves.snapshot->animations->front();
+    assert(animation.cpuPlayable && animation.cpuClip && animation.playableChannelCount == 3);
+    const auto &track = animation.cpuClip->track(0);
+    assert(track.positionInterpolation == Interpolation::CubicSpline &&
+           track.rotationInterpolation == Interpolation::CubicSpline &&
+           track.scaleInterpolation == Interpolation::Step && track.scaleTangents.empty());
+    assert(track.positionTangents[0].out.z == -4 && track.positionTangents[1].in.z == 2);
+    assert(track.rotationTangents[0].out.x == -2 && track.rotationTangents[0].out.y == -3 &&
+           track.rotationTangents[0].out.z == 4 && track.rotationTangents[1].in.y == 1);
+    Animator animator(*curves.snapshot->animationSkeleton);
+    const bool attached = animator.set_clip(animation.cpuClip.get());
+    assert(attached);
+    animator.seek(1.0f);
+    const auto &mid = animator.pose().local.front();
+    assert(std::abs(mid.position.z + 3.5f) < 1.0e-5f && mid.scale.z == 4);
+    const auto expected = shinkou::math::Normalize(shinkou::math::Quat{-0.5f, -1, 1, 1});
+    assert(std::abs(shinkou::math::Dot(mid.rotation, expected) - 1.0f) < 1.0e-5f);
+    animator.seek(2.0f);
+    assert(animator.pose().local.front().scale.z == 8);
+
+    const std::string floatRotation = R"("bufferView":3,"componentType":5126,"count":6)";
+    const std::string cubic = R"("output":3,"interpolation":"CUBICSPLINE")";
+    const int offsets[]{0, 8, 16, 32};
+    for (int index = 0; index < 4; ++index) {
+        auto packed = json;
+        packed.replace(packed.find(cubic), cubic.size(), R"("output":3)");
+        const auto descriptor = R"("bufferView":5,"componentType":)" + std::to_string(5120 + index) +
+                                R"(,"byteOffset":)" + std::to_string(offsets[index]) +
+                                R"(,"normalized":true,"count":2)";
+        packed.replace(packed.find(floatRotation), floatRotation.size(), descriptor);
+        const auto result = load(packed);
+        assert(result.snapshot && result.snapshot->animations->front().cpuPlayable);
+        const auto &decoded = result.snapshot->animations->front().cpuClip->track(0);
+        assert(decoded.rotationInterpolation == Interpolation::Linear &&
+               decoded.rotations[0].value.w == 1 &&
+               decoded.rotations[1].value.x == (index % 2 == 0 ? 1 : -1));
+    }
+
+    const auto changed = [&](const std::string &from, const std::string &to) {
+        auto modified = json;
+        modified.replace(modified.find(from), from.size(), to);
+        return load(modified);
+    };
+    assert(changed(R"("count":6)", R"("count":5)").error.find("key count") != std::string::npos);
+    // Point both times into the first all-zero tangent.
+    assert(changed(R"("byteOffset":36)", R"("byteOffset":44)").error.find("input times") !=
+           std::string::npos);
+    assert(changed(R"("byteOffset":116)", R"("byteOffset":100)").error.find("degenerate") !=
+           std::string::npos);
+    assert(changed(R"("sampler":2,"target":{"node":0,"path":"scale")",
+                   R"("sampler":0,"target":{"node":0,"path":"translation")")
+               .error.find("duplicate") != std::string::npos);
+    const auto unsupported = changed("STEP", "UNKNOWN");
+    assert(unsupported.snapshot && !unsupported.snapshot->animations->front().cpuPlayable &&
+           !unsupported.snapshot->animations->front().cpuClip);
+    const auto noNodes = changed(R"("nodes":[{"mesh":0}],)", "");
+    assert(noNodes.snapshot && !noNodes.snapshot->animations->front().cpuPlayable);
+    const auto emptyTable = [&](const std::string &field) {
+        auto modified = json;
+        const auto first = modified.find('[', modified.find(field)) + 1u;
+        modified.erase(first, modified.find(']', first) - first);
+        return load(modified);
+    };
+    const auto emptySamplers = emptyTable("samplers");
+    assert(emptySamplers.error.find("sampler index") != std::string::npos);
+    const auto emptyAccessors = emptyTable("accessors");
+    assert(emptyAccessors.error.find("accessor index") != std::string::npos);
+}
+
+void check_skin_and_morph(const std::filesystem::path &root,
+                          const shinkou::editor::FileSystemService &files) {
+    using namespace shinkou::editor;
+    auto bytes = triangle_binary();
+    bytes.resize(36);
+    // Interleaved, unaligned-safe 8-bit joint indices and normalized weights.
+    for (int i = 0; i < 3; ++i)
+        bytes.insert(bytes.end(), {0, 1, 0, 0, 85, 170, 0, 0});
+    for (int joint = 0; joint < 2; ++joint)
+        for (int k = 0; k < 16; ++k)
+            append_f32(bytes, k % 5 == 0 ? 1.f : k == 14 ? -2.f : 0.f);
+    for (int i = 0; i < 3; ++i) {
+        append_f32(bytes, 1);
+        append_f32(bytes, 0);
+        append_f32(bytes, 0);
+    }
+    append_f32(bytes, 0);
+    append_f32(bytes, 1);
+    for (int i = 0; i < 3; ++i) {
+        append_f32(bytes, 0);
+        append_f32(bytes, 1);
+        append_f32(bytes, 0);
+    }
+    assert(bytes.size() == 268);
+    const std::string json = R"json({
+      "asset":{"version":"2.0"},
+      "buffers":[{"byteLength":268,"uri":"skin.bin"}],
+      "bufferViews":[
+        {"buffer":0,"byteLength":36},
+        {"buffer":0,"byteOffset":36,"byteLength":24,"byteStride":8},
+        {"buffer":0,"byteOffset":60,"byteLength":128},
+        {"buffer":0,"byteOffset":188,"byteLength":36},
+        {"buffer":0,"byteOffset":224,"byteLength":8},
+        {"buffer":0,"byteOffset":232,"byteLength":36}],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+        {"bufferView":1,"componentType":5121,"count":3,"byteOffset":4,"normalized":true,"type":"VEC4"},
+        {"bufferView":2,"componentType":5126,"count":2,"type":"MAT4"},
+        {"bufferView":3,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":4,"componentType":5126,"count":2,"type":"SCALAR"},
+        {"bufferView":5,"componentType":5126,"count":3,"type":"VEC3"}],
+      "nodes":[{"mesh":0,"skin":0,"translation":[90,0,0]},{"translation":[3,0,0]},{"scale":[1,4,1]}],
+      "skins":[{"joints":[2,1],"inverseBindMatrices":3}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":6,"JOINTS_0":1,"WEIGHTS_0":2},
+                                  "targets":[{"POSITION":4,"NORMAL":4}]}]}],
+      "animations":[{"samplers":[{"input":5,"output":5}],
+                     "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}}]}]
+    })json";
+    const auto load = [&]() {
+        std::ofstream out(root / "assets/skin.bin", std::ios::binary);
+        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        out.close();
+        return load_editor_gltf_preview_bytes(files, "assets/skin.gltf",
+            std::vector<std::uint8_t>(json.begin(), json.end()), 99, 100);
+    };
+    const auto result = load();
+    assert(result.snapshot && result.snapshot->skin && result.snapshot->morphs);
+    EditorModelPreviewScene scene;
+    scene.set_snapshot(result.snapshot);
+    const auto first = scene.state();
+    assert(first && first->animationPlayable);
+    scene.seek_animation(0.5f);
+    const auto second = scene.state();
+    const auto point = second->transformedVertices->front();
+    // -1 + 0.5 morph + (2/3)*3 joint translation. Do not reapply the mesh node.
+    assert(std::abs(point.x - 1.5f) < 1e-5f && std::abs(point.z - 2.f) < 1e-5f);
+    assert(std::abs(first->transformedVertices->front().x - 1.f) < 1e-5f);
+    // The blended Y scale is 2. The normal (0.5, 1, 0) therefore becomes
+    // (0.5, 0.5, 0), then gets normalized. The original pose remains intact.
+    assert(first->transformedNormals && first->transformedNormals->front().y == 1.f);
+    assert(second->transformedNormals);
+    const auto n = second->transformedNormals->front();
+    assert(std::abs(n.x - 0.70710678f) < 1e-5f && std::abs(n.y - 0.70710678f) < 1e-5f);
+    scene.orbit({5, 0});
+    assert(scene.state()->transformedVertices == second->transformedVertices);
+    assert(scene.state()->transformedNormals == second->transformedNormals);
+
+    auto variant = [&](std::string text, std::uint64_t stamp) {
+        return load_editor_gltf_preview_bytes(files, "assets/skin.gltf",
+            std::vector<std::uint8_t>(text.begin(), text.end()), 99, stamp);
+    };
+    auto onlyNormal = json;
+    onlyNormal.erase(onlyNormal.find(R"("POSITION":4,)"), std::strlen(R"("POSITION":4,)"));
+    const auto morph = variant(onlyNormal, 101);
+    assert(morph.snapshot && morph.snapshot->morphs && morph.snapshot->morphs->targets.size() == 1);
+    scene.set_snapshot(morph.snapshot);
+    scene.seek_animation(0.5f);
+    const auto normalState = scene.state();
+    assert(normalState && normalState->transformedNormals);
+    assert(std::abs(normalState->transformedVertices->front().x - 1.f) < 1e-5f);
+    assert(std::abs(normalState->transformedNormals->front().x - n.x) < 1e-5f);
+    onlyNormal.erase(onlyNormal.find(R"("NORMAL":6,)"), std::strlen(R"("NORMAL":6,)"));
+    assert(!variant(onlyNormal, 102).snapshot);
+
+    auto noNormals = json;
+    noNormals.erase(noNormals.find(R"("NORMAL":6,)"), std::strlen(R"("NORMAL":6,)"));
+    noNormals.erase(noNormals.find(R"(,"NORMAL":4)"), std::strlen(R"(,"NORMAL":4)"));
+    const auto generated = variant(noNormals, 103);
+    assert(generated.snapshot && !generated.snapshot->normals);
+    scene.set_snapshot(generated.snapshot);
+    assert(scene.state() && scene.state()->transformedNormals);
+    assert(scene.state()->transformedNormals->front().z < -0.99f);
+
+    // A rigid instance and a skinned instance share their source accessors.
+    // The channel belongs to the later node, not the first use of mesh #0.
+    auto repeated = json;
+    repeated.insert(repeated.find(R"("skin":0)"), R"("weights":[0.25],)");
+    const std::string lastNode = R"({"scale":[1,4,1]})";
+    repeated.insert(repeated.find(lastNode) + lastNode.size(),
+                    R"(,{"mesh":0,"translation":[5,0,0]})");
+    repeated.replace(repeated.find(R"("node":0)"), std::strlen(R"("node":0)"), R"("node":3)");
+    const auto instanced = variant(repeated, 104);
+    assert(instanced.snapshot && instanced.snapshot->meshCount == 1 &&
+           instanced.snapshot->objectCount == 2 && instanced.snapshot->vertexCount == 6 &&
+           instanced.snapshot->triangleCount == 2 && instanced.snapshot->primitiveCount == 2);
+    assert(instanced.snapshot->skin && instanced.snapshot->skin->vertex_count() == 6 &&
+           instanced.snapshot->skin->weights()[3].count == 0);
+    scene.set_snapshot(instanced.snapshot);
+    scene.seek_animation(0.5f);
+    const auto pair = scene.state();
+    assert(pair && pair->animationPlayable && pair->transformedVertices && pair->transformedNormals);
+    assert(std::abs((*pair->transformedVertices)[0].x - 1.25f) < 1e-5f);
+    assert(std::abs((*pair->transformedVertices)[3].x - 4.5f) < 1e-5f);
+    assert(std::abs((*pair->transformedVertices)[3].z) < 1e-5f);
+    assert(std::abs((*pair->transformedNormals)[3].x - 0.4472136f) < 1e-5f);
+    assert((*instanced.snapshot->indices)[3] == 3 && (*instanced.snapshot->indices)[4] == 5);
+    auto excessive = repeated;
+    excessive.replace(excessive.find(R"("count":3)"), std::strlen(R"("count":3)"),
+                      R"("count":250002)");
+    const auto rejected = variant(excessive, 105);
+    assert(!rejected.snapshot && rejected.error.find("expanded geometry") != std::string::npos);
+
+    bytes[36] = 2;
+    assert(!load().snapshot);
+    bytes[36] = 0;
+    bytes[40] = bytes[41] = 0;
+    assert(!load().snapshot);
+}
+
 std::vector<std::uint8_t> triangle_glb() {
     auto json = triangle_json();
     const auto uri = json.find(",\"uri\":\"triangle.bin\"");
@@ -174,6 +451,8 @@ int main() {
     std::ofstream(root / "assets/broken.glb", std::ios::binary) << "bad";
 
     shinkou::editor::FileSystemService files(root);
+    check_animation_interpolation(root, files);
+    check_skin_and_morph(root, files);
     const auto gltf = shinkou::editor::load_editor_model_preview(files, "assets/triangle.gltf", 4, 10);
     assert(gltf.snapshot && gltf.snapshot->valid());
     assert(gltf.snapshot->sourceFormat == "gltf" && gltf.snapshot->vertexCount == 3 &&
@@ -249,6 +528,14 @@ int main() {
     auto sourcePoint = shinkou::math::TransformPoint(shinkou::math::TransformMatrix(sourceTransform), {-1,-1,2});
     sourcePoint.z = -sourcePoint.z;
     assert(shinkou::math::Length(enginePoint - sourcePoint) < 1.0e-5f);
+    shinkou::editor::EditorModelPreviewScene rigid;
+    rigid.set_snapshot(basis.snapshot);
+    rigid.seek_animation(0.5f);
+    const auto rigidState = rigid.state();
+    assert(rigidState && rigidState->transformedNormals);
+    const auto expectedNormal = shinkou::math::Rotate(rigid.animator().pose().local[0].rotation,
+                                                      {0, 0, -1});
+    assert(shinkou::math::Length(rigidState->transformedNormals->front() - expectedNormal) < 1e-5f);
 
     const auto glb = shinkou::editor::load_editor_model_preview(files, "assets/triangle.glb", 5, 11);
     assert(glb.snapshot && glb.snapshot->valid());

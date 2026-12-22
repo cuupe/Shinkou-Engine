@@ -65,7 +65,9 @@ TextureDesc image(std::uint32_t width, std::uint32_t height, Domain domain, bool
     result.hdr = domain != Domain::DisplaySRGB;
     result.renderTarget = !compute;
     result.storage = compute;
-    result.colorSpace = domain == Domain::DisplaySRGB ? "srgb" : "linear";
+    result.colorSpace = domain == Domain::DisplaySRGB ? "srgb"
+                        : domain == Domain::DisplayPQ ? "pq"
+                                                      : "linear";
     return result;
 }
 bool valid_texture(const TextureDesc &texture) {
@@ -120,6 +122,16 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         throw std::runtime_error("external scene color requires an explicit depth target");
     if (desc.presentTarget && desc.presentTarget.kind != ResourceKind::Texture2D)
         throw std::runtime_error("present target must be a color texture");
+    const auto outputWidth = desc.outputWidth ? desc.outputWidth : desc.width;
+    const auto outputHeight = desc.outputHeight ? desc.outputHeight : desc.height;
+    const auto &d = desc.display;
+    if (outputWidth > 16384 || outputHeight > 16384 ||
+        static_cast<unsigned>(desc.encoding) > static_cast<unsigned>(DisplayEncoding::HDR10) ||
+        static_cast<unsigned>(d.toneMapper) > static_cast<unsigned>(ToneMapper::Linear) ||
+        !(d.peakNits >= d.paperWhiteNits && d.peakNits <= 10000 && d.paperWhiteNits >= 80 &&
+          d.paperWhiteNits <= 500 && d.sharpness >= 0 && d.sharpness <= 1 && d.contrast >= 0 &&
+          d.contrast <= 2 && d.saturation >= 0 && d.saturation <= 2))
+        throw std::runtime_error("invalid display settings or output dimensions");
     if (desc.shadows.enabled &&
         (!desc.shadows.atlasSize || desc.shadows.cascadeCount < 1 ||
          desc.shadows.cascadeCount > 8 || !std::isfinite(desc.shadows.maxDistance) ||
@@ -147,7 +159,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
                                          "exposure_history"};
     for (const auto &node : stages) {
         if (node.name.empty() || reserved.count(node.name) || !names.insert(node.name).second ||
-            static_cast<unsigned>(node.stage) > static_cast<unsigned>(Stage::Sky))
+            static_cast<unsigned>(node.stage) > static_cast<unsigned>(Stage::Upscale))
             throw std::runtime_error("pipeline stage names must be valid, unique and not reserved");
     }
     auto requests = desc.featureRequests;
@@ -243,7 +255,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             names.count(external.name) || resources.count(external.name))
             throw std::runtime_error(
                 "external pipeline resources require valid handles and unique names");
-        resource(external.name, external.description, external.handle.kind, external.domain,
+        resource(external.name, resource_metadata(external.description), external.handle.kind, external.domain,
                  external.handle, true);
     }
     if (selected(Stage::ShadowCascades)) {
@@ -320,7 +332,8 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
                                 node.stage == Stage::Exposure || node.stage == Stage::MotionBlur;
         const bool compute =
             (imageStage && desc.preferComputePostProcess && desc.capabilities.supportsCompute) ||
-            (node.stage == Stage::Custom && node.queue == RenderQueue::Compute);
+            (node.stage == Stage::Custom && node.queue == RenderQueue::Compute) ||
+            node.stage == Stage::Dlss || node.stage == Stage::Upscale;
         if (imageStage) {
             pass.queue = compute ? RenderQueue::Compute : RenderQueue::Graphics;
             pass.fallback = desc.preferComputePostProcess && !compute;
@@ -458,6 +471,24 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             currentColor = key;
             break;
         }
+        case Stage::Upscale:
+        case Stage::Dlss: {
+            // Vendor upscalers record compute on the graphics queue. Its destination is a UAV.
+            const auto key = source();
+            const auto *layout = std::get_if<TextureDesc>(&resources.at(key).description);
+            if ((node.stage == Stage::Dlss ? !desc.capabilities.supportsDlss :
+                 !(desc.capabilities.hardware.fsrRuntime || desc.capabilities.hardware.xessRuntime)) ||
+                selected(Stage::TAA) || latest.count(Stage::Upscale) ||
+                latest.count(Stage::Dlss) || !layout || layout->width != desc.width ||
+                layout->height != desc.height ||
+                pass.description.inputDomain != Domain::LinearHDR || desc.width > outputWidth ||
+                desc.height > outputHeight || node.output)
+                throw std::runtime_error("invalid temporal upscale stage or incompatible input");
+            access("depth", ResourceUsage::ShaderRead, "depth");
+            access(kind_before(Stage::MotionVectors), ResourceUsage::ShaderRead, "motion_vectors");
+            color_output(Domain::LinearHDR, true, outputWidth, outputHeight);
+            break;
+        }
         case Stage::SSAO:
             access("depth", ResourceUsage::ShaderRead);
             color_output(Domain::Data, false, 0, 0, "rgba8");
@@ -484,17 +515,24 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
                 throw std::runtime_error("motion blur requires an earlier motion-vector stage or a "
                                          "named external motion input");
             const bool temporal = node.stage == Stage::TAA;
+            const bool fullSize = latest.count(Stage::Dlss) || latest.count(Stage::Upscale) ||
+                (desc.temporalUpscale && (temporal || latest.count(Stage::TAA)));
             const auto *exposure =
                 std::get_if<ExposureStageParameters>(&pass.postProcess.parameters);
             const bool temporalExposure =
                 node.stage == Stage::Exposure && exposure && exposure->adaptationRate > 0;
             color_output(node.stage == Stage::Exposure ? Domain::Data : Domain::LinearHDR,
                          node.stage == Stage::SSR || temporal || node.stage == Stage::MotionBlur,
-                         node.stage == Stage::Exposure ? 1u : 0u,
-                         node.stage == Stage::Exposure ? 1u : 0u);
+                         node.stage == Stage::Exposure ? 1u
+                         : fullSize ? outputWidth
+                                                       : 0u,
+                         node.stage == Stage::Exposure ? 1u
+                         : fullSize ? outputHeight
+                                                       : 0u);
             if (temporal || temporalExposure) {
                 const auto &config = pass.postProcess;
-                const auto width = temporal ? desc.width : 1u, height = temporal ? desc.height : 1u;
+                const auto width = temporal ? (fullSize ? outputWidth : desc.width) : 1u;
+                const auto height = temporal ? (fullSize ? outputHeight : desc.height) : 1u;
                 if (!config.historyTexture || !config.historyOutput ||
                     config.historyTexture.id == config.historyOutput.id ||
                     !valid_texture(config.historyDescription) ||
@@ -530,19 +568,29 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             for (const auto kind : {Stage::Bloom, Stage::Exposure, Stage::SSAO})
                 if (selected(kind))
                     access(kind_before(kind), ResourceUsage::ShaderRead, to_string(kind));
-            color_output(Domain::DisplaySRGB, true);
+            color_output(desc.encoding == DisplayEncoding::HDR10   ? Domain::DisplayPQ
+                         : desc.encoding == DisplayEncoding::ScRGB ? Domain::DisplayScRGB
+                                                                   : Domain::DisplaySRGB,
+                         true, outputWidth, outputHeight);
             break;
         case Stage::Present: {
             source();
             pass.description.outputDomain = pass.description.inputDomain;
-            if (pass.description.inputDomain != Domain::DisplaySRGB &&
-                !(desc.presentTarget && desc.presentDescription.format == "rgba16f"))
+            if (desc.encoding != DisplayEncoding::SDR) {
+                const auto domain = desc.encoding == DisplayEncoding::HDR10 ? Domain::DisplayPQ
+                                                                            : Domain::DisplayScRGB;
+                if (pass.description.inputDomain != domain ||
+                    (desc.presentTarget ? desc.presentDescription.format != "rgba16f"
+                                        : desc.capabilities.displayEncoding != desc.encoding))
+                    throw std::runtime_error("HDR presentation requires matching display encoding");
+            } else if (pass.description.inputDomain != Domain::DisplaySRGB &&
+                       !(desc.presentTarget && desc.presentDescription.format == "rgba16f"))
                 throw std::runtime_error(
                     "presentation requires display color or an explicit HDR texture target");
             if (desc.presentTarget) {
                 if (!valid_texture(desc.presentDescription) ||
-                    desc.presentDescription.width != desc.width ||
-                    desc.presentDescription.height != desc.height)
+                    desc.presentDescription.width != outputWidth ||
+                    desc.presentDescription.height != outputHeight)
                     throw std::runtime_error("invalid presentation target layout");
                 resource("present", desc.presentDescription, ResourceKind::Texture2D,
                          pass.description.inputDomain, desc.presentTarget);
@@ -622,6 +670,10 @@ const char *to_string(RenderFeatureGraphStage stage) noexcept {
         return "motion_blur";
     case Stage::Sky:
         return "sky";
+    case Stage::Dlss:
+        return "dlss";
+    case Stage::Upscale:
+        return "upscale";
     }
     return "unknown";
 }
@@ -652,7 +704,14 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::plan(RenderGraph &graph,
 RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
                                                         const RenderFeatureGraphDesc &desc) {
     auto staged = graph;
-    auto result = plan(staged, desc);
+    RenderFeatureGraphPlan result;
+    try {
+        // The staged copy is already isolated until compilation succeeds.
+        result = describe(staged, desc);
+    } catch (const std::exception &failure) {
+        result.error = failure.what();
+        return result;
+    }
     if (!result.valid)
         return result;
     const auto fail = [&](std::string error) {
@@ -700,10 +759,8 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
                 }))
                 return fail("executor duplicates a stage resource access: " + pass.name);
             pass.accesses.push_back(access);
-            const auto resource = std::find_if(
-                staged.resources().begin(), staged.resources().end(),
-                [&](const auto &item) { return item.handle.id == access.resource.id; });
-            if (resource == staged.resources().end())
+            const auto *resource = staged.find_resource(access.resource);
+            if (!resource)
                 return fail("executor accesses an unregistered resource: " + pass.name);
             RenderFeatureGraphResourceContract contract{
                 "executor_" + std::to_string(access.resource.id), access.resource,

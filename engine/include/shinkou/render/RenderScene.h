@@ -6,11 +6,14 @@
 #include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace shinkou::render {
 class Renderer;
 class RenderGraph;
+class PbrMaterialLibrary;
+class SkinningRenderer;
 
 struct TransformComponent {
     math::Transform local{};
@@ -41,6 +44,13 @@ struct MeshRendererComponent {
     std::int32_t vertexOffset{0};
 };
 
+// Optional previous pose for an externally deformed PBR stream. Its handle
+// must match the vertex stream submitted by the same view last frame.
+// Reuse the current handle for a stationary pose, omit on a discontinuity.
+struct DeformedMeshHistory {
+    ResourceHandle previousVertices{};
+};
+
 struct SpriteRendererComponent {
     ResourceHandle texture{};
     ResourceHandle material{};
@@ -68,6 +78,10 @@ struct ShadowSettings {
     float maxDistance{100.0f};
     float bias{0.001f};
     bool enabled{true};
+    // Optional world-space region for a single directional map. Zero uses
+    // the camera frustum. Useful for fixed arenas with moving cameras.
+    math::Vec3 focusCenter{};
+    float focusRadius{};
 };
 
 struct ShadowCascade {
@@ -80,6 +94,13 @@ struct ShadowCascade {
     std::uint32_t atlasSize{0};
 };
 
+// Local single scattering in the forward pass. Zero extinction skips the
+// volume path. The caller supplies animation time so paused views stay still.
+struct VolumetricFog {
+    float density{}; // extinction per world unit
+    float timeSeconds{};
+};
+
 struct RenderView {
     Entity camera{};
     math::Transform transform{};
@@ -88,6 +109,9 @@ struct RenderView {
     math::Mat4 projectionMatrix{math::Mat4::Identity()};
     math::Mat4 viewProjection{math::Mat4::Identity()};
     bool cameraAvailable{false};
+    // Authoring cameras may not have an ECS entity.
+    ObjectId cameraObject{};
+    VolumetricFog fog{};
     bool has_camera() const noexcept {
         return cameraAvailable || static_cast<bool>(camera);
     }
@@ -104,6 +128,8 @@ struct GpuDrivenSettings {
     bool enabled{false};
     ResourceHandle cullingPipeline{};
     std::uint32_t groupSize{64};
+    // Direct indexed instancing keeps the instance binding but skips compute culling.
+    bool preferIndirect{true};
 };
 
 struct LightRenderItem {
@@ -122,6 +148,7 @@ std::vector<GpuLightData> make_gpu_light_data(const std::vector<LightRenderItem>
 struct SceneFrameData {
     math::Mat4 viewProjection{math::Mat4::Identity()};
     float cameraPositionAndFlags[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    // light count, material mip bias, local fog density, fog time
     float lightingParameters[4]{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
@@ -151,6 +178,8 @@ struct MeshRenderItem {
     float boundsRadius{1.0f};
     std::uint32_t firstIndex{0};
     std::int32_t vertexOffset{0};
+    bool skinned{};
+    ResourceHandle previousVertexBuffer{};
 };
 
 struct SpriteRenderItem {
@@ -169,11 +198,18 @@ RenderView make_render_view(const CameraComponent &, const math::Transform &, fl
 RenderView extract_render_view(const World &world, float aspectRatio);
 
 class RenderScene {
+    friend class SkinningRenderer;
+    void extract_impl(const World &, const Renderer &, float, const RenderView *,
+                      const SkinningRenderer *);
     std::vector<MeshRenderItem> meshes_;
     std::vector<MeshDraw> shadowMeshes_;
+    std::vector<ResourceHandle> shadowMaterials_;
+    // Only deformed casters need a pose upload. Includes off-camera casters.
+    std::vector<std::pair<Entity, ResourceHandle>> skinnedCasters_;
     std::vector<SpriteRenderItem> sprites_;
     std::vector<LightRenderItem> lights_;
     RenderView view_{};
+    std::uint64_t worldId_{};
 
   public:
     void extract(const World &world, const Renderer &renderer, float aspectRatio = 16.0f / 9.0f,
@@ -181,6 +217,7 @@ class RenderScene {
     const std::vector<MeshRenderItem> &meshes() const noexcept {
         return meshes_;
     }
+    const std::vector<ResourceHandle> &shadow_materials() const noexcept { return shadowMaterials_; }
     const std::vector<MeshDraw> &shadow_meshes() const noexcept {
         return shadowMeshes_;
     }
@@ -193,6 +230,7 @@ class RenderScene {
     const RenderView &view() const noexcept {
         return view_;
     }
+    std::uint64_t world_id() const noexcept { return worldId_; }
     const RenderSceneStats &stats() const noexcept {
         return stats_;
     }
@@ -206,9 +244,15 @@ class ForwardRenderer {
     BufferDesc sceneBufferDescription_{};
     ResourceHandle identityObjectBuffer_{};
     BufferDesc identityObjectDescription_{};
-    std::unordered_map<Entity, ResourceHandle, EntityHash> objectBuffers_;
+    // Mark cache entries during normal lookup instead of rebuilding per-frame sets.
+    std::uint64_t buildSerial_{};
+    struct ObjectBuffer {
+        ResourceHandle handle{};
+        std::uint64_t lastSeen{};
+    };
+    std::unordered_map<Entity, ObjectBuffer, EntityHash> objectBuffers_;
     struct GpuBatchResources {
-        std::uint64_t key{0};
+        std::uint64_t lastSeen{};
         ResourceHandle instanceBuffer{};
         ResourceHandle argumentBuffer{};
         BufferDesc instanceDescription{};
@@ -226,16 +270,20 @@ class ForwardRenderer {
                const TextureDesc &colorDescription, ResourceHandle depthTarget = {},
                const TextureDesc &depthDescription = {}, const GpuDrivenSettings &gpuDriven = {},
                RenderGraph *graphOverride = nullptr, const RenderView *viewOverride = nullptr,
-               bool preserveDepth = false);
+               bool preserveDepth = false, float materialMipBias = 0);
     void build_shadows(Renderer &renderer, const RenderScene &scene, const ShadowSettings &settings,
                        ResourceHandle shadowPipeline, ResourceHandle shadowTarget,
-                       const TextureDesc &shadowDescription, RenderGraph *graphOverride = nullptr);
+                       const TextureDesc &shadowDescription, RenderGraph *graphOverride = nullptr,
+                       const PbrMaterialLibrary *materials = nullptr);
     void build_depth(Renderer &renderer, RenderGraph &graph, const RenderScene &scene,
                      const RenderView &view, ResourceHandle pipeline, ResourceHandle depth,
-                     const TextureDesc &description);
+                     const TextureDesc &description, const PbrMaterialLibrary *materials = nullptr,
+                     float materialMipBias = 0.0f);
     const std::vector<ShadowCascade> &shadow_cascades() const noexcept {
         return shadowCascades_;
     }
+    // Handles belong to the current graph only.
+    ResourceHandle shadow_frame(const RenderGraph &graph) const;
     ResourceHandle prepare_present(Renderer &renderer);
     ResourceHandle scene_buffer() const noexcept {
         return sceneBuffer_;

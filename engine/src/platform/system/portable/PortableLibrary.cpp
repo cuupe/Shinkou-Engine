@@ -42,8 +42,8 @@ class PortableLibrary final : public ILibrary {
     Result<void *> symbol(std::string_view name) override {
         if (handle_ == nullptr)
             return make_error(ErrorCode::LibraryError, 0, "library is not loaded");
-        if (name.empty())
-            return make_error(ErrorCode::InvalidArgument, 0, "symbol name is empty");
+        if (name.empty() || name.find('\0') != std::string_view::npos)
+            return make_error(ErrorCode::InvalidArgument, 0, "invalid symbol name");
         const std::string narrow{name};
 #if defined(SHINKOU_PLATFORM_WINDOWS)
         FARPROC address = GetProcAddress(handle_, narrow.c_str());
@@ -79,8 +79,8 @@ class PortableLibrary final : public ILibrary {
 };
 
 Result<std::unique_ptr<ILibrary>> make_portable_library(const std::string &path) {
-    if (path.empty())
-        return make_error(ErrorCode::InvalidArgument, 0, "library path is empty");
+    if (path.empty() || path.find('\0') != std::string::npos)
+        return make_error(ErrorCode::InvalidArgument, 0, "invalid library path");
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     const std::wstring wide = wide_from_utf8(path);
     if (wide.empty())

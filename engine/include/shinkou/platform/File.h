@@ -34,9 +34,9 @@ enum class SeekOrigin : std::uint8_t { Begin = 0, Current, End };
 
 struct OpenOptions {
     OpenMode mode{OpenMode::Read};
-    // Sharing policy for the lifetime of the handle. Non-Windows backends
-    // implement the closest advisory equivalent.
+    // Enforced by Windows. POSIX open does not enforce this sharing policy.
     ShareMode share{ShareMode::ReadWrite};
+    // For writable streams, creation is opt-in even for truncation and append.
     bool create_if_missing{false};
     bool truncate{false};
     // Bypass the OS write cache where supported.
@@ -73,6 +73,8 @@ class IFileStream {
     virtual Status flush() = 0;
     virtual Status truncate(std::uint64_t size) = 0;
 
+    // Borrowed for the stream's lifetime. Windows (including Portable) returns
+    // a HANDLE; POSIX streams expose a FILE*. Do not close it independently.
     virtual void *native_handle() noexcept = 0;
 };
 

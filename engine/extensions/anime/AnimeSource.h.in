@@ -1,0 +1,4 @@
+#pragma once
+namespace shinkou::anime {
+inline constexpr const char animeSource[] = R"shinkou(@ANIME_SOURCE@)shinkou";
+}
