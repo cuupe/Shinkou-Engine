@@ -675,14 +675,11 @@ std::string AssetSystem::extension_of(std::string_view uri) {
 }
 
 AssetId AssetSystem::make_id(const AssetKey& key) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
+    // The separator is part of the on-disk asset ID contract.
+    auto hash = core::legacyFnvOffset;
     for (const auto* value : {&key.uri, &key.type}) {
-        for (const auto character : *value) {
-            hash ^= static_cast<unsigned char>(character);
-            hash *= 1099511628211ull;
-        }
-        hash ^= 0xffu;
-        hash *= 1099511628211ull;
+        hash = core::hash_string(*value, hash);
+        hash = core::hash_string("\xff", hash);
     }
     return hash == 0 ? 1 : hash;
 }
@@ -1048,13 +1045,7 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
         std::string format;
         std::string metadataFormat;
         std::string metadata;
-        struct CachedDependency {
-            AssetDependency dependency;
-            std::uint64_t hash{0};
-            std::uint64_t timestamp{0};
-            std::uintmax_t size{0};
-        };
-        std::vector<CachedDependency> dependencies;
+        std::vector<DependencyFingerprint> dependencies;
         if (cache && cache.read(magic, sizeof(CacheMagic) - 1) &&
             std::string_view(magic, sizeof(CacheMagic) - 1) == CacheMagic && read_value(cache, version) &&
             read_string(cache, cachedUri) && read_string(cache, cachedType) &&
@@ -1077,7 +1068,7 @@ void AssetSystem::execute(std::uint32_t slot, std::shared_ptr<std::promise<Asset
             }
             if (valid) dependencies.reserve(dependencyCount);
             for (std::uint32_t index = 0; valid && index < dependencyCount; ++index) {
-                CachedDependency dependency;
+                DependencyFingerprint dependency;
                 std::uint8_t hard = 0;
                 if (!read_string(cache, dependency.dependency.key.uri) || !read_string(cache, dependency.dependency.key.type) ||
                     !read_value(cache, hard) || !read_value(cache, dependency.hash) ||

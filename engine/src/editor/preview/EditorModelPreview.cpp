@@ -1,4 +1,4 @@
-#include "shinkou/core/Hash.h"
+#include "PreviewRevision.h"
 #include "shinkou/editor/EditorModelPreview.h"
 #include "shinkou/editor/EditorGltfPreview.h"
 
@@ -75,15 +75,7 @@ bool parse_index(std::string_view token, std::ptrdiff_t &index) {
 
 std::uint64_t revision(std::string_view path, std::uint64_t stamp, std::size_t vertices,
                        std::size_t triangles) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&hash](const void *data, std::size_t size) {
-        hash = core::hash_bytes(data, size, hash);
-};
-    mix(path.data(), path.size());
-    mix(&stamp, sizeof(stamp));
-    mix(&vertices, sizeof(vertices));
-    mix(&triangles, sizeof(triangles));
-    return hash == 0 ? 1 : hash;
+    return preview_revision(path, {}, stamp, vertices, triangles);
 }
 
 EditorModelPreviewResult load_obj_preview_stream(std::string path, std::istream &file,

@@ -82,12 +82,7 @@ struct CommandRecordingLevel {
     std::vector<std::size_t> passIndices;
 };
 
-struct CommandRecordingBatch {
-    std::uint32_t index{0};
-    RenderQueue queue{RenderQueue::Graphics};
-    std::vector<std::size_t> passIndices;
-    std::vector<std::uint32_t> waitBatches;
-};
+using CommandRecordingBatch = RenderQueueBatch;
 
 struct CommandRecordingPlan {
     bool valid{false};

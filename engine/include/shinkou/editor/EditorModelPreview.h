@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/editor/EditorPreviewResult.h"
 
 #include "shinkou/Math.h"
 #include "shinkou/animation/Animation.h"
@@ -143,13 +144,7 @@ struct EditorModelPreviewSnapshot {
     }
 };
 
-struct EditorModelPreviewResult {
-    std::uint64_t generation{0};
-    std::uint64_t sourceStamp{0};
-    std::string path;
-    std::shared_ptr<const EditorModelPreviewSnapshot> snapshot{};
-    std::string error;
-};
+using EditorModelPreviewResult = EditorPreviewResult<EditorModelPreviewSnapshot>;
 
 EditorModelPreviewResult load_editor_model_preview(const FileSystemService &files,
                                                    std::string_view relativePath,

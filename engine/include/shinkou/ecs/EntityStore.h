@@ -15,17 +15,6 @@
 
 namespace shinkou::ecs {
 
-// FNV-1a over a sorted type-id signature.  Shared by the template query cache
-// and the runtime query builder so a query is created exactly once per shape.
-inline std::uint64_t hash_type_ids(const TypeId *ids, std::size_t count) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    for (std::size_t index = 0; index < count; ++index) {
-        hash ^= ids[index];
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
 // Entity -> (chunk, slot) indirection, exactly one flat array entry per entity
 // index.  Resolving an entity is one array read, never a hash lookup.
 struct EntityInChunk {

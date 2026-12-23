@@ -1,4 +1,5 @@
 #include "shinkou/editor/EditorModelPreviewRenderer.h"
+#include "ModelSceneFrame.h"
 
 #include "shinkou/render/BuiltinShaders.h"
 #include "shinkou/render/Renderer.h"
@@ -21,10 +22,7 @@ constexpr std::size_t kMaxPreviewVertices = 2'000'000;
 constexpr std::size_t kMaxPreviewIndices = 6'000'000;
 constexpr std::uint32_t kMaxPreviewRenderTargetDimension = 4096u;
 
-struct PreviewSceneFrame {
-    math::Mat4 viewProjection{math::Mat4::Identity()};
-    std::array<float, 4> cameraPositionAndFlags{};
-};
+using PreviewSceneFrame = ModelSceneFrame;
 
 struct PreviewMaterialFrame {
     std::array<float, 4> baseColor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -41,7 +39,6 @@ struct PreviewVertex {
     math::Vec3 normal{0.0f, 0.0f, 1.0f};
 };
 
-static_assert(sizeof(PreviewSceneFrame) % 16u == 0u);
 static_assert(sizeof(PreviewMaterialFrame) % 16u == 0u);
 static_assert(sizeof(PreviewVertex) == sizeof(float) * 8u);
 

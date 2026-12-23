@@ -40,6 +40,16 @@ int main() {
         return 2;
     }
 
+    for (std::size_t i = 0; i < logical.batches.size(); ++i) {
+        const auto &batch = logical.batches[i];
+        const auto &expected = graph.queue_batches().at(i);
+        if (batch.index != expected.index || batch.queue != expected.queue ||
+            batch.passIndices != expected.passIndices || batch.waitBatches != expected.waitBatches) {
+            std::cerr << "recording plan changed the compiled queue batch\n";
+            return 2;
+        }
+    }
+
     std::atomic<int> active{0};
     std::atomic<int> peak{0};
     FunctionCommandRecordingExecutor parallelExecutor([&](const CommandRecordingTask& task) {

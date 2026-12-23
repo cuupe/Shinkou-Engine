@@ -1,4 +1,5 @@
 #include "shinkou/editor/EditorModelPreview.h"
+#include "shinkou/core/Hash.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -355,13 +356,9 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
             wire->push_back(project((*indices)[i + j]));
             wire->push_back(project((*indices)[i + (j + 1) % 3]));
         }
-    std::uint64_t hash = 1469598103934665603ull;
-    for (unsigned char c : std::string(path)) {
-        hash ^= c;
-        hash *= 1099511628211ull;
-    }
+    auto hash = core::hash_string(path, core::legacyFnvOffset);
     hash ^= stamp;
-    hash *= 1099511628211ull;
+    hash *= core::fnv1aPrime;
     next->revision = hash ? hash : 1;
     next->sourceFormat = "fbx";
     next->vertexCount = vertices->size();

@@ -1,4 +1,5 @@
 #include "shinkou/editor/EditorModelSceneRenderer.h"
+#include "ModelSceneFrame.h"
 
 #include "shinkou/render/BuiltinShaders.h"
 #include "shinkou/render/Renderer.h"
@@ -17,10 +18,7 @@ namespace {
 constexpr std::size_t kMaxSceneVertices = 2'000'000;
 constexpr std::size_t kMaxSceneIndices = 6'000'000;
 
-struct SceneFrame {
-    math::Mat4 viewProjection{math::Mat4::Identity()};
-    std::array<float, 4> cameraPositionAndFlags{};
-};
+using SceneFrame = ModelSceneFrame;
 
 struct ObjectFrame {
     math::Mat4 model{math::Mat4::Identity()};
@@ -36,7 +34,6 @@ struct DrawItem {
     std::uint32_t indexCount{0};
 };
 
-static_assert(sizeof(SceneFrame) % 16u == 0u);
 static_assert(sizeof(ObjectFrame) % 16u == 0u);
 
 constexpr std::string_view kSceneVertexShader = R"hlsl(

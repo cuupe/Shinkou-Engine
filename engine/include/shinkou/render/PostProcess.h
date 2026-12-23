@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/render/ValidationResult.h"
 
 #include "shinkou/render/RenderGraph.h"
 #include <cmath>
@@ -70,13 +71,7 @@ using PostProcessStageParameters =
     std::variant<std::monostate, ExposureStageParameters, BloomStageParameters, SsaoStageParameters,
                  TaaStageParameters, SsrStageParameters, MotionBlurStageParameters>;
 
-struct PostProcessValidationResult {
-    std::vector<std::string> errors;
-
-    bool valid() const noexcept {
-        return errors.empty();
-    }
-};
+using PostProcessValidationResult = ValidationResult<struct PostProcessValidationTag>;
 
 struct PostProcessStageDesc {
     std::string name;

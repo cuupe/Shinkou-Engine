@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/core/Hash.h"
 
 #include <atomic>
 #include <cstddef>
@@ -15,6 +16,17 @@ namespace shinkou::ecs {
 // destroy a component type is available without RTTI at runtime.
 using TypeId = std::uint32_t;
 inline constexpr TypeId kInvalidTypeId = 0;
+
+// Archetypes and cached queries share the sorted signature. Each ID is
+// mixed as a whole word, unlike the byte-oriented hash used for files.
+inline constexpr std::uint64_t hash_type_ids(const TypeId *ids, std::size_t count) noexcept {
+    auto hash = core::legacyFnvOffset;
+    for (std::size_t index = 0; index < count; ++index) {
+        hash ^= ids[index];
+        hash *= core::fnv1aPrime;
+    }
+    return hash;
+}
 
 // Entity chunks are fixed 16 KiB blocks, matching Unity's Entities default.
 // A chunk owns the entity array plus one tightly packed array per component

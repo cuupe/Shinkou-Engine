@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/editor/EditorPreviewResult.h"
 #include "shinkou/editor/FileSystem.h"
 #include <cstdint>
 #include <memory>
@@ -14,12 +15,7 @@ struct EditorTextPreviewSnapshot {
     std::string encoding;
     bool truncated{false};
 };
-struct EditorTextPreviewResult {
-    std::uint64_t generation{0}, sourceStamp{0};
-    std::string path;
-    std::shared_ptr<const EditorTextPreviewSnapshot> snapshot;
-    std::string error;
-};
+using EditorTextPreviewResult = EditorPreviewResult<EditorTextPreviewSnapshot>;
 // Bounded, read-only. Scripts are never executed; Word packages are never
 // extracted to disk and external relationships/macros are not followed.
 EditorTextPreviewResult load_editor_text_preview(const FileSystemService &, std::string_view path,

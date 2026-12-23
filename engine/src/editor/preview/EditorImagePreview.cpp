@@ -1,4 +1,4 @@
-#include "shinkou/core/Hash.h"
+#include "PreviewRevision.h"
 #include "shinkou/editor/EditorImagePreview.h"
 
 #include <algorithm>
@@ -20,15 +20,7 @@ constexpr std::size_t kMaxThumbnailPixels = 512u * 512u;
 
 std::uint64_t image_revision(std::string_view path, std::uint64_t stamp, std::uint32_t width,
                              std::uint32_t height) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&hash](const void *data, std::size_t size) {
-        hash = core::hash_bytes(data, size, hash);
-};
-    mix(path.data(), path.size());
-    mix(&stamp, sizeof(stamp));
-    mix(&width, sizeof(width));
-    mix(&height, sizeof(height));
-    return hash == 0 ? 1 : hash;
+    return preview_revision(path, {}, stamp, width, height);
 }
 
 EditorImagePreviewResult failed(std::string path, std::uint64_t generation,

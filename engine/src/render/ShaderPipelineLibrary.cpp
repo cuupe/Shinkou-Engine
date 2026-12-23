@@ -1,4 +1,5 @@
 #include "shinkou/render/ShaderPipelineLibrary.h"
+#include "ShaderHash.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,26 +10,8 @@
 namespace shinkou::render {
 namespace {
 
-constexpr std::uint64_t FnvOffset = 1469598103934665603ull;
-constexpr std::uint64_t FnvPrime = 1099511628211ull;
-
-std::uint64_t hash_bytes(std::uint64_t seed, const void *data, std::size_t size) noexcept {
-    const auto *bytes = static_cast<const std::uint8_t *>(data);
-    for (std::size_t index = 0; index < size; ++index) {
-        seed ^= bytes[index];
-        seed *= FnvPrime;
-    }
-    return seed;
-}
-
-std::uint64_t hash_string(std::uint64_t seed, std::string_view value) noexcept {
-    seed = hash_bytes(seed, value.data(), value.size());
-    const char separator = '\0';
-    return hash_bytes(seed, &separator, sizeof(separator));
-}
-
 std::uint64_t hash_file_bytes(const std::vector<std::uint8_t> &bytes) noexcept {
-    return hash_bytes(FnvOffset, bytes.data(), bytes.size());
+    return core::hash_bytes(bytes.data(), bytes.size(), core::legacyFnvOffset);
 }
 
 std::filesystem::path normalized_path(const std::filesystem::path &path) {
@@ -185,11 +168,11 @@ struct DependencyScanner {
         std::sort(result.files.begin(), result.files.end(), [](const auto &lhs, const auto &rhs) {
             return lhs.path.generic_string() < rhs.path.generic_string();
         });
-        result.contentHash = FnvOffset;
+        result.contentHash = core::legacyFnvOffset;
         for (const auto &file : result.files) {
-            result.contentHash = hash_string(result.contentHash, file.path.generic_string());
+            result.contentHash = hash_shader_string(result.contentHash, file.path.generic_string());
             result.contentHash =
-                hash_bytes(result.contentHash, &file.contentHash, sizeof(file.contentHash));
+                core::hash_bytes(&file.contentHash, sizeof(file.contentHash), result.contentHash);
         }
         result.valid = valid && result.diagnostics.empty();
         return result;
@@ -197,7 +180,7 @@ struct DependencyScanner {
 };
 
 std::uint64_t artifact_hash(const CompiledShader &shader) noexcept {
-    auto hash = hash_bytes(FnvOffset, shader.bytecode.data(), shader.bytecode.size());
+    auto hash = core::hash_bytes(shader.bytecode.data(), shader.bytecode.size(), core::legacyFnvOffset);
     std::vector<ShaderBinding> bindings = shader.bindings;
     std::sort(bindings.begin(), bindings.end(), [](const auto &lhs, const auto &rhs) {
         if (lhs.space != rhs.space)
@@ -207,12 +190,12 @@ std::uint64_t artifact_hash(const CompiledShader &shader) noexcept {
         return lhs.name < rhs.name;
     });
     for (const auto &binding : bindings) {
-        hash = hash_string(hash, binding.name);
-        hash = hash_string(hash, binding.type);
-        hash = hash_bytes(hash, &binding.slot, sizeof(binding.slot));
-        hash = hash_bytes(hash, &binding.space, sizeof(binding.space));
-        hash = hash_bytes(hash, &binding.count, sizeof(binding.count));
-        hash = hash_bytes(hash, &binding.unbounded, sizeof(binding.unbounded));
+        hash = hash_shader_string(hash, binding.name);
+        hash = hash_shader_string(hash, binding.type);
+        hash = core::hash_bytes(&binding.slot, sizeof(binding.slot), hash);
+        hash = core::hash_bytes(&binding.space, sizeof(binding.space), hash);
+        hash = core::hash_bytes(&binding.count, sizeof(binding.count), hash);
+        hash = core::hash_bytes(&binding.unbounded, sizeof(binding.unbounded), hash);
     }
     return hash;
 }
@@ -230,9 +213,9 @@ make_shader_pipeline_variant_key(const ShaderPipelineCompileRequest &request, Ba
     key.backend = backend;
     key.compilerHash = shader_variant_hash(request.shader, backend);
     key.dependencyHash = dependencies.contentHash;
-    key.value = hash_bytes(FnvOffset, &key.compilerHash, sizeof(key.compilerHash));
-    key.value = hash_bytes(key.value, &key.dependencyHash, sizeof(key.dependencyHash));
-    key.value = hash_string(key.value, request.name);
+    key.value = core::hash_bytes(&key.compilerHash, sizeof(key.compilerHash), core::legacyFnvOffset);
+    key.value = core::hash_bytes(&key.dependencyHash, sizeof(key.dependencyHash), key.value);
+    key.value = hash_shader_string(key.value, request.name);
     return key;
 }
 

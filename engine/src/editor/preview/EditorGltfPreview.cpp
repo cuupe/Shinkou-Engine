@@ -1,4 +1,4 @@
-#include "shinkou/core/Hash.h"
+#include "PreviewRevision.h"
 #include "shinkou/data/Json.h"
 #include "shinkou/editor/EditorGltfPreview.h"
 
@@ -1072,16 +1072,7 @@ bool parse_float_array(const JsonValue *value, std::size_t count, float minimum,
 
 std::uint64_t revision(std::string_view path, std::uint64_t stamp, std::size_t vertices,
                        std::size_t triangles, std::string_view format) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&hash](const void *data, std::size_t size) {
-        hash = core::hash_bytes(data, size, hash);
-};
-    mix(path.data(), path.size());
-    mix(format.data(), format.size());
-    mix(&stamp, sizeof(stamp));
-    mix(&vertices, sizeof(vertices));
-    mix(&triangles, sizeof(triangles));
-    return hash == 0 ? 1 : hash;
+    return preview_revision(path, format, stamp, vertices, triangles);
 }
 
 void calculate_bounds_and_wire(const Geometry &geometry, EditorModelPreviewSnapshot &snapshot,

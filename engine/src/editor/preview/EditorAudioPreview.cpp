@@ -1,4 +1,4 @@
-#include "shinkou/core/Hash.h"
+#include "PreviewRevision.h"
 #include "shinkou/editor/EditorAudioPreview.h"
 
 #include <algorithm>
@@ -21,16 +21,7 @@ constexpr std::uint64_t kMaxProbeFramesPerBin = 4096u;
 
 std::uint64_t audio_revision(std::string_view path, std::uint64_t stamp, std::uint32_t channels,
                              std::uint32_t sampleRate, std::uint64_t totalFrames) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&hash](const void *data, std::size_t size) {
-        hash = core::hash_bytes(data, size, hash);
-};
-    mix(path.data(), path.size());
-    mix(&stamp, sizeof(stamp));
-    mix(&channels, sizeof(channels));
-    mix(&sampleRate, sizeof(sampleRate));
-    mix(&totalFrames, sizeof(totalFrames));
-    return hash == 0 ? 1 : hash;
+    return preview_revision(path, {}, stamp, channels, sampleRate, totalFrames);
 }
 
 EditorAudioPreviewResult failed(std::string path, std::uint64_t generation,

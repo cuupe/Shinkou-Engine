@@ -52,6 +52,10 @@ int fail(const char* what, int code) {
 } // namespace
 
 int main() {
+    constexpr shinkou::ecs::TypeId signature[]{1, 257, 65537};
+    static_assert(shinkou::ecs::hash_type_ids(signature, 3) == 0x9e382f4f347d0c4cull);
+    static_assert(shinkou::ecs::hash_type_ids(nullptr, 0) == 1469598103934665603ull);
+
     CHECK(sizeof(Entity) == 8u, 1, "Entity must stay an 8-byte handle");
 
     EntityStore store;

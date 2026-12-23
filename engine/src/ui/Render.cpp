@@ -1,4 +1,5 @@
 #include "shinkou/ui/Render.h"
+#include "shinkou/core/Hash.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,15 +7,8 @@
 
 namespace {
 
-constexpr std::uint64_t kFnvOffset = 1469598103934665603ull;
-constexpr std::uint64_t kFnvPrime = 1099511628211ull;
-
 void hash_bytes(std::uint64_t &hash, const void *data, std::size_t size) noexcept {
-    const auto *bytes = static_cast<const unsigned char *>(data);
-    for (std::size_t index = 0; index < size; ++index) {
-        hash ^= bytes[index];
-        hash *= kFnvPrime;
-    }
+    hash = shinkou::core::hash_bytes(data, size, hash);
 }
 
 template <class T> void hash_value(std::uint64_t &hash, const T &value) noexcept {
@@ -48,7 +42,7 @@ namespace shinkou::ui {
 std::uint64_t UiRenderList::content_hash() const noexcept {
     if (contentHashValid_)
         return contentHash_;
-    std::uint64_t hash = kFnvOffset;
+    std::uint64_t hash = shinkou::core::legacyFnvOffset;
     hash_float(hash, dpiScale_);
     for (const auto &command : commands_) {
         hash_value(hash, command.type);

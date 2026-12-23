@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/editor/EditorPreviewResult.h"
 
 #include "shinkou/editor/FileSystem.h"
 
@@ -26,13 +27,7 @@ struct EditorAudioPreviewSnapshot {
     }
 };
 
-struct EditorAudioPreviewResult {
-    std::uint64_t generation{0};
-    std::uint64_t sourceStamp{0};
-    std::string path;
-    std::shared_ptr<const EditorAudioPreviewSnapshot> snapshot{};
-    std::string error;
-};
+using EditorAudioPreviewResult = EditorPreviewResult<EditorAudioPreviewSnapshot>;
 
 // Reads decoder metadata and a bounded set of peak samples on a worker
 // thread. It never materializes the full PCM stream and reports unsupported

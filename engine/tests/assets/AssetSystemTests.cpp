@@ -227,6 +227,8 @@ int main() {
     const auto second = system.request(key, {false, false, 1});
     const auto loaded = first.get();
     assert(loaded && second.get().id == loaded.id && loaded.data->size() == 5);
+    // Existing manifests and .wac cache filenames must keep the same ID.
+    assert(loaded.id == 0x420486ccdb94fa9dull);
     const auto typedTexture = system.load({"project://preview.png", ""});
     assert(typedTexture && typedTexture.data->format == "texture" &&
            typedTexture.data->metadataFormat == "shinkou.asset.texture.v1" &&

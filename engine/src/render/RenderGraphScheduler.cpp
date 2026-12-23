@@ -80,7 +80,7 @@ CommandRecordingPlan RenderGraphScheduler::build(const RenderGraph &graph,
             passToBatch[passIndex] = batch.index;
             plan.submissionOrder.push_back(passIndex);
         }
-        plan.batches.push_back({batch.index, batch.queue, batch.passIndices, batch.waitBatches});
+        plan.batches.push_back(batch);
     }
     if (plan.submissionOrder != executionOrder) {
         set_plan_error(plan, error,
