@@ -2,7 +2,7 @@
 
 // Shinkou Engine - engine-wide task system.
 //
-// Design summary (details and measurements live in engine/docs/jobs.md):
+// Design summary (details and measurements live in docs/runtime/Jobs.md):
 //   * Every worker owns a bounded, lock-free deque; idle workers steal from the
 //     tail of somebody else's deque. Producers that are not workers feed a
 //     shared overflow queue instead, so the common path never allocates.

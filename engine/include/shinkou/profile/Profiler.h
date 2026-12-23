@@ -7,7 +7,7 @@
 // of Unity's Profiler CPU module, minus the GUI: markers are recorded in-process
 // and exported to a trace file.
 //
-// Design notes (engine/docs/profiling.md):
+// Design notes (docs/runtime/Profiling.md):
 //   * Three shapes of data, one pipeline: spans (duration), counters (a value at
 //     an instant) and instants (a marker with no duration).
 //   * Every thread writes into its own single-producer ring buffer. No locks, no

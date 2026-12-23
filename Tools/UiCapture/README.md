@@ -92,5 +92,5 @@ uses the GLSLC path recorded at CMake configuration; `TEMP`/`TMP` must be writab
 `DetachedViewportInteraction.txt` and additionally verifies the world image,
 selection, right-button look and camera-plane pan in a distinct HWND, then
 redocks that viewport. It uses the same capture helper and `--require-gpu` flag.
-See [backend contracts](../../docs/EditorRendererBackends.md) for synchronization
+See [backend contracts](../../docs/editor/EditorRendererBackends.md) for synchronization
 and coordinate conventions.

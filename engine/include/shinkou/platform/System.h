@@ -16,7 +16,7 @@
 //                cannot provide through supports().
 //
 // The interface is additive: existing subsystems keep their current code paths
-// until they are migrated deliberately. See engine/docs/Platform.md.
+// until they are migrated deliberately. See docs/runtime/Platform.md.
 
 #include "shinkou/platform/Diagnostics.h"
 #include "shinkou/platform/Error.h"
