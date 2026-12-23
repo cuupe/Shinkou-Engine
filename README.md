@@ -30,7 +30,7 @@ ctest --test-dir out/build/mingw-debug --output-on-failure
 | --- | --- |
 | [engine/include/shinkou](engine/include/shinkou) | 公共 C++ 接口 |
 | [engine/src](engine/src) | 基础类型、资源、运行时、编辑器和渲染等实现 |
-| [engine/extensions](engine/extensions) | MMD 格式扩展及其示例、独立的动画风格渲染管线 |
+| [engine/extensions](engine/extensions) | 可选的 VRM 与 MMD 扩展、独立的动画风格渲染管线 |
 | [engine/editor](engine/editor) · [engine/samples](engine/samples) | 编辑器入口、引擎示例、物理和软件显示示例 |
 | [engine/tests](engine/tests) · [engine/benchmarks](engine/benchmarks) | 按子系统组织的测试、测试数据和性能基准 |
 | [engine/input](engine/input) · [engine/dlss](engine/dlss) · [engine/scripting](engine/scripting) | SDL3 输入 DLL、可选 DLSS 桥和 .NET 工程 |
@@ -42,7 +42,9 @@ ctest --test-dir out/build/mingw-debug --output-on-failure
 
 ## 修改与验证
 
-引擎应用链接 `ShinkouEngine::Engine`。使用 PMX、VMD 的调用方链接 `ShinkouEngine::MMD`，头文件仍为 `shinkou/mmd/*.h`。更新旧项目后重新配置并重编所有 C++ 调用方。旧版根目录下的 `core`、`assets`、`render` 以及 `engine/physics` 的独立构建入口见[迁移表](docs/Architecture.md#独立构建)。
+引擎应用链接 `ShinkouEngine::Engine`。默认构建提供骨架、FK、IK、Avatar、脚部锁定和 FBX、glTF/GLB 动作预览。VRM 与 MMD 默认关闭，可以独立开启。参见[扩展与构建边界](docs/Architecture.md#可选动作格式)。
+
+更新旧项目后重新配置并重编所有 C++ 调用方。旧版根目录下的 `core`、`assets`、`render` 以及 `engine/physics` 的独立构建入口见[迁移表](docs/Architecture.md#独立构建)。
 
 只编译回归程序时可使用 `shinkou_editor_checks`。聚焦资源工作流的例子如下。
 

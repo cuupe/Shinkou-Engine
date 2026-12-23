@@ -287,6 +287,11 @@ class StagePreview final : public EditorScenePreview {
         }
         return take;
     }
+    animation::AvatarTransfer::PoseSampler capture_motion(std::size_t slot) override {
+        if (!scene || slot >= scene->cast.size())
+            return {};
+        return scene->cast[slot].motion.capture_sampler();
+    }
     void play(bool value) override {
         clock.playing = value;
         if (transport)

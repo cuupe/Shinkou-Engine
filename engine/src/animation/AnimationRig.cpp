@@ -112,7 +112,65 @@ Vec3 segment_direction(Vec3 axis, Vec3 bend, double side, double opposite, doubl
     return axis * static_cast<float>(cosine) +
            bend * static_cast<float>(std::sqrt(1.0 - cosine * cosine));
 }
+void solve_directions(float a, float b, float distance, Vec3 goal, Vec3 hint, Vec3 current,
+                      Vec3 &upperDirection, Vec3 &lowerDirection) noexcept {
+    const double reach = std::clamp<double>(distance, std::abs(static_cast<double>(a) - b),
+                                            static_cast<double>(a) + b);
+    if (reach == 0) {
+        // Equal segments can fold back to the origin with any elbow direction.
+        upperDirection = unit_or(hint, current);
+        lowerDirection = -upperDirection;
+    } else {
+        const Vec3 axis = usable_length(distance) ? goal * (1.0f / distance) : current;
+        const Vec3 bend = bend_direction(axis, hint, current);
+        upperDirection = segment_direction(axis, bend, a, b, reach);
+        lowerDirection = segment_direction(axis, -bend, b, a, reach);
+    }
+}
 } // namespace
+
+bool detail::inverse_parent_basis(const Pose &p, BoneIndex parent, math::Mat4 &out) noexcept {
+    return parent_inverse(p, parent, out);
+}
+bool detail::plant_leg(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex knee, BoneIndex foot,
+                       Vec3 target, Vec3 forward) noexcept {
+    math::Mat4 inverse;
+    if (!parent_inverse(p, s.parents[root], inverse))
+        return false;
+    auto start = origin(p.model[root]), mid = origin(p.model[knee]), end = origin(p.model[foot]);
+    auto goal = math::TransformVector(inverse, target - start);
+    auto first = math::TransformVector(inverse, mid - start);
+    auto second = math::TransformVector(inverse, end - mid);
+    auto a = math::Length(first), b = math::Length(second), distance = math::Length(goal);
+    if (!usable_length(a) || !usable_length(b) || !math::IsFinite(distance))
+        return false;
+    const auto axis = unit_or(goal, unit_or(first, {}));
+    auto hint = first - axis * math::Dot(first, axis);
+    if (math::LengthSquared(hint) < a * a * 1e-5f)
+        hint = math::TransformVector(inverse, forward);
+    Vec3 upper, lower;
+    auto current = first * (1.f / a);
+    solve_directions(a, b, distance, goal, hint, current, upper, lower);
+    // Work in the upper leg's parent frame. The intermediate twist/helper
+    // rotations stay authored and the ankle retains its absolute orientation.
+    auto product = [&](BoneIndex child, BoneIndex ancestor) {
+        Quat q{};
+        for (auto i = s.parents[child]; i != ancestor; i = s.parents[i])
+            q = p.local[i].rotation * q;
+        return math::Normalize(q);
+    };
+    const auto parent = s.parents[root];
+    auto kneeFrame = product(knee, parent);
+    auto footFrame = product(foot, parent);
+    auto d1 = swing(current, upper);
+    auto d2 = swing(second * (1.f / b), math::Rotate(math::Conjugate(d1), lower));
+    p.local[root].rotation = math::Normalize(d1 * p.local[root].rotation);
+    p.local[knee].rotation =
+        math::Normalize(math::Conjugate(kneeFrame) * d2 * kneeFrame * p.local[knee].rotation);
+    p.local[foot].rotation = math::Normalize(math::Conjugate(footFrame) * math::Conjugate(d1 * d2) *
+                                             footFrame * p.local[foot].rotation);
+    return true;
+}
 
 bool RetargetMap::bind_by_name(const Skeleton &source, const Skeleton &target,
                                float translationScale) {
@@ -235,19 +293,8 @@ bool solve_two_bone_ik(const Skeleton &skeleton, Pose &pose, BoneIndex root, Bon
     const Quat rootRotation = math::Normalize(upper.rotation);
     const Quat midRotation = math::Normalize(lower.rotation);
     const Vec3 current = math::Rotate(rootRotation, first * (1.0f / a));
-    const double reach = std::clamp<double>(distance, std::abs(static_cast<double>(a) - b),
-                                            static_cast<double>(a) + b);
     Vec3 upperDirection, lowerDirection;
-    if (reach == 0) {
-        // Equal segments can fold back to the origin with any elbow direction.
-        upperDirection = unit_or(hint, current);
-        lowerDirection = -upperDirection;
-    } else {
-        const Vec3 axis = usable_length(distance) ? goal * (1.0f / distance) : current;
-        const Vec3 bend = bend_direction(axis, hint, current);
-        upperDirection = segment_direction(axis, bend, a, b, reach);
-        lowerDirection = segment_direction(axis, -bend, b, a, reach);
-    }
+    solve_directions(a, b, distance, goal, hint, current, upperDirection, lowerDirection);
     const Quat solvedRoot = math::Normalize(swing(current, upperDirection) * rootRotation);
     const Vec3 goalInRoot = math::Rotate(math::Conjugate(solvedRoot), lowerDirection);
     const Vec3 currentInRoot = math::Rotate(midRotation, second * (1.0f / b));

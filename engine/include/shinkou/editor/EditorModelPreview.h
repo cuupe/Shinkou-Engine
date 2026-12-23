@@ -130,6 +130,7 @@ struct EditorModelPreviewSnapshot {
     // Semantic slot and topologically sorted bone index (never a raw glTF node id).
     std::vector<std::pair<std::string, animation::BoneIndex>> humanoidBones;
     bool skeletonOnly{};
+    bool neutralMaterial{};
     // One entry per flattened vertex. InvalidBone means that the source
     // geometry is not attached to a previewable glTF node.
     std::shared_ptr<const std::vector<animation::BoneIndex>> vertexBones{};

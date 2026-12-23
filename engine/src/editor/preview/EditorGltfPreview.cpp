@@ -21,6 +21,18 @@
 
 namespace shinkou::editor {
 namespace {
+std::atomic<GltfPreviewResolver> resolver{nullptr};
+}
+bool install_gltf_preview_resolver(GltfPreviewResolver fn) noexcept {
+    GltfPreviewResolver expected = nullptr;
+    return fn && (resolver.compare_exchange_strong(expected, fn) || expected == fn);
+}
+GltfPreviewProfile gltf_preview_profile(std::string_view suffix) noexcept {
+    if (auto fn = resolver.load(std::memory_order_acquire))
+        return fn(suffix);
+    return {};
+}
+namespace {
 using JsonValue = data::Value;
 using JsonParser = data::JsonParser;
 
@@ -1161,9 +1173,10 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
     auto extension = std::filesystem::path(path).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    const bool vrm = extension == ".vrm";
-    const bool vrma = extension == ".vrma";
-    const bool binary = extension == ".glb" || vrm || vrma;
+    const auto profile = gltf_preview_profile(extension);
+    const bool binary = extension == ".glb" || profile.binaryContainer;
+    if (!binary && extension != ".gltf")
+        return failed(path, generation, sourceStamp, "Unsupported glTF container");
     std::string json;
     std::vector<std::uint8_t> embeddedBinary;
     if (binary) {
@@ -1536,10 +1549,9 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             return failed(path, generation, sourceStamp, error);
     }
 
-    // Static VRM meshes often repeat all face shapes for every material.
     // Zero, undriven defaults need no dense per-vertex deltas for pose preview.
     const bool restMorphs =
-        vrm && !member(root, "animations") &&
+        profile.skipUnanimatedZeroMorphs && !member(root, "animations") &&
         std::all_of(morphs->defaultWeights.begin(), morphs->defaultWeights.end(),
                     [](float w) { return w == 0; });
     std::vector<EditorModelAnimationPreview> animationMetadata;
@@ -1904,7 +1916,8 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         return failed(path, generation, sourceStamp, "glTF contains no previewable geometry");
 
     auto snapshot = std::make_shared<EditorModelPreviewSnapshot>();
-    snapshot->sourceFormat = vrma ? "vrma" : vrm ? "vrm" : binary ? "glb" : "gltf";
+    snapshot->sourceFormat = extension.substr(1);
+    snapshot->neutralMaterial = profile.neutralMaterial;
     snapshot->revision = revision(path, sourceStamp, geometry.vertices.size(),
                                   geometry.indices.size() / 3u, snapshot->sourceFormat);
     snapshot->vertexCount = geometry.vertices.size();
@@ -1955,47 +1968,17 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         std::make_shared<const std::vector<EditorModelImagePreview>>(std::move(imageMetadata));
     snapshot->imageArtifacts =
         std::make_shared<const std::vector<EditorModelTextureArtifact>>(std::move(imageArtifacts));
-    if (!nodeMetadata.empty()) {
-        const auto *extensions = member(root, "extensions");
-        if (extensions) {
-            auto *avatar = member(*extensions, "VRMC_vrm");
-            if (!avatar)
-                avatar = member(*extensions, "VRMC_vrm_animation");
-            const bool legacy = !avatar;
-            if (legacy)
-                avatar = member(*extensions, "VRM");
-            const auto *humanoid = avatar ? member(*avatar, "humanoid") : nullptr;
-            const auto *bones = humanoid ? member(*humanoid, "humanBones") : nullptr;
-            auto bind = [&](std::string name, const JsonValue &entry) {
-                std::size_t node;
-                if (!number_to_size(member(entry, "node"), nodeMetadata.size() - 1, node) ||
-                    name.empty())
-                    return false;
-                // 0.x calls the first two thumb joints proximal/intermediate.
-                if (legacy)
-                    for (const std::string side : {"leftThumb", "rightThumb"}) {
-                        if (name == side + "Proximal")
-                            name = side + "Metacarpal";
-                        else if (name == side + "Intermediate")
-                            name = side + "Proximal";
-                    }
-                snapshot->humanoidBones.emplace_back(std::move(name), nodeMetadata[node].bone);
-                return true;
-            };
-            if (bones && legacy && bones->kind() == JsonValue::Kind::Array) {
-                for (const auto &entry : bones->array_items()) {
-                    std::string name;
-                    if (!string_value(member(entry, "bone"), name) || !bind(name, entry))
-                        return failed(path, generation, sourceStamp, "Invalid VRM humanoid node");
-                }
-            } else if (bones && !legacy && bones->kind() == JsonValue::Kind::Object) {
-                for (const auto &entry : bones->object_items())
-                    if (!bind(entry.first, entry.second))
-                        return failed(path, generation, sourceStamp,
-                                      "Invalid VRMC_vrm humanoid node");
-            } else if (bones)
-                return failed(path, generation, sourceStamp, "Invalid VRM humanoid table");
+    if (profile.readHumanoid) {
+        std::vector<std::pair<std::string, std::size_t>> declared;
+        if (!profile.readHumanoid(root, nodeMetadata.size(), declared, error))
+            return failed(path, generation, sourceStamp, error);
+        for (auto &[name, node] : declared) {
+            if (node >= nodeMetadata.size() || nodeMetadata[node].bone == animation::InvalidBone)
+                return failed(path, generation, sourceStamp, "Invalid humanoid node");
+            snapshot->humanoidBones.emplace_back(std::move(name), nodeMetadata[node].bone);
         }
+    }
+    if (!nodeMetadata.empty()) {
         snapshot->nodes =
             std::make_shared<const std::vector<EditorModelNodePreview>>(std::move(nodeMetadata));
         snapshot->animationSkeleton = std::move(animationSkeleton);

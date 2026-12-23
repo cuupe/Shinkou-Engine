@@ -1,5 +1,7 @@
 #include "shinkou/mmd/Pmx.h"
 #include "shinkou/mmd/Motion.h"
+#include "shinkou/animation/RigTake.h"
+#include "shinkou/animation/FootPlant.h"
 #include "shinkou/render/PbrRenderPipeline.h"
 #include <chrono>
 #include <fstream>
@@ -93,7 +95,72 @@ bool seated_drape(const fs::path &vmd) {
     return true;
 }
 }
-int main() {
+// Optional local, headless comparison with a real character and its motion.
+int verify_native(const fs::path &pmx, const fs::path &vmd) {
+    using namespace shinkou;
+    std::function<const animation::Pose *(float)> sample;
+    std::shared_ptr<animation::RigTake> take;
+    float largest = 0;
+    {
+        PmxModel model;
+        MotionPlayer live;
+        std::string error;
+        if (!load_pmx(pmx, model, error) || !live.load(vmd, model, error)) {
+            std::cerr << error;
+            return 20;
+        }
+        if (!live.set_physics_enabled(true))
+            return 21;
+        live.set_skirt_collision(true);
+        take = live.inspect_rig();
+        sample = live.capture_sampler();
+        if (!take || !sample)
+            return 22;
+        std::vector<render::PbrMeshVertex> mesh;
+        for (int i = 0; i <= 48; ++i) {
+            auto t = i / 60.f;
+            live.sample(t, mesh);
+            const auto *pose = sample(t);
+            if (!pose || pose->model.size() != take->pose.model.size())
+                return 23;
+            for (size_t j = 0; j < pose->model.size(); ++j)
+                for (int k = 0; k < 16; ++k) {
+                    float delta = std::abs(pose->model[j].m[k] - take->pose.model[j].m[k]);
+                    if (!math::IsFinite(delta))
+                        return 24;
+                    largest = (std::max)(largest, delta);
+                }
+        }
+    }
+    auto *pose = sample(0);
+    if (!pose || !pose->compatible(*take->skeleton))
+        return 25;
+    // Verify the same captured pose provider can feed an offline transfer,
+    // with both the source player and its model already destroyed.
+    const auto &s = *take->skeleton;
+    const auto human = animation::Avatar::detect(s, take->hints);
+    std::cout << human.mapped << " mapped, " << human.missingRequired << " missing. ";
+    if (!human.ready() || human.kind != animation::AvatarKind::Humanoid)
+        return 27;
+    animation::AnimationClip interval(s.bone_count()), baked;
+    interval.set_duration(.8f);
+    animation::AvatarTransfer transfer;
+    animation::FootPlantSolver feet;
+    animation::FootPlantState state;
+    if (!transfer.bind(s, human, s, human) || !feet.bind(s, human, s, human))
+        return 28;
+    auto correct = [&](const auto &source, auto &target, float seconds) {
+        return feet.apply(source, target, seconds, state);
+    };
+    if (!transfer.bake(interval, baked, 60, correct, sample) || !baked.valid_for(s))
+        return 29;
+    std::cout << "Live vs captured " << pose->model.size()
+              << " joints, 49 samples, max matrix error " << largest << std::endl;
+    return largest < 1e-4f ? 0 : 26;
+}
+int main(int argc, char **argv) {
+    if (argc == 3)
+        return verify_native(fs::u8path(argv[1]), fs::u8path(argv[2]));
     Scratch tmp;
     auto pmx=tmp.root/"test.pmx", vmd=tmp.root/"test.vmd";
     fixture(pmx,0);
@@ -117,9 +184,65 @@ int main() {
     player.sample(1.f/60,output);
     if (player.physics_stats().clothVertices!=3 || output[0].position.y!=1 ||
         output[1].position.y!=1 || !(output[2].position.y<0)) return 5;
+    auto capture = player.capture_sampler();
+    if (!capture || capture(-1) || !capture(0) || !capture(.1f))
+        return 10;
+    auto inspected = player.inspect_rig();
+    if (!inspected || std::abs(inspected->time - 1.f / 60) > 1e-5f)
+        return 11;
+    auto before = inspected->pose.local.front().position;
+    auto changed = std::make_shared<shinkou::animation::AnimationClip>(*inspected->clip);
+    changed->track(0).positions = {{0, before + shinkou::math::Vec3{2, 0, 0}}};
+    inspected->clip = changed;
+    auto edited = player.capture_sampler();
+    auto *pose = capture(.1f);
+    if (!pose || shinkou::math::Length(pose->local.front().position - before) > 1e-5f)
+        return 12;
+    pose = edited ? edited(.1f) : nullptr;
+    if (!pose || std::abs(pose->local.front().position.x - before.x - 2) > 1e-5f)
+        return 13;
+    inspected->clip = inspected->original;
     player.set_cloth_enabled(false);
-    player.sample(1.f/60,output);
-    if (output[2].position.y!=0) return 6;
-    if (!seated_drape(vmd)) { std::cerr<<"seated drape failed"; return 7; }
-    std::cout<<"Seated drape and seeks, PMX 2.1 triangle, invalid pin rejection, bone anchor, gravity and cloth toggle passed\n";
+    player.sample(1.f / 60, output);
+    if (output[2].position.y != 0)
+        return 6;
+    if (!seated_drape(vmd)) {
+        std::cerr << "seated drape failed";
+        return 7;
+    }
+    {
+        // A non-linear translation must survive native curve inspection and
+        // remain available after the original player is destroyed.
+        Writer w(vmd);
+        w.out << "Vocaloid Motion Data 0002";
+        w.zeros(25);
+        w.u32(2);
+        for (unsigned frame : {0u, 30u}) {
+            w.out << "root";
+            w.zeros(11);
+            w.u32(frame);
+            w.f(frame ? 1.f : 0.f);
+            w.zeros(20);
+            w.f(1);
+            for (int value : {32, 0, 96, 0})
+                for (int j = 0; j < 4; ++j)
+                    w.u8(value);
+            w.zeros(48);
+        }
+        w.u32(0);
+    }
+    if (!player.load(vmd, model, error))
+        return 14;
+    auto native = player.inspect_rig();
+    auto offline = player.capture_sampler();
+    player = MotionPlayer{};
+    if (!native || !native->uses_native_curve(0, 0) || !offline)
+        return 15;
+    auto curve = native->nativeCurves(0, .5f);
+    auto *sampled = offline(.5f);
+    if (!sampled || std::abs(curve.position.x - .5f) < .1f ||
+        std::abs(curve.position.x - sampled->local[0].position.x) > 1e-5f)
+        return 16;
+    std::cout << "Seated drape and seeks, PMX 2.1 triangle, invalid pin rejection, bone anchor, "
+                 "gravity and cloth toggle passed\n";
 }

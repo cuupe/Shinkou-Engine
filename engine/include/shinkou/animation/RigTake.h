@@ -20,7 +20,15 @@ struct RigTake {
     Pose pose;
     float time{}, offset{};
     std::string name;
-    bool nativeCurves{};
+    // A format may supply an exact sampler for unmodified local channels.
+    // Tracks are still exposed for key editing. A set bit selects the edited track.
+    std::function<math::Transform(BoneIndex, float)> nativeCurves;
+    std::vector<unsigned char> channelOverrides;
+    bool allowScale{true};
+    bool uses_native_curve(BoneIndex bone, int channel) const noexcept {
+        return nativeCurves && channel >= 0 && channel < 3 && bone < channelOverrides.size() &&
+               !(channelOverrides[bone] & (1u << channel));
+    }
 };
 enum class KeyAction { Insert, Erase, Move };
 // Channel 0, 1 and 2 correspond to local position, rotation and scale.

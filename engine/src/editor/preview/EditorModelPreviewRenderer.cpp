@@ -142,8 +142,7 @@ float4 main(FragmentInput input) : SV_Target
     const float3 direct = shinkou_pbr_direct(albedo,materialMetallic,materialRoughness,
         normal,viewDirection,lightDirection,3.0.xxx);
     const float3 color = shinkou_linear_to_srgb(shinkou_tone_map(direct+albedo*0.03*(1.0-materialMetallic)));
-    // VRM primitives can use unrelated MToon textures. In the single-material
-    // preview use a neutral clay pass to make the deformation readable.
+    // A format adapter may request neutral shading for unsupported materials.
     if (cameraPositionAndFlags.w > 0.5f) {
         float diffuse = saturate(dot(normal, lightDirection)*0.5f+0.5f);
         float rim = pow(1.0f - saturate(abs(dot(normal, viewDirection))), 3.0f);
@@ -300,7 +299,7 @@ PreviewSceneFrame make_scene_frame(const EditorModelPreviewSnapshot &snapshot,
     frame.viewProjection = math::Multiply(math::Perspective(0.85f, aspect, nearPlane, farPlane),
                                           math::LookAt(eye, center, up));
     frame.cameraPositionAndFlags = {eye.x, eye.y, eye.z,
-                                    snapshot.sourceFormat == "vrm" ? 1.f : 0.f};
+                                    snapshot.neutralMaterial ? 1.f : 0.f};
     return frame;
 }
 

@@ -249,7 +249,8 @@ EditorModelPreviewResult load_editor_model_preview(const FileSystemService &file
     auto extension = std::filesystem::path(path).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    if (extension == ".gltf" || extension == ".glb" || extension == ".vrm" || extension == ".vrma")
+    if (extension == ".gltf" || extension == ".glb" ||
+        gltf_preview_profile(extension).binaryContainer)
         return load_editor_gltf_preview(files, relativePath, generation, sourceStamp, cancel);
     if (extension == ".fbx")
         return load_editor_fbx_preview(files, relativePath, generation, sourceStamp, cancel);

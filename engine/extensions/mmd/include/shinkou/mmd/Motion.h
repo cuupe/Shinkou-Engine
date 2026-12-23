@@ -2,11 +2,12 @@
 
 #include "shinkou/Math.h"
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace shinkou::animation { struct RigTake; }
+namespace shinkou::animation { struct RigTake; struct Pose; }
 namespace shinkou::render {
 struct PbrMeshVertex;
 }
@@ -43,6 +44,10 @@ class MotionPlayer {
     float duration() const;
     // Lazily create the inspector view. The live player remains the authoritative sampler.
     std::shared_ptr<animation::RigTake> inspect_rig();
+    // Captures joint motion, active IK overrides and physics settings. The
+    // independent sampler owns its inputs and may outlive the player/model.
+    // Use on one worker at a time, in ascending time order for dynamics.
+    std::function<const animation::Pose *(float)> capture_sampler();
     // Optional, deterministic skirt clearance for supported PMX rigs. Off by default.
     void set_skirt_collision(bool enabled) noexcept;
     // Opt in after load. Each player has its own engine physics island.

@@ -2,6 +2,7 @@
 #include "shinkou/animation/AnimationRig.h"
 #include "shinkou/animation/AnimationStream.h"
 #include "shinkou/animation/Avatar.h"
+#include "shinkou/animation/FootPlant.h"
 #include "shinkou/animation/Skinning.h"
 
 #include <chrono>
@@ -83,9 +84,28 @@ int main(int argc, char **argv) {
         double sum = 0;
         for (size_t j = 0; j < actors; ++j) {
             sourcePose.local[3].rotation = math::FromAxisAngle({0, 0, 1}, (frame + j) * .01f);
-            if (!transfer.apply(sourcePose, avatarPose, scratch))
+            sourcePose.local[0].position.x = .025f * std::sin(frame * .05f);
+            if (!update_model_matrices(person, sourcePose) ||
+                !transfer.apply(sourcePose, avatarPose, scratch))
                 std::abort();
-            sum += avatarPose.model[5].m[12];
+            sum += avatarPose.model[11].m[12];
+        }
+        return sum;
+    });
+    FootPlantSolver plants;
+    if (!plants.bind(person, profile, person, profile))
+        return 1;
+    std::vector<FootPlantState> contacts(actors);
+    measure("humanoid_pose_with_contacts", frames, actors, [&](int frame) {
+        double sum = 0;
+        for (size_t j = 0; j < actors; ++j) {
+            sourcePose.local[3].rotation = math::FromAxisAngle({0, 0, 1}, (frame + j) * .01f);
+            sourcePose.local[0].position.x = .025f * std::sin(frame * .05f);
+            if (!update_model_matrices(person, sourcePose) ||
+                !transfer.apply(sourcePose, avatarPose, scratch) ||
+                !plants.apply(sourcePose, avatarPose, frame / 60.f, contacts[j]))
+                std::abort();
+            sum += avatarPose.model[11].m[12];
         }
         return sum;
     });

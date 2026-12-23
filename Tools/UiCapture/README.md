@@ -48,7 +48,7 @@
 
 ### 关节和动作复用回归
 
-使用本地可授权素材，不把模型与动作提交到仓库。Avatar 场景需要一份人形 FBX 动作和一个有左手、左右四肢完整的 VRM。Joints 场景复用三人舞示例路径。
+使用本地可授权素材，不把模型与动作提交到仓库。Avatar 场景需要开启 `SHINKOU_BUILD_VRM` 并准备一份人形 FBX 动作和一个有左手、左右四肢完整的 VRM。Joints 场景需开启 `SHINKOU_BUILD_MMD`，复用三人舞示例路径。
 
 ```powershell
 ./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario avatar -MotionFbx D:/Assets/Action.fbx -AvatarVrm D:/Assets/Actor.vrm

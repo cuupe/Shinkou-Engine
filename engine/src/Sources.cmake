@@ -3,6 +3,7 @@
 target_sources(shinkou_engine PRIVATE
     engine/src/animation/Animation.cpp
     engine/src/animation/Avatar.cpp
+    engine/src/animation/FootPlant.cpp
     engine/src/animation/RigTake.cpp
     engine/src/animation/AnimationBlendSpace.cpp
     engine/src/animation/AnimationController.cpp

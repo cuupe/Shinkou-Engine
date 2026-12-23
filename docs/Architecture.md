@@ -8,11 +8,15 @@
 
 ```mermaid
 flowchart TD
+    Editor[编辑器入口] -. 可选 .-> VrmPreview[VRM 预览适配]
+    VrmPreview --> VRM
+    VrmPreview --> Engine
+    VRM --> Core
     Stage[MMD 示例] --> MMD
     Stage --> Anime
     MMD --> Engine
     Anime --> Engine
-    Editor[编辑器入口] --> Engine
+    Editor --> Engine
     Engine --> Assets
     Assets --> Core
     Engine --> PlatformSystem
@@ -28,8 +32,26 @@ flowchart TD
 - `Assets` 可供工具离线处理资源。Windows 打包和更新通过 `ShinkouEngine::AssetPack` 使用平台文件接口。资源缓存读写共用依赖指纹，资产 ID 的字节分隔符和历史哈希初值保持不变。
 - `Display` 提供 CPU 显示列表、软件后端和预览。它与引擎 GPU 渲染图共存。可选 C 接口库 `shinkou_render_native` 链接同一份实现。`shinkou/renderlib` 的头文件路径保持不变。
 - `Physics` 可供无窗口模拟和物理工具直接使用。`engine/input` 隔离 SDL3 DLL 边界，`engine/dlss` 使用独立工具链构建，`engine/scripting` 使用 .NET。
-- [MMD](../engine/extensions/mmd) 保管格式、镜头、衣料适配、测试和播放示例。`SHINKOU_BUILD_MMD=OFF` 可去掉整个扩展。若仍需动画风格材质，可独立打开 `SHINKOU_BUILD_ANIME_PIPELINE`。
+- [MMD](../engine/extensions/mmd) 保管格式、镜头、衣料适配、测试和播放示例。`SHINKOU_BUILD_MMD=ON` 显式加入此扩展。若仍需动画风格材质，可独立打开 `SHINKOU_BUILD_ANIME_PIPELINE`。
 - 编辑器按快照类型共享 `EditorPreviewResult`。图片预览额外携带原始尺寸。渲染校验结果按领域分型，调度器复用 `RenderQueueBatch`。窗口像素与 UI 逻辑坐标保留各自的类型。
+
+## 可选动作格式
+
+两个 CMake 开关彼此独立，默认均为 `OFF`。可在已有工程中选择一项，也可同时开启。旧构建目录会沿用缓存里的值，切换时显式传入 ON 或 OFF。
+
+| 开关 | 内容 | 接入点 |
+| --- | --- | --- |
+| `SHINKOU_BUILD_VRM` | VRM 0.x、1.0 与 VRMA 人形表 | [ShinkouEngine::VRM](../engine/extensions/vrm) 依赖 Core，预览适配层单独链接引擎 |
+| `SHINKOU_BUILD_MMD` | PMX、VMD、舞台与姿态采样 | [ShinkouEngine::MMD](../engine/extensions/mmd) 消费动画运行时。Windows 舞台需要的渲染管线按目标加入 |
+
+```powershell
+cmake --preset mingw-debug -DSHINKOU_BUILD_VRM=ON -DSHINKOU_BUILD_MMD=OFF
+cmake --build out/build/mingw-debug --target shinkou_editor --parallel 4
+```
+
+- 使用 VRM 数据的工具只需链接 `ShinkouEngine::VRM`，包含 `shinkou/vrm/Humanoid.h`。传入已解析的 JSON 根对象和节点数，`read_humanoid` 输出规范槽位与原始节点编号。映射到拓扑排序后的骨号由导入端完成。
+- 编辑器入口在启动工作线程前显式调用 `vrm::install_preview()`。通用 glTF 加载器使用只读的格式回调，读取器负责识别额外容器与人形表。回调具备进程生命周期，重复注册同一函数安全。未注册时不会识别额外后缀，也不会解释 GLB 里的扩展人形表。
+- 动画层通过姿态采样和姿态处理回调接收数据，不引用扩展头文件。当前只提供构建期选择与启动时接入，暂未引入动态装卸、插件管理界面或 C# 绑定。
 
 ## 独立构建
 

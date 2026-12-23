@@ -10,7 +10,7 @@
 | WAV、MP3 | 波形、采样率/声道/时长、播放/暂停/停止、定位 | 总线、流式播放、音量、音高、声像、淡入、循环、空间位置、距离衰减、低通与混响 |
 | MP4 等系统可解码视频 | 实际视频帧、播放/暂停/停止、定位 | 循环、预览速率；当前是画面预览，不同步播放视频音轨 |
 | FBX | 独立 3D 预览，节点变换、单位/坐标转换、法线、UV、材质颜色 | 旋转、重置相机和线框显示。兼容的动画栈可播放，超出预算时保留静态预览与动画列表。FBX 纹理尚未接入 |
-| VRM、VRMA | VRM 0.x、1.0 与 VRM Animation 人形表，纯动作骨架预览 | [关节、IK、Avatar 映射与副本](AnimationWorkspace.md) |
+| VRM、VRMA（需开启 `SHINKOU_BUILD_VRM`） | VRM 0.x、1.0 与 VRM Animation 人形表，纯动作骨架预览 | [关节、IK、Avatar 映射与副本](AnimationWorkspace.md) |
 | OBJ、glTF、GLB | 复用现有独立模型预览、材质和纹理 | glTF/GLB 支持节点动画、位置形变与多关节蒙皮。导入范围见[动画系统说明](../simulation/AnimationRuntime.md) |
 | ZIP | 目录与未压缩大小列表，不解压到磁盘 | 行号、文字缩放 |
 

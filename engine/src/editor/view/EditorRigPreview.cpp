@@ -146,8 +146,11 @@ void EditorView::rig_curves(Box b) {
     constexpr int samples = 256;
     math::Vec3 values[samples + 1];
     float low = INFINITY, high = -INFINITY;
+    const bool native = t.uses_native_curve(r.selected, r.channel);
     for (int n = 0; n <= samples; ++n) {
-        auto p = clip.sample_local(*t.skeleton, r.selected, start + span * n / samples);
+        auto time = start + span * n / samples;
+        auto p = native ? t.nativeCurves(r.selected, time)
+                        : clip.sample_local(*t.skeleton, r.selected, time);
         auto &v = values[n];
         v = r.channel == 0   ? p.position
             : r.channel == 1 ? math::ToEulerXYZ(p.rotation) * (180.f / math::Pi)
@@ -178,9 +181,8 @@ void EditorView::rig_curves(Box b) {
     canvas.line({x, top}, {x, top + h}, c.fg, 1);
     text({left, b.bottom() - row, w, row},
          detail::number(start) + " – " + detail::number(start + span) + " s   ·   " +
-             (t.nativeCurves
-                  ? label("Key values · no IK or VMD easing", "关键值参考 · 不含 IK 与 VMD 缓动")
-                  : label("Local channels · click to seek", "局部通道 · 点击定位")),
+             (native ? label("Source curve · before IK and physics", "源曲线 · IK 与物理求解前")
+                     : label("Local channels · click to seek", "局部通道 · 点击定位")),
          c.dim, ui::TextAlign::Start, 12);
 }
 } // namespace shinkou::editor

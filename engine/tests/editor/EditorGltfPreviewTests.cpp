@@ -549,25 +549,14 @@ int main() {
         start, stop - start,
         R"("nodes":[{"name":"Base","children":[1]},{"name":"Child","translation":[0,1,0]}],)");
     motion.erase(motion.rfind(R"("meshes":)"));
-    auto loadMotion = [&](std::string extension, const char *path) {
-        auto source = triangle_glb(motion + R"("extensions":{)" + extension + "}}", true);
-        return shinkou::editor::load_editor_gltf_preview_bytes(files, path, source, 52, 112);
-    };
-    auto vrma =
-        loadMotion(R"("VRMC_vrm_animation":{"humanoid":{"humanBones":{"hips":{"node":0}}}})",
-                   "assets/walk.vrma");
-    assert(vrma.snapshot && vrma.snapshot->valid() && vrma.snapshot->skeletonOnly &&
-           vrma.snapshot->humanoidBones.size() == 1 &&
-           vrma.snapshot->humanoidBones.front().first == "hips" &&
-           vrma.snapshot->humanoidBones.front().second == 0 && vrma.snapshot->animationCount == 1);
-    auto old =
-        loadMotion(R"("VRM":{"humanoid":{"humanBones":[{"bone":"leftThumbProximal","node":1}]}})",
-                   "assets/legacy.vrm");
-    assert(old.snapshot && old.snapshot->humanoidBones.size() == 1 &&
-           old.snapshot->humanoidBones.front().first == "leftThumbMetacarpal");
-    auto invalid = loadMotion(R"("VRMC_vrm":{"humanoid":{"humanBones":{"hips":{"node":7}}}})",
-                              "assets/bad.vrm");
-    assert(!invalid.snapshot);
+    const auto plainMotion = triangle_glb(motion + R"("extensions":{}})", true);
+    auto plain = shinkou::editor::load_editor_gltf_preview_bytes(files, "assets/walk.glb",
+                                                                 plainMotion, 52, 112);
+    assert(plain.snapshot && plain.snapshot->valid() && plain.snapshot->skeletonOnly &&
+           plain.snapshot->humanoidBones.empty() && plain.snapshot->animationCount == 1);
+    auto unknown = shinkou::editor::load_editor_gltf_preview_bytes(files, "assets/walk.unknown",
+                                                                   plainMotion, 53, 113);
+    assert(!unknown.snapshot);
     const auto glbSource = triangle_glb();
     const auto glbFromAssetSystemBytes = shinkou::editor::load_editor_gltf_preview_bytes(
         files, "assets/triangle.glb", glbSource, 51, 111);

@@ -1,7 +1,6 @@
 #include "shinkou/animation/AnimationStream.h"
+#include "shinkou/animation/FootPlant.h"
 #include "shinkou/animation/RigTake.h"
-#include "shinkou/editor/EditorModelPreview.h"
-#include "shinkou/editor/FileSystem.h"
 #include <cmath>
 #include <iostream>
 #include <sstream>
@@ -74,6 +73,9 @@ void test_transfer() {
     check(map.bind(s, a, tilted, a) && map.apply(x, y, w) &&
               std::abs(y.model[7].m[13] - x.model[7].m[13]) < .0001f,
           "A/T correction");
+    auto split = humanoid(1);
+    split.parents[2] = 0;
+    check(Avatar::detect(split).ready(), "split torso with shared waist");
     auto gap = humanoid(1);
     gap.names[9] = "Joint27";
     gap.names[13] = "ValveBiped.Bip01_R_Forearm";
@@ -103,6 +105,101 @@ void test_transfer() {
     check(manual.mapped == 2 && manual.bone("tail01") == 2, "generic override cardinality");
     g.names[1] = "tail.02";
     check(Avatar::detect(g).mapped == 1, "ambiguous generic");
+}
+void test_plant() {
+    using namespace math;
+    for (float scale : {.001f, 1.f, 1000.f}) {
+        auto src = humanoid(1), dst = humanoid(scale, true);
+        // Insert a rotated twist bone between the thigh and shin.
+        dst.parents.insert(dst.parents.begin() + 9, 8);
+        for (size_t i = 10; i < dst.parents.size(); ++i)
+            if (dst.parents[i] >= 9)
+                ++dst.parents[i];
+        dst.parents[10] = 9;
+        dst.names.insert(dst.names.begin() + 9, "thigh_twist");
+        auto twist = FromAxisAngle({0, 1, 0}, .6f);
+        dst.bindPose.insert(dst.bindPose.begin() + 9, Transform{{0, -.25f * scale, 0}, twist});
+        dst.bindPose[10].position.y = -.75f * scale;
+        dst.inverseBindMatrices.push_back(Mat4::Identity());
+        auto a = Avatar::detect(src), b = Avatar::detect(dst);
+        FootPlantSolver solver;
+        check(solver.bind(src, a, dst, b), "plant setup");
+        Pose x, y;
+        x.reset_to_bind_pose(src);
+        y.reset_to_bind_pose(dst);
+        auto foot = b.bone("leftFoot");
+        auto at = [&] { return TransformPoint(y.model[foot], {}); };
+        auto point = at();
+        auto axis = TransformVector(y.model[foot], {1, 0, 0});
+        FootPlantState state;
+        check(solver.apply(x, y, 0, state) && state.feet[0].planted, "plant start");
+        y.reset_to_bind_pose(dst);
+        y.local[1].position.x += scale * .22f;
+        check(update_model_matrices(dst, y) && solver.apply(x, y, .1f, state), "solve plant");
+        check(Length(at() - point) < scale * 1e-4f && state.hipDrop > 0 &&
+                  state.feet[1].error < scale * 1e-4f,
+              "no drift");
+        check(Length(TransformVector(y.model[foot], {1, 0, 0}) - axis) < 1e-4f &&
+                  std::abs(Dot(y.local[9].rotation, twist) - 1) < 1e-5f,
+              "preserve ankle and helper");
+        x.local[1].position.y += .2f;
+        y.reset_to_bind_pose(dst);
+        check(update_model_matrices(src, x) && solver.apply(x, y, .2f, state) &&
+                  !state.feet[0].planted && state.feet[0].weight == 0,
+              "release on lift");
+        x.reset_to_bind_pose(src);
+        y.local[1].position.x += scale * .4f;
+        check(update_model_matrices(dst, y) && solver.apply(x, y, .01f, state) &&
+                  Length(at() - state.feet[0].anchor) < scale * .0001f,
+              "seek resets anchors");
+        x.local[1].position.z += .2f;
+        check(update_model_matrices(src, x) && solver.apply(x, y, .11f, state) &&
+                  !state.feet[1].planted,
+              "release on speed");
+        check(solver.apply(x, y, .11f, state) && !state.feet[1].planted, "pause does not replant");
+        FootPlantSettings manual;
+        manual.contact = {FootContact::Plant, FootContact::Release};
+        manual.groundOffset = scale * .05f;
+        y.reset_to_bind_pose(dst);
+        check(solver.apply(x, y, 1, state, manual) && state.feet[0].planted &&
+                  !state.feet[1].planted && std::abs(at().y - manual.groundOffset) < scale * .0002f,
+              "explicit plant on step");
+        y.reset_to_bind_pose(dst);
+        manual.groundOffset = scale * .08f;
+        check(solver.apply(x, y, 1.05f, state, manual) &&
+                  std::abs(at().y - manual.groundOffset) < scale * .0002f,
+              "support height changed");
+        auto prev = at();
+        manual.contactHeight = NAN;
+        check(!solver.apply(x, y, 1.1f, state, manual) && Length(at() - prev) == 0 &&
+                  state.time == 1.05f,
+              "invalid parameter");
+        check(!solver.apply(x, y, INFINITY, state) && !solver.apply(x, x, 1, state),
+              "invalid time or alias");
+        y.local[8].scale.x = 0;
+        check(!solver.apply(x, y, 1.2f, state), "unsupported leg scale");
+        state.reset();
+        check(state.time < 0 && state.feet[0].weight == 0, "explicit reset");
+        AvatarTransfer retarget;
+        check(retarget.bind(src, a, dst, b), "bake setup");
+        AnimationClip in(src.bone_count()), out;
+        in.set_duration(1);
+        in.track(1).positions = {{0, {0, 2, 0}}, {1, {.08f, 2, 0}}};
+        check(retarget.bake(in, out, 30,
+                            [&](const Pose &raw, Pose &target, float time) {
+                                return solver.apply(raw, target, time, state);
+                            }) &&
+                  out.valid_for(dst),
+              "filtered bake");
+        Animator animator(dst);
+        check(animator.set_clip(&out), "baked clip");
+        animator.seek(.6f);
+        check(Length(TransformPoint(animator.pose().model[foot], {}) - point) < scale * .0002f,
+              "baked anchor");
+        check(!retarget.bake(in, out, 30, [](auto &, auto &, float) { return false; }) &&
+                  out.valid_for(dst),
+              "abort bake");
+    }
 }
 void test_ik() {
     auto s = humanoid(1);
@@ -156,47 +253,13 @@ void test_keys() {
           "restore");
 }
 
-void real(int argc, char **argv) {
-    if (argc < 2)
-        return;
-    editor::FileSystemService files(std::filesystem::u8path(argv[1]));
-    std::shared_ptr<const editor::EditorModelPreviewSnapshot> src;
-    for (int i = 2; i < argc; ++i) {
-        auto r = editor::load_editor_model_preview(files, argv[i], 1, i);
-        check(r.snapshot && r.snapshot->animationSkeleton, "missing preview rig");
-        auto &s = *r.snapshot;
-        auto profile = Avatar::detect(*s.animationSkeleton, s.humanoidBones);
-        check(profile.ready() && profile.kind == AvatarKind::Humanoid, "missing required slots");
-        if (!src) {
-            src = r.snapshot;
-            check(src->animations && !src->animations->empty() && (*src->animations)[0].cpuClip,
-                  "motion-only FBX");
-            continue;
-        }
-        AvatarTransfer map;
-        AnimationClip out;
-        check(!s.humanoidBones.empty() &&
-                  map.bind(*src->animationSkeleton, Avatar::detect(*src->animationSkeleton),
-                           *s.animationSkeleton, profile) &&
-                  map.bake(*(*src->animations)[0].cpuClip, out) && map.matched() >= 15 &&
-                  out.valid_for(*s.animationSkeleton),
-              "FBX to VRM");
-        std::cout << argv[i] << " " << map.matched() << " common joints, scale "
-                  << map.translation_scale() << " duration " << out.duration() << std::endl;
-        AnimationClip back;
-        check(map.bind(*s.animationSkeleton, profile, *src->animationSkeleton,
-                       Avatar::detect(*src->animationSkeleton)) &&
-                  map.bake(out, back) && back.valid_for(*src->animationSkeleton),
-              "reverse");
-    }
-}
 } // namespace
-int main(int argc, char **argv) {
+int main() {
     try {
         test_transfer();
         test_keys();
         test_ik();
-        real(argc, argv);
+        test_plant();
     } catch (const std::exception &e) {
         std::cerr << e.what() << std::endl;
         return 1;

@@ -2,6 +2,9 @@
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/components/PrimitiveMeshComponent.h"
 #include "shinkou/editor/EditorPreferences.h"
+#ifdef SHINKOU_EDITOR_VRM
+#include "VrmPreview.h"
+#endif
 #ifdef SHINKOU_EDITOR_STAGE
 #include "StageEditor.h"
 #endif
@@ -95,6 +98,10 @@ int run_editor(const std::vector<std::string> &arguments) {
     config.renderBackend = backend == "dx12"     ? render::BackendApi::DirectX12
                            : backend == "vulkan" ? render::BackendApi::Vulkan
                                                  : render::BackendApi::DirectX11;
+#ifdef SHINKOU_EDITOR_VRM
+    if (!vrm::install_preview())
+        return 2;
+#endif
     Engine engine(config);
     if (!engine.initialize())
         return 1;

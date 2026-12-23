@@ -237,8 +237,8 @@ void EditorView::animation_window(Box bounds) {
         if (r.active)
             r.reset({});
         text(bounds,
-             label("Select a rigged FBX, VRM, glTF or a stage actor",
-                   "请选择带骨架的 FBX、VRM、glTF 或舞台角色"),
+             label("Select a rigged model or motion asset",
+                   "请选择带骨架的模型或动作资源"),
              c.dim, ui::TextAlign::Center, 16);
         return;
     }

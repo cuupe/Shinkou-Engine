@@ -1,5 +1,6 @@
 #pragma once
 #include "shinkou/animation/AnimationRig.h"
+#include <functional>
 namespace shinkou::animation {
 using AvatarHints = std::vector<std::pair<std::string, BoneIndex>>;
 enum class AvatarKind { Automatic, Humanoid, Generic };
@@ -57,5 +58,12 @@ class AvatarTransfer {
     }
     // For clip authoring. Resample nonlinear conversions and retain the end point.
     bool bake(const AnimationClip &, AnimationClip &, unsigned rate = 60) const;
+    // Optional authoring pass. Return false to discard the entire take.
+    // A native motion provider owns its evaluation state. The returned pose
+    // must remain valid until the next sample. Null aborts without publishing.
+    using PoseSampler = std::function<const Pose *(float)>;
+    using PoseFilter = std::function<bool(const Pose &, Pose &, float)>;
+    bool bake(const AnimationClip &, AnimationClip &, unsigned rate, const PoseFilter &,
+              const PoseSampler &source = {}) const;
 };
 } // namespace shinkou::animation

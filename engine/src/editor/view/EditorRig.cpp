@@ -1,6 +1,7 @@
 #include "EditorFormat.h"
 #include "EditorView.h"
 #include "shinkou/animation/AnimationStream.h"
+#include "shinkou/animation/FootPlant.h"
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -121,7 +122,7 @@ void RigWorkspace::rebuild_rows() {
                                  std::string::npos) {
             rows.push_back({bone, -1, query.empty() ? level : 0});
             if (opened.count(bone))
-                for (int c = 0; c < (active->nativeCurves ? 2 : 3); ++c)
+                for (int c = 0; c < (active->allowScale ? 3 : 2); ++c)
                     rows.push_back({bone, c, level + 1});
         }
         if (query.empty() && closed.count(bone))
@@ -323,15 +324,30 @@ void EditorView::rig_transfer() {
     r.destination = r.active;
     r.startClip = r.active->clip;
     r.message = label("Retargeting…", "正在重定向…");
-    r.work = std::async(std::launch::async, [src = r.source, dst = r.active->skeleton,
-                                             from = r.sourceAvatar, to = r.avatar,
-                                             clip = r.sourceClip, fix = r.poseCorrection] {
-        AvatarTransfer transfer;
-        auto result = std::make_shared<AnimationClip>();
-        if (!transfer.bind(*src, from, *dst, to, fix) || !transfer.bake(*clip, *result))
-            return RigWorkspace::Result{};
-        return RigWorkspace::Result{result, transfer.matched(), transfer.translation_scale()};
-    });
+    r.work = std::async(std::launch::async,
+                        [src = r.source, dst = r.active->skeleton, from = r.sourceAvatar,
+                         to = r.avatar, clip = r.sourceClip, fix = r.poseCorrection,
+                         feet = r.plantFeet, sampler = r.sampler] {
+                            AvatarTransfer transfer;
+                            auto result = std::make_shared<AnimationClip>();
+                            if (!transfer.bind(*src, from, *dst, to, fix))
+                                return RigWorkspace::Result{};
+                            FootPlantSolver solver;
+                            FootPlantState state;
+                            AvatarTransfer::PoseFilter filter;
+                            bool unavailable = false;
+                            if (feet && from.kind == AvatarKind::Humanoid) {
+                                unavailable = !solver.bind(*src, from, *dst, to);
+                                if (!unavailable)
+                                    filter = [&](const Pose &in, Pose &out, float time) {
+                                        return solver.apply(in, out, time, state);
+                                    };
+                            }
+                            if (!transfer.bake(*clip, *result, 60, filter, sampler))
+                                return RigWorkspace::Result{};
+                            return RigWorkspace::Result{result, transfer.matched(),
+                                                        transfer.translation_scale(), unavailable};
+                        });
 }
 void EditorView::rig_pointer() {
     auto &r = *rigView;

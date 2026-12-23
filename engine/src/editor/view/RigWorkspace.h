@@ -15,11 +15,14 @@ struct RigWorkspace {
         Clip clip;
         std::size_t matches{};
         float ratio{};
+        bool contactsUnavailable{};
     };
     Take active, model;
     std::vector<Clip> undo, redo;
     std::shared_ptr<const animation::Skeleton> source;
     Clip sourceClip;
+    animation::AvatarTransfer::PoseSampler sampler;
+    bool plantFeet{true};
     animation::Avatar sourceAvatar, avatar;
     animation::AvatarHints manual;
     animation::AvatarKind kind{};

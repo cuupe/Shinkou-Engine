@@ -46,12 +46,23 @@ const auto &pose = animation.pose();
 
 [Avatar.h](../../engine/include/shinkou/animation/Avatar.h) 提供可复用的人形与通用骨架映射。编辑流程见[动画窗口](../editor/AnimationWorkspace.md)。
 
-- `Avatar::detect` 优先使用手工覆盖、文件中声明的人形表，随后匹配标准名、别名和父子链。55 个槽位中 15 个必需。支持带命名空间的 FBX、Mixamo、Biped、常见日文骨名、VRM 0.x 与 1.0 的拇指差异和 VRMA 的 `VRMC_vrm_animation`。两个已知标志关节之间仅缺一节时可补全前臂、小腿或脊柱。无法消歧时保留未映射状态。检查 `AvatarJoint::evidence` 与 `missingRequired`。
+- `Avatar::detect` 优先使用手工覆盖、文件中声明的人形表，随后匹配标准名、别名和父子链。55 个槽位中 15 个必需。支持带命名空间的 FBX、Mixamo、Biped、常见日文骨名。[可选 VRM 读取器](../Architecture.md#可选动作格式)处理 VRM 0.x 与 1.0 的拇指差异和 VRMA 的 `VRMC_vrm_animation`。两个已知标志关节之间仅缺一节时可补全前臂、小腿或脊柱。无法消歧时保留未映射状态。检查 `AvatarJoint::evidence` 与 `missingRequired`。
 - `AvatarTransfer::bind` 借用两套不可变骨架，必须保证它们在转换期间有效。通过头、髋和左右大腿建立身体坐标系，按双腿长度比缩放髋位移。旋转使用模型空间的绑定姿势差，处理镜像父级、额外扭转骨和四肢 A/T 姿势差。未映射关节保留局部绑定变换。通用模式用唯一规范名和手工配对构建 `RetargetMap`。不假定非人形角色有髋和四肢。
 - 实时使用时每个播放器独立调用一次 `scratch.resize(sourceRig, targetRig)` 和 `output.resize(targetRig.bone_count())`。源姿态需有最新的模型矩阵。每次 `transfer.apply(sourcePose, output, scratch)` 复用缓冲，输入输出必须分离。两套骨架的层级遍历成本随骨骼数线性增长。
-- `transfer.bake(clip, output)` 默认按 60 Hz 重新采样并保留末端点，复制事件和浮点曲线。最高 240 Hz、片长 3600 秒、最多 300 万个关节采样点。重采样不能保证保留原曲线在任意时刻的精确形状。未实现自动脚底锁定、接触检测或二次物理烘焙。
+- `transfer.bake(clip, output)` 默认按 60 Hz 重新采样并保留末端点，复制事件和浮点曲线。最高 240 Hz、片长 3600 秒、最多 300 万个关节采样点。重采样不能保证保留原曲线在任意时刻的精确形状。带回调的重载允许使用原生求解后的源姿态，并在记录目标键前校正接触。
 - `solve_chain_ik` 在模型空间中使用 CCD，支持相对绑定姿势的 XYZ 弧度限位，链长与迭代各限制在 128 以内。返回值表示输入是否可求解，`IkResult::reached` 和 `error` 表示是否到达以及剩余距离。常规双骨链可用 `solve_two_bone_ik`。
 - `AnimationClip::sample_local` 只查询指定关节。`edit_key` 保持关键帧时间顺序及三次样条的键与切线配对。`AnimationStream::read_take` 恢复由编辑器保存的单页 SANM，分页运行时文件仍用原来的读页接口。
+
+### 脚部接触与姿态采样
+
+[FootPlantSolver](../../engine/include/shinkou/animation/FootPlant.h) 在绑定时读取两套人形档案，保存静止姿势的髋至头方向、左右脚踝高度和腿长。实时使用时先计算原始 FK 与重定向，再调用 `solver.apply(source, target, seconds, state, settings)`。每个角色单独持有 `FootPlantState`，无需逐帧分配。两套骨架须在绑定期间保持有效，两个姿态必须分离且模型矩阵已更新。每次传入本帧未校正的目标姿态，避免反馈漂移。
+
+- 自动检测以源角色每条腿的长度为单位。默认进入阈值为脚踝距参考高度 3.5% 腿长、速度每秒 20% 腿长，退出阈值放宽至 1.65 倍。权重过渡 65 毫秒，倒放、倒退跳转或时间间隔大于 250 毫秒时重新建立锚点。更换片段或角色时调用 `state.reset()`。
+- 可通过 `settings.contact` 对左右脚分别指定 Detect、Plant 或 Release。锚点固定在目标模型空间，`groundOffset` 以目标模型单位调节支撑高度。为保持双脚可达，髋部最多下降较短腿长的 8%。观察 `feet[i].error` 判断残差。没有地形射线查询、脚掌斜坡倾角或运动平台世界坐标跟随。
+- 求解保留膝间辅助骨的局部旋转和脚踝绝对朝向。大腿到脚踝父级之间要求非零均匀缩放，拒绝退化腿段。允许腿链上方的镜像变换。极小段的判定按两段总长的百万分之一计算。
+- `AvatarTransfer::bake` 的可选 `PoseSampler` 返回的指针借用到下次采样，返回空指针会终止。可选 `PoseFilter` 在写入关键帧前处理当前目标姿态。回调失败时不发布半成品。MMD 的 `capture_sampler()` 使用独立求解状态，能在原播放器和 PMX 释放后顺序采样，避免持有舞台、网格或显卡资源。
+
+在 Windows x64、MinGW GCC 15.2、Release、单线程下，用 64 个角色、每个 96 骨骼和 180 帧跑三次独立基准。包含源姿态矩阵更新时，普通重定向中位数约为每秒 9.94 万姿态，启用双脚接触后约为 6.89 万姿态。运行 `engine/benchmarks/animation` 的 `shinkou_animation_benchmarks` 可复测，结果不含渲染或文件导入。
 
 ### 混合、重定向与约束
 

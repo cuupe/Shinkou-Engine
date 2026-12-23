@@ -402,10 +402,12 @@ struct MotionPlayer::Impl {
     std::vector<animation::BoneIndex> sorted;
     std::shared_ptr<const animation::AnimationClip> applied;
     animation::Animator edits;
-    std::vector<unsigned char> changed;
     double sampledFrame{};
     void publish_pose();
-    std::vector<std::vector<BoneKey>> bones;
+    using BoneTracks=std::vector<std::vector<BoneKey>>;
+    // Filled during import and immutable thereafter. Offline sampling and
+    // curve inspection share the authored keys without retaining mesh data.
+    std::shared_ptr<BoneTracks> bones=std::make_shared<BoneTracks>();
     std::vector<std::vector<WeightKey>> morphs;
     std::vector<std::vector<IkKey>> switches;
     std::vector<int> boneOrder, morphOrder, ikOrder;
@@ -420,7 +422,7 @@ struct MotionPlayer::Impl {
     std::vector<PanelPoint> panel;
     std::vector<bool> skirt;
     SkinnedCloth cloth;
-    bool clothEnabled{}, legRig{};
+    bool clothEnabled{}, legRig{}, handClearance{};
     std::array<int,2> ankles{};
     void solve_cloth(double seconds,std::vector<render::PbrMeshVertex> &output);
     int pelvis{-1};
@@ -451,7 +453,7 @@ bool MotionPlayer::Impl::read(Input &in) {
     else
         return false;
     NameMap boneIds, morphIds;
-    for (std::size_t i = 0; i < bones.size(); ++i)
+    for (std::size_t i = 0; i < bones->size(); ++i)
         boneIds.emplace(model->bones[i].name, static_cast<int>(i));
     for (std::size_t i = 0; i < morphs.size(); ++i)
         morphIds.emplace(model->morphs[i].name, static_cast<int>(i));
@@ -474,7 +476,7 @@ bool MotionPlayer::Impl::read(Input &in) {
             return false;
         if (index >= 0) {
             std::memcpy(key.control, curve, sizeof(key.control));
-            bones[index].push_back(key);
+            (*bones)[index].push_back(key);
             matched = true;
         }
     }
@@ -510,7 +512,7 @@ bool MotionPlayer::Impl::read(Input &in) {
     }
     if (!in.ok || !matched)
         return false;
-    for (auto &keys : bones)
+    for (auto &keys : *bones)
         sort_keys(keys);
     for (auto &keys : morphs)
         sort_keys(keys);
@@ -523,7 +525,7 @@ bool MotionPlayer::Impl::prepare() {
     const auto n = model->bones.size(), m = model->morphs.size();
     if (!n || n > 65536 || m > 65536)
         return false;
-    bones.resize(n);
+    bones->resize(n);
     switches.resize(n);
     morphs.resize(m);
     weights.resize(m);
@@ -601,6 +603,7 @@ bool MotionPlayer::Impl::prepare() {
                 (v.weights[i] > 0 && !bone(v.bones[i])))
                 return false;
     bind_skirt();
+    handClearance = !panel.empty();
     return true;
 }
 
@@ -626,7 +629,7 @@ void MotionPlayer::Impl::bind_skirt() {
         cloth.bind(*model,clothWeight,1);
         return;
     }
-    skirt.resize(bones.size());
+    skirt.resize(bones->size());
     for (int i : boneOrder) {
         const auto &b = model->bones[i];
         skirt[i] = b.name.find(u8"裙")!=std::string::npos || b.name.find(u8"后摆")!=std::string::npos ||
@@ -850,7 +853,7 @@ void MotionPlayer::Impl::solve(int goal) {
 }
 
 void MotionPlayer::Impl::clear_hands() {
-    if (panel.empty())
+    if (!handClearance)
         return;
     // A lifted front panel can cover resting fingers on a different rig.
     // Rotate the forearm, preserving segment lengths and the authored finger pose.
@@ -891,8 +894,8 @@ void MotionPlayer::Impl::clear_hands() {
 }
 
 void MotionPlayer::Impl::animate(double frame, bool skirtCollision) {
-    for (std::size_t i = 0; i < bones.size(); ++i)
-        animated[i] = sample_bone(bones[i], frame);
+    for (std::size_t i = 0; i < bones->size(); ++i)
+        animated[i] = sample_bone((*bones)[i], frame);
     std::fill(offsets.begin(), offsets.end(), Vec3{});
     for (std::size_t i = 0; i < morphs.size(); ++i)
         weights[i] = sample_weight(morphs[i], frame);
@@ -1035,7 +1038,7 @@ bool MotionPlayer::load(const std::filesystem::path &vmd, const PmxModel &model,
 
 std::shared_ptr<animation::RigTake> MotionPlayer::inspect_rig() {
     using namespace animation;
-    if (!impl_ || impl_->bones.size() > InvalidBone)
+    if (!impl_ || impl_->bones->size() > InvalidBone)
         return {};
     auto &d = *impl_;
     if (d.inspection)
@@ -1058,7 +1061,7 @@ std::shared_ptr<animation::RigTake> MotionPlayer::inspect_rig() {
         skeleton->bindPose.push_back({offset, {}});
         skeleton->inverseBindMatrices.push_back(math::Translation(-b.position));
         auto &t = clip->track(d.sorted[raw]);
-        for (auto &key : d.bones[raw]) {
+        for (auto &key : (*d.bones)[raw]) {
             float stamp = std::min(duration(), key.frame / 30.f);
             if (!t.positions.empty() && stamp == t.positions.back().time) {
                 t.positions.pop_back();
@@ -1091,11 +1094,74 @@ std::shared_ptr<animation::RigTake> MotionPlayer::inspect_rig() {
     }
     take->skeleton = skeleton;
     take->original = take->clip = clip;
-    take->nativeCurves = true;
+    take->allowScale = false;
+    take->nativeCurves = [keys = std::shared_ptr<const Impl::BoneTracks>(d.bones),
+                          order = d.boneOrder, skeleton](BoneIndex bone, float seconds) {
+        if (bone >= order.size() || !math::IsFinite(seconds))
+            return math::Transform{};
+        const auto v = sample_bone((*keys)[order[bone]], seconds * 30.);
+        return math::Transform{skeleton->bindPose[bone].position + v.position, v.rotation};
+    };
     take->pose.resize(n);
     d.inspection = take;
     d.publish_pose();
     return take;
+}
+
+std::function<const animation::Pose *(float)> MotionPlayer::capture_sampler() {
+    const auto take = inspect_rig();
+    if (!take || !take->clip || !take->clip->valid_for(*take->skeleton))
+        return {};
+    // Freeze only the model data read by animate(). No mesh buffers, GPU
+    // objects, vertex morph deltas or simulation objects cross the thread.
+    const auto &live = *impl_;
+    auto model = std::make_shared<PmxModel>();
+    model->bones = live.model->bones;
+    model->rigidBodies = live.model->rigidBodies;
+    model->joints = live.model->joints;
+    model->morphs.resize(live.model->morphs.size());
+    for (size_t i = 0; i < model->morphs.size(); ++i) {
+        model->morphs[i].groups = live.model->morphs[i].groups;
+        model->morphs[i].bones = live.model->morphs[i].bones;
+    }
+    auto player = std::make_shared<MotionPlayer>();
+    player->impl_ = std::make_unique<Impl>();
+    auto &d = *player->impl_;
+    d.model = model.get();
+    if (!d.prepare())
+        return {};
+    d.bones = live.bones;
+    d.switches = live.switches;
+    d.morphs = live.morphs;
+    d.lastFrame = live.lastFrame;
+    d.sorted = live.sorted;
+    d.inspection = std::make_shared<animation::RigTake>(*take);
+    d.handClearance = live.handClearance;
+    d.elbows = live.elbows;
+    d.wrists = live.wrists;
+    d.palms = live.palms;
+    d.hips = live.hips;
+    d.knees = live.knees;
+    d.radius = live.radius;
+    d.pelvis = live.pelvis;
+    d.skirt = live.skirt;
+    player->skirtCollision_ = skirtCollision_;
+    const bool physics = bool(live.dynamics);
+    return [model, player, physics](float seconds) -> const animation::Pose * {
+        if (!math::IsFinite(seconds) || seconds < 0)
+            return nullptr;
+        auto &d = *player->impl_;
+        auto frame = seconds >= player->duration() ? double(d.lastFrame) : seconds * 30.;
+        // A repeat bake must start from a fresh island, even for a one-key take.
+        if (physics) {
+            if (frame <= d.sampledFrame)
+                d.dynamics.reset();
+            if (!d.dynamics && !player->set_physics_enabled(true))
+                return nullptr;
+        }
+        d.animate(frame, player->skirtCollision_);
+        return &d.inspection->pose;
+    };
 }
 
 // Evaluate only edited channels in the generic sampler. Untouched VMD curves keep
@@ -1105,6 +1171,7 @@ void MotionPlayer::Impl::publish_pose() {
     take.time = float(sampledFrame / 30.);
     auto &pose = take.pose;
     const auto &s = *take.skeleton;
+    auto& changed=take.channelOverrides;
     if (applied != take.clip) {
         changed.assign(boneOrder.size(), 0);
         if (take.clip != take.original && edits.set_skeleton(s) &&

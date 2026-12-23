@@ -1,0 +1,20 @@
+# The format reader is usable without EditorLayer, rendering or animation playback.
+add_library(shinkou_vrm STATIC src/Humanoid.cpp)
+add_library(ShinkouEngine::VRM ALIAS shinkou_vrm)
+target_include_directories(shinkou_vrm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shinkou_vrm PUBLIC ShinkouEngine::Core)
+install(TARGETS shinkou_vrm ARCHIVE DESTINATION lib)
+install(DIRECTORY include/ DESTINATION include)
+
+if(SHINKOU_BUILD_EDITOR OR (SHINKOU_BUILD_TESTS AND BUILD_TESTING))
+    add_library(shinkou_vrm_preview STATIC editor/VrmPreview.cpp)
+    target_include_directories(shinkou_vrm_preview PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/editor")
+    target_link_libraries(shinkou_vrm_preview PUBLIC ShinkouEngine::VRM ShinkouEngine::Engine)
+endif()
+
+if(SHINKOU_BUILD_TESTS AND BUILD_TESTING)
+    add_executable(shinkou_vrm_tests tests/VrmTests.cpp)
+    target_link_libraries(shinkou_vrm_tests PRIVATE shinkou_vrm_preview)
+    set_target_properties(shinkou_vrm_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+    add_test(NAME shinkou_vrm_tests COMMAND shinkou_vrm_tests)
+endif()

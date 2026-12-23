@@ -2,7 +2,20 @@
 
 #include "shinkou/editor/EditorModelPreview.h"
 
+namespace shinkou::data {
+class Value;
+}
 namespace shinkou::editor {
+// Install the host's resolver once before starting preview workers. It and all
+// callbacks must be process-lifetime functions, safe for concurrent reads.
+struct GltfPreviewProfile {
+    bool binaryContainer{}, neutralMaterial{}, skipUnanimatedZeroMorphs{};
+    bool (*readHumanoid)(const data::Value &, std::size_t,
+                         std::vector<std::pair<std::string, std::size_t>> &, std::string &){};
+};
+using GltfPreviewResolver = GltfPreviewProfile (*)(std::string_view lowerSuffix) noexcept;
+bool install_gltf_preview_resolver(GltfPreviewResolver) noexcept;
+GltfPreviewProfile gltf_preview_profile(std::string_view lowerSuffix) noexcept;
 
 // Bounded glTF 2.0 provider seam. The current implementation accepts JSON
 // glTF with project-contained buffers and GLB with one embedded BIN chunk. It

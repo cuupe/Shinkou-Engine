@@ -22,4 +22,5 @@ option(SHINKOU_BUILD_AUDIO_MIXER_TEST "Build the native Win32 audio mixer test u
 option(SHINKOU_ENABLE_AVX2 "Enable AVX2 math kernels for supported targets" OFF)
 option(SHINKOU_PROFILE_REALTIME "Optimize live animation, rig solving, render submission and DXR hot loops in GNU/Clang Debug builds" OFF)
 option(SHINKOU_BUILD_ANIME_PIPELINE "Build the optional custom anime forward pipeline" OFF)
-option(SHINKOU_BUILD_MMD "Build the MMD extension and its enabled samples and tests" ON)
+option(SHINKOU_BUILD_MMD "Build the MMD extension and its enabled samples and tests" OFF)
+option(SHINKOU_BUILD_VRM "Build the VRM humanoid reader and VRM/VRMA editor adapter" OFF)

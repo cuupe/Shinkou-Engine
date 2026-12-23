@@ -37,7 +37,7 @@ void EditorView::rig_solve() {
             break;
         }
     std::vector<JointLimit> authored;
-    if (!t.nativeCurves) {
+    if (t.chains.empty()) {
         for (auto i = s.parents[tip];; i = s.parents[i]) {
             auto it = r.limits.find(i);
             if (it != r.limits.end())
@@ -82,6 +82,9 @@ void EditorView::rig_inspector(Box b) {
                 r.message = label("Transferred ", "已重定向 ") + std::to_string(result.matches) +
                             label(" joints  ·  Scale ", " 个关节   ·   位移倍率 ") +
                             detail::number(result.ratio);
+                if (result.contactsUnavailable)
+                    r.message += label("   ·   Unsupported leg chain, skipped foot lock",
+                                       "   ·   腿链不兼容，已跳过脚部锁定");
             } else
                 r.message = label("Incompatible rigs or missing required joints",
                                   "无法重定向，请检查骨架类型、必需关节与片段长度");
@@ -162,7 +165,7 @@ void EditorView::rig_inspector(Box b) {
         auto parent = s.parents[selected];
         info(label("Parent", "父关节"), parent == InvalidBone ? "—" : r.name(parent));
         auto v = pose.local[selected];
-        for (int channel = 0; channel < (t.nativeCurves ? 2 : 3); ++channel) {
+        for (int channel = 0; channel < (t.allowScale ? 3 : 2); ++channel) {
             auto values = channel == 0   ? v.position
                           : channel == 1 ? math::ToEulerXYZ(v.rotation) * (180 / math::Pi)
                                          : v.scale;
@@ -207,10 +210,10 @@ void EditorView::rig_inspector(Box b) {
         });
         button(
             {x + 161, y, w - 161, row}, "key.interpolation",
-            mode == Interpolation::Step              ? label("Step", "阶梯")
-            : mode == Interpolation::CubicSpline     ? label("Cubic", "三次样条")
-            : t.nativeCurves && t.clip == t.original ? label("VMD Bezier", "VMD 贝塞尔")
-                                                     : label("Linear", "线性"),
+            mode == Interpolation::Step          ? label("Step", "阶梯")
+            : mode == Interpolation::CubicSpline ? label("Cubic", "三次样条")
+            : t.uses_native_curve(selected, ch)  ? label("Source", "源插值")
+                                                 : label("Linear", "线性"),
             [this](World &) {
                 auto &r = *rigView;
                 auto next = std::make_shared<AnimationClip>(*r.active->clip);
@@ -226,7 +229,7 @@ void EditorView::rig_inspector(Box b) {
         info(label("Keys", "通道键数"),
              std::to_string(r.keyTimes.size()) + "   ·   " +
                  (at ? label("On key", "当前位于关键帧") : label("Between keys", "采样姿态")));
-        if (t.nativeCurves)
+        if (!t.chains.empty())
             info(label("IK chains", "IK 链"), std::to_string(t.chains.size()));
     } else if (r.mode == 1) {
         int ancestors = 0;
@@ -257,7 +260,7 @@ void EditorView::rig_inspector(Box b) {
         bool constrained = false;
         for (auto i = selected; i != root; i = s.parents[i])
             constrained |= r.limits.count(s.parents[i]) != 0;
-        if (!t.nativeCurves && ancestors) {
+        if (t.chains.empty() && ancestors) {
             button(
                 {x, y, w * .48f, row}, "ik.target", label("Target", "末端目标"),
                 [this](World &) { rigView->showLimits = false; }, !r.showLimits);
@@ -266,7 +269,7 @@ void EditorView::rig_inspector(Box b) {
                 [this](World &) { rigView->showLimits = true; }, r.showLimits);
             y += row + 3;
         }
-        if (r.showLimits && ancestors && !t.nativeCurves) {
+        if (r.showLimits && ancestors && t.chains.empty()) {
             r.limitIndex = std::clamp(r.limitIndex, 0, r.depth - 1);
             auto link = s.parents[selected];
             for (int k = 0; k < r.limitIndex; ++k)
@@ -410,6 +413,13 @@ void EditorView::rig_inspector(Box b) {
             {x, y, w * .36f, row}, "avatar.pin", label("Set source", "设为动作源"),
             [this](World &) {
                 auto &r = *rigView;
+                auto sampler = r.actor >= 0 ? e.scenePreview_->capture_motion(r.actor)
+                                            : AvatarTransfer::PoseSampler{};
+                if (r.active->nativeCurves && !sampler) {
+                    r.message = label("Cannot capture the native pose", "无法捕获原生动作姿态");
+                    return;
+                }
+                r.sampler = std::move(sampler);
                 r.source = r.active->skeleton;
                 r.sourceClip = r.active->clip;
                 r.sourceAvatar = r.avatar;
@@ -428,7 +438,14 @@ void EditorView::rig_inspector(Box b) {
             [this](World &) { rigView->poseCorrection = !rigView->poseCorrection; },
             r.poseCorrection, human);
         y += row + 2;
-        info(label("Source", "动作源"), r.sourceClip ? r.sourceName : label("Not set", "未设置"));
+        text({x, y, w * .71f, row},
+             label("Source  ", "源  ") + (r.sourceClip ? r.sourceName : label("Not set", "未设置")),
+             c.dim, ui::TextAlign::Start, 12);
+        button(
+            {x + w * .73f, y, w * .27f, row}, "avatar.feet", label("Foot lock", "脚部锁定"),
+            [this](World &) { rigView->plantFeet = !rigView->plantFeet; }, human && r.plantFeet,
+            human);
+        y += row + 2;
         field(
             {x, y, w, row}, "avatar.search", r.slotFilter,
             [this](std::string text) {
@@ -470,8 +487,8 @@ void EditorView::rig_inspector(Box b) {
                         scroll["rig.rows"].offset = 0;
                         auto *j = r.avatar.joint(id);
                         if (j) {
-                            const char *explain[] = {"Missing",   "VRM",     "Alias", "Hierarchy",
-                                                     "Ambiguous", "Invalid", "Manual"};
+                            const char *explain[] = {"Missing",   "Metadata", "Alias", "Hierarchy",
+                                                     "Ambiguous", "Invalid",  "Manual"};
                             r.message = j->slot + "   →   " + r.name(id) + "    /    " +
                                         explain[int(j->evidence)];
                         }

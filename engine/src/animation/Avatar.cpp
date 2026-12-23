@@ -236,17 +236,21 @@ Avatar Avatar::detect(const Skeleton &s, const AvatarHints &metadata, const Avat
             parent = it->parent;
         }
         auto ancestor = a.bone(parent);
-        // PMX commonly makes upper/lower body siblings of the waist.
-        if (r.slot == "spine" && ancestor != InvalidBone && s.names.size() > ancestor &&
-            s.names[ancestor] == "下半身")
-            ancestor = s.parents[ancestor];
+        // Split torso rigs attach the upper and lower body to a common waist.
+        // The common parent must be an actual joint.
+        auto allowed = [&](BoneIndex id) {
+            if (ancestor == InvalidBone || below(s, id, ancestor))
+                return true;
+            return r.slot == "spine" && s.parents[ancestor] != InvalidBone &&
+                   s.parents[id] == s.parents[ancestor];
+        };
         if (j.evidence == BoneEvidence::Missing) {
             auto match = [&](const std::string &name) {
                 auto it = byName.find(name);
                 if (it == byName.end())
                     return false;
                 for (auto id : it->second) {
-                    if (used.count(id) || (ancestor != InvalidBone && !below(s, id, ancestor)))
+                    if (used.count(id) || !allowed(id))
                         continue;
                     if (j.bone != InvalidBone) {
                         // Bip001LCalf and Bip001_L_Calf can form a single chain.
@@ -269,8 +273,7 @@ Avatar Avatar::detect(const Skeleton &s, const AvatarHints &metadata, const Avat
                         break;
             if (j.bone != InvalidBone)
                 used.insert(j.bone);
-        } else if (j.bone != InvalidBone && ancestor != InvalidBone &&
-                   !below(s, j.bone, ancestor)) {
+        } else if (j.bone != InvalidBone && !allowed(j.bone)) {
             j.bone = InvalidBone;
             j.evidence = BoneEvidence::Invalid;
         }
@@ -488,13 +491,17 @@ bool AvatarTransfer::apply(const Pose &in, Pose &out, AvatarScratch &work) const
     return true;
 }
 bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsigned rate) const {
+    return bake(clip, output, rate, {});
+}
+bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsigned rate,
+                          const PoseFilter &filter, const PoseSampler &sampler) const {
     if (!source_ || !rate || rate > 240 || !clip.valid_for(*source_) || clip.duration() > 3600)
         return false;
     size_t n = size_t(std::ceil(double(clip.duration()) * rate));
     if ((n + 1) * count_ > 3000000)
         return false;
     Animator player;
-    if (!player.set_skeleton(*source_) || !player.set_clip(&clip))
+    if (!sampler && (!player.set_skeleton(*source_) || !player.set_clip(&clip)))
         return false;
     player.set_playback_mode(PlaybackMode::Once);
     AvatarScratch w;
@@ -508,8 +515,17 @@ bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsi
     baked.curves = clip.curves;
     for (size_t k = 0; k <= n; ++k) {
         const float time = n ? float(double(k) * clip.duration() / double(n)) : 0;
-        player.seek(time);
-        if (!apply(player.pose(), result, w))
+        const Pose *raw = nullptr;
+        if (sampler)
+            raw = sampler(time);
+        else {
+            player.seek(time);
+            raw = &player.pose();
+        }
+        if (!raw || !apply(*raw, result, w) ||
+            (filter &&
+             (!filter(*raw, result, time) || result.local.size() != target_->bone_count() ||
+              result.model.size() != result.local.size())))
             return false;
         for (size_t i = 0; i < result.local.size(); ++i) {
             if (!links_.empty() && links_[i].source == InvalidBone)

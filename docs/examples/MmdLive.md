@@ -2,7 +2,7 @@
 
 Windows 示例 `shinkou_mmd_live` 直接读取用户提供的 PMX、VMD 和 WAV 文件。默认播放 Everybody (T7L's Edit)，动作编辑署名为 T7L / Temporal7Lizardo。左侧为胡桃，中间为流萤·春日手信，右侧为遐蝶。直接运行开发版播放器时请保留原目录结构和各自的使用说明。
 
-启用 `SHINKOU_BUILD_MMD` 后，使用方链接 `ShinkouEngine::MMD`。扩展提供 PMX、VMD、镜头和衣料适配，示例还需开启 `SHINKOU_BUILD_SAMPLE`。素材由使用方自行提供。请在分发前确认模型、动作、音乐和第三方库的授权范围。
+MMD 默认关闭。启用 `SHINKOU_BUILD_MMD=ON` 后，使用方链接 `ShinkouEngine::MMD`。扩展提供 PMX、VMD、镜头和衣料适配，示例还需开启 `SHINKOU_BUILD_SAMPLE`。素材由使用方自行提供。请在分发前确认模型、动作、音乐和第三方库的授权范围。
 
 ## 在编辑器中打开
 
@@ -43,7 +43,7 @@ DLSS 超分辨率同时降低光栅和 DXR 的输入尺寸，DLAA 保持输出�
 
 ### 重新打包
 
-在 Windows 构建中启用示例与 ImGui。先用 MSVC x64 按 `engine/dlss/CMakeLists.txt` 构建 NGX 桥接库，将 Release 安装到播放器目录。需要 Vulkan SDK、NVIDIA DLSS SDK 和 Visual Studio 的 x64 VC 运行库。打包工具检查当前目录的 `nvngx_dlss.dll` 与 SDK 中的发布版是否一致。以下命令从仓库根目录运行，输出文件必须尚不存在。
+在 Windows 构建中启用 MMD、示例与 ImGui。先用 MSVC x64 按 `engine/dlss/CMakeLists.txt` 构建 NGX 桥接库，将 Release 安装到播放器目录。需要 Vulkan SDK、NVIDIA DLSS SDK 和 Visual Studio 的 x64 VC 运行库。打包工具检查当前目录的 `nvngx_dlss.dll` 与 SDK 中的发布版是否一致。以下命令从仓库根目录运行，输出文件必须尚不存在。
 
 ```powershell
 cmake --build out/build/mingw-debug --target shinkou_mmd_live shinkou_stage_bundle --parallel 2
@@ -60,7 +60,7 @@ python -B engine/extensions/mmd/sample/package.py --build out/build/mingw-debug 
 
 ## 运行
 
-在已配置的 Windows 构建目录中启用 `SHINKOU_BUILD_SAMPLE=ON`（默认开启）。本机使用以下 PowerShell 命令。
+在 Windows 构建目录中启用 `SHINKOU_BUILD_MMD=ON` 和 `SHINKOU_BUILD_SAMPLE=ON`。本机使用以下 PowerShell 命令。
 
 ```powershell
 cmake --build out/build/mingw-debug --target shinkou_mmd_live --parallel 2
