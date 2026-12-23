@@ -432,6 +432,9 @@ struct MotionPlayer::Impl {
     std::array<float,2> hipRadius{};
 
     bool prepare();
+    std::shared_ptr<const animation::Skeleton> poseRig;
+    std::shared_ptr<const animation::Skeleton> make_rig();
+    void skin_transforms();
     void bind_skirt();
     void clear_thighs(std::vector<render::PbrMeshVertex> &output) const;
     bool read(Input &in);
@@ -938,6 +941,10 @@ void MotionPlayer::Impl::animate(double frame, bool skirtCollision) {
     sampledFrame = frame;
     if (inspection)
         publish_pose();
+    skin_transforms();
+}
+
+void MotionPlayer::Impl::skin_transforms() {
     for (std::size_t i = 0; i < world.size(); ++i) {
         skin[i] = world[i];
         skin[i].position -= math::Rotate(world[i].rotation, model->bones[i].position);
@@ -1036,30 +1043,78 @@ bool MotionPlayer::load(const std::filesystem::path &vmd, const PmxModel &model,
     return true;
 }
 
+std::shared_ptr<const animation::Skeleton> MotionPlayer::Impl::make_rig() {
+    using namespace animation;
+    auto skeleton = std::make_shared<Skeleton>();
+    const auto n = boneOrder.size();
+    if (n > InvalidBone)
+        return {};
+    sorted.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+        sorted[boneOrder[i]] = BoneIndex(i);
+    for (auto raw : boneOrder) {
+        const auto &b = model->bones[raw];
+        skeleton->parents.push_back(b.parent < 0 ? InvalidBone : sorted[b.parent]);
+        skeleton->names.push_back(b.name);
+        const auto offset = b.position - (b.parent < 0 ? Vec3{} : model->bones[b.parent].position);
+        skeleton->bindPose.push_back({offset, {}});
+        skeleton->inverseBindMatrices.push_back(math::Translation(-b.position));
+    }
+    return skeleton->valid() ? skeleton : nullptr;
+}
+
+std::shared_ptr<const animation::Skeleton> MotionPlayer::bind_model(const PmxModel &model) {
+    auto next = std::make_unique<Impl>();
+    next->model = &model;
+    if (!next->prepare() || !(next->poseRig = next->make_rig()))
+        return {};
+    impl_ = std::move(next);
+    return impl_->poseRig;
+}
+
+bool MotionPlayer::deform_pose(const animation::Pose &pose, float seconds,
+                               std::vector<render::PbrMeshVertex> &output, jobs::JobSystem *workers) {
+    if (!impl_ || !impl_->poseRig || !math::IsFinite(seconds) || seconds < 0 ||
+        pose.local.size() != impl_->boneOrder.size())
+        return false;
+    auto &d = *impl_;
+    for (std::size_t i = 0; i < pose.local.size(); ++i) {
+        const auto &t = pose.local[i];
+        const auto q = math::LengthSquared(t.rotation);
+        if (!math::IsFinite(math::LengthSquared(t.position)) || !math::IsFinite(q) ||
+            q <= math::Epsilon * math::Epsilon ||
+            !(math::LengthSquared(t.scale - Vec3{1,1,1}) < 1.e-10f))
+            return false; // PMX local channels are rigid.
+        d.animated[d.boneOrder[i]] = {t.position - d.poseRig->bindPose[i].position, unit(t.rotation)};
+    }
+    d.forward();
+    if (d.dynamics) {
+        static const std::vector<bool> unrestrained;
+        d.dynamics->apply(seconds, *d.model, d.boneOrder, d.local, d.world,
+                          skirtCollision_ ? d.skirt : unrestrained);
+    }
+    d.skin_transforms();
+    skin_mesh(seconds, output, workers);
+    return true;
+}
+
 std::shared_ptr<animation::RigTake> MotionPlayer::inspect_rig() {
     using namespace animation;
-    if (!impl_ || impl_->bones->size() > InvalidBone)
+    if (!impl_ || impl_->poseRig)
         return {};
     auto &d = *impl_;
     if (d.inspection)
         return d.inspection;
     auto take = std::make_shared<RigTake>();
-    auto skeleton = std::make_shared<Skeleton>();
+    auto skeleton = d.make_rig();
+    if (!skeleton)
+        return {};
     const auto n = d.boneOrder.size();
-    d.sorted.resize(n);
-    for (std::size_t i = 0; i < n; ++i)
-        d.sorted[d.boneOrder[i]] = BoneIndex(i);
     auto clip = std::make_shared<AnimationClip>(n);
     clip->set_duration(duration());
     clip->set_name("VMD");
     for (auto raw : d.boneOrder) {
-        const auto &b = d.model->bones[raw];
-        skeleton->parents.push_back(b.parent < 0 ? InvalidBone : d.sorted[b.parent]);
-        skeleton->names.push_back(b.name);
-        const auto offset =
-            b.position - (b.parent < 0 ? Vec3{} : d.model->bones[b.parent].position);
-        skeleton->bindPose.push_back({offset, {}});
-        skeleton->inverseBindMatrices.push_back(math::Translation(-b.position));
+        const auto offset = skeleton->bindPose[d.sorted[raw]].position;
         auto &t = clip->track(d.sorted[raw]);
         for (auto &key : (*d.bones)[raw]) {
             float stamp = std::min(duration(), key.frame / 30.f);
@@ -1286,6 +1341,11 @@ void MotionPlayer::sample(float seconds, std::vector<render::PbrMeshVertex> &out
     const double frame = !math::IsFinite(seconds) || seconds <= 0 ? 0 :
                          seconds >= duration() ? impl_->lastFrame : seconds * 30.0;
     impl_->animate(frame,skirtCollision_);
+    skin_mesh(frame / 30., output, workers);
+}
+
+void MotionPlayer::skin_mesh(double seconds, std::vector<render::PbrMeshVertex> &output,
+                             jobs::JobSystem *workers) {
     output.resize(impl_->model->vertices.size());
     // Rig evaluation and constraint projection happen exactly once. Each
     // worker then reads the frozen pose and writes a disjoint vertex range.
@@ -1299,7 +1359,7 @@ void MotionPlayer::sample(float seconds, std::vector<render::PbrMeshVertex> &out
     }
     if (skirtCollision_)
         impl_->clear_thighs(output);
-    impl_->solve_cloth(frame/30.,output);
+    impl_->solve_cloth(seconds,output);
 }
 
 bool MotionPlayer::bone_position(const char *utf8Name, Vec3 &result) const noexcept {

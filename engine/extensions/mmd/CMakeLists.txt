@@ -57,6 +57,10 @@ if(WIN32 AND (SHINKOU_BUILD_SAMPLE OR SHINKOU_BUILD_EDITOR))
     endif()
 endif()
 
+if(TARGET shinkou_stage)
+    add_subdirectory(sample/locomotion)
+endif()
+
 if(WIN32 AND SHINKOU_BUILD_SAMPLE)
     add_executable(shinkou_mmd_live WIN32 sample/Main.cpp)
     target_link_libraries(shinkou_mmd_live PRIVATE shinkou_stage)

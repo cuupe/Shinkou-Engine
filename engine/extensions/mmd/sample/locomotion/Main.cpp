@@ -1,0 +1,310 @@
+#include "../LiveCheck.h"
+#include "Court.h"
+#include "Locomotion.h"
+#include "MmdMesh.h"
+#include "SampleAssets.h"
+#include "shinkou/jobs/JobSystem.h"
+#include "shinkou/mmd/Motion.h"
+#include "shinkou/platform/Window.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <shellapi.h>
+#include <stdexcept>
+
+namespace shinkou::locomotion {
+namespace {
+using namespace render;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+struct Settings {
+    fs::path model{DefaultModel};
+    fs::path motion{DefaultMotions};
+    fs::path probe;
+    bool dynamics{true};
+    void parse(int argc, wchar_t **args) {
+        for (int i = 1; i < argc; ++i) {
+            std::wstring arg = args[i];
+            if (arg == L"--no-physics") {
+                dynamics = false;
+                continue;
+            }
+            if (++i == argc)
+                throw std::runtime_error("Missing option value");
+            if (arg == L"--model")
+                model = args[i];
+            else if (arg == L"--motions")
+                motion = args[i];
+            else if (arg == L"--probe")
+                probe = args[i];
+            else
+                throw std::runtime_error("Unknown option");
+        }
+    }
+};
+
+struct Scene {
+    Renderer &renderer;
+    World world;
+    StandardRenderPipeline pipeline;
+    Court court;
+    mmd::PmxModel model;
+    mmd::MotionPlayer skin;
+    mmd::MmdMesh mesh;
+    Motions motions;
+    std::unique_ptr<Character> actor;
+    std::vector<PbrMeshVertex> vertices;
+    jobs::JobSystem workers{2};
+    ResourceHandle texture{};
+    unsigned width{}, height{};
+    math::Vec3 follow{};
+    explicit Scene(Renderer &r) : renderer(r) {
+    }
+    ~Scene() {
+        renderer.wait_idle();
+        pipeline.release(renderer);
+        mesh.release(renderer);
+        court.release(renderer);
+        if (texture)
+            renderer.destroy_resource(texture);
+    }
+
+    void create(const Settings &settings, unsigned w, unsigned h) {
+        width = w;
+        height = h;
+        std::string error;
+        if (!mmd::load_pmx(settings.model, model, error))
+            throw std::runtime_error(settings.model.u8string() + ": " + error);
+        motions = import_anbi(settings.motion, skin.bind_model(model));
+        actor = std::make_unique<Character>(motions);
+        if (settings.dynamics && !skin.set_physics_enabled(true))
+            throw std::runtime_error("PMX secondary motion unavailable. Use --no-physics.");
+        skin.set_skirt_collision(true);
+        StandardRenderPipelineDesc desc;
+        desc.width = w;
+        desc.height = h;
+        desc.ssao = desc.ssr = desc.taa = desc.bloom = desc.exposure = false;
+        desc.motionVectors = desc.temporalJitter = desc.depthPrepass = false;
+        desc.antiAliasing.mode = AntiAliasing::MSAA;
+        desc.antiAliasing.samples = 4;
+        desc.smaaAfterMsaa = true;
+        desc.antiAliasing.smaaThreshold = .065f;
+        desc.display.toneMapper = ToneMapper::Linear;
+        desc.anisotropy = 4;
+        desc.shadows = {2048, 1, 75.f, .00018f, true};
+        desc.shadows.focusCenter = {0, 9, 0};
+        desc.shadows.focusRadius = 32;
+        desc.sky.enabled = true;
+        desc.sky.horizon = {.65f, .82f, .94f};
+        desc.sky.zenith = {.075f, .27f, .54f};
+        if (!pipeline.initialize(renderer, desc))
+            throw std::runtime_error("Pipeline: " + pipeline.last_error() + renderer.last_error());
+        court.create(renderer, pipeline, world);
+        if (!skin.deform_pose(actor->player().pose(), 0, vertices, &workers) ||
+            !mesh.create(renderer, pipeline, world, settings.model, model, vertices, error))
+            throw std::runtime_error("Character: " + error);
+        if (!settings.probe.empty()) {
+            texture = renderer.create_texture({width, height, 1, 1, "bgra8", true, false, {}});
+            if (!texture)
+                throw std::runtime_error(renderer.last_error());
+        }
+    }
+    void resize(unsigned w, unsigned h) {
+        renderer.wait_idle();
+        if (!renderer.resize(w, h) || !pipeline.resize(renderer, w, h))
+            throw std::runtime_error("Resize: " + renderer.last_error() + pipeline.last_error());
+        width = w;
+        height = h;
+    }
+    void update(float dt) {
+        if (!skin.deform_pose(actor->player().pose(), actor->clock(), vertices, &workers))
+            throw std::runtime_error("Invalid FK pose");
+        auto transform = actor->transform();
+        // Camera-relative rendering keeps the shadow volume small during long runs.
+        follow = math::Lerp(follow, transform.position, 1.f - std::exp(-dt * 21.f));
+        transform.position -= follow;
+        float bottom = 0;
+        for (auto &v : vertices)
+            bottom = std::min(bottom, v.position.y);
+        // Flat test deck only. Preserve airtime and correct small shoe penetrations.
+        transform.position.y += std::min(-bottom, 1.4f);
+        court.follow(world, follow);
+        mesh.set_pose(transform, true);
+        anime::AnimeFacePose face;
+        math::Vec3 left, right;
+        if (skin.bone_position(u8"左目", left) && skin.bone_position(u8"右目", right) &&
+            skin.bone_rotation(u8"頭", face.rotation)) {
+            face.eyeSpacing = math::Length(left - right);
+            face.eyeCenter =
+                math::Rotate(transform.rotation, (left + right) * .5f) + transform.position;
+            face.rotation = transform.rotation * face.rotation;
+        }
+        if (!mesh.update(renderer, vertices, face))
+            throw std::runtime_error("Mesh update: " + renderer.last_error());
+    }
+    void draw(float dt) {
+        const float aspect = float(width) / height;
+        CameraComponent lens;
+        lens.nearPlane = .8f;
+        lens.farPlane = 480;
+        lens.verticalFieldOfView = .64f;
+        math::Transform camera;
+        camera.rotation = math::FromAxisAngle({1, 0, 0}, .235f);
+        camera.position =
+            math::Vec3{0, 9, 0} +
+            math::Rotate(camera.rotation, {0, 0, -44.f * std::max(1.f, 1.35f / aspect)});
+        auto view = make_render_view(lens, camera, aspect);
+        renderer.begin_graph();
+        if (!pipeline.build_world(renderer, world, texture, dt, &view))
+            throw std::runtime_error("Frame: " + pipeline.last_error() + renderer.last_error());
+        renderer.submit();
+        pipeline.complete_frame(renderer.last_error().empty());
+        if (!renderer.last_error().empty())
+            throw std::runtime_error(renderer.last_error());
+    }
+    void capture(const fs::path &path) {
+        draw(1.f / 60);
+        TextureReadback pixels;
+        if (!renderer.read_texture({texture}, pixels) || !pixels.valid())
+            throw std::runtime_error("Readback: " + renderer.last_error());
+        mmd::save_live_check(path, pixels);
+    }
+};
+
+// The probe follows the same input, skinning and World path, without showing the window.
+void verify(Scene &scene, const fs::path &folder) {
+    auto simulate = [&](Keys keys, int frames, const char *name) {
+        for (int i = 0; i < frames; ++i) {
+            scene.actor->tick(keys, 1.f / 60);
+            scene.update(1.f / 60);
+            keys.evade = false;
+        }
+        scene.capture(folder / name);
+    };
+    scene.update(0);
+    scene.draw(0);
+    simulate({}, 1, "idle.png");
+    Keys keys;
+    keys.d = true;
+    simulate(keys, 24, "walk.png");
+    keys.run = true;
+    simulate(keys, 24, "run.png");
+    keys.evade = true;
+    simulate(keys, 16, "front.png");
+    simulate({}, 108, "recover.png");
+    keys = {};
+    keys.evade = true;
+    simulate(keys, 12, "back.png");
+    keys = {};
+    keys.w = true;
+    simulate(keys, 57, "forward.png");
+    keys = {};
+    keys.pause = true;
+    scene.actor->tick(keys, 1.f / 60);
+    const auto clock = scene.actor->clock();
+    scene.actor->tick({}, 1.f / 60);
+    if (!scene.actor->paused() || clock != scene.actor->clock())
+        throw std::runtime_error("Pause failed");
+    keys = {};
+    keys.quit = true;
+    scene.actor->tick(keys, 1.f / 60);
+    if (!scene.actor->quit())
+        throw std::runtime_error("Exit failed");
+}
+
+void run(const Settings &settings) {
+    const bool probe = !settings.probe.empty();
+    platform::Window window;
+    if (!window.create({"Shinkou | Locomotion", 1280, 720, false, false, false}))
+        throw std::runtime_error("Cannot create scene window");
+    auto hwnd = static_cast<HWND>(window.native_handle());
+    RenderBackendConfig config{window.native_handle(), window.width(), window.height(), !probe};
+    Renderer renderer(BackendApi::DirectX11, config);
+    if (!renderer.initialize() || !renderer.capabilities().deviceReady)
+        throw std::runtime_error("DirectX 11: " + renderer.last_error());
+    Scene scene(renderer);
+    scene.create(settings, window.width(), window.height());
+    if (probe) {
+        verify(scene, settings.probe);
+        return;
+    }
+    auto &actor = *scene.actor;
+    const auto title = [&] {
+        constexpr const wchar_t *labels[] = {L"待机", L"行走", L"跑步", L"前闪", L"后闪"};
+        std::wstring status = actor.paused() ? L"已暂停" : labels[unsigned(actor.action())];
+        SetWindowTextW(hwnd,
+                       (L"Shinkou  /  千咲    ·    " + status +
+                        L"       WASD 移动     Shift 跑步     Space 闪避     P 暂停     Esc 退出")
+                           .c_str());
+    };
+    scene.update(0);
+    scene.draw(0);
+    title();
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    auto last = Clock::now();
+    while (window.is_open()) {
+        window.process_events();
+        if (!window.is_open())
+            break;
+        if (IsIconic(hwnd) || GetForegroundWindow() != hwnd || !window.width() ||
+            !window.height()) {
+            Sleep(32);
+            last = Clock::now();
+            continue;
+        }
+        auto down = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
+        Keys keys{down('W'),      down('A'),      down('S'), down('D'),
+                  down(VK_SHIFT), down(VK_SPACE), down('P'), down(VK_ESCAPE)};
+        auto now = Clock::now();
+        float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.f, .1f);
+        last = now;
+        auto action = actor.action();
+        bool paused = actor.paused();
+        actor.tick(keys, dt);
+        if (actor.quit())
+            break;
+        if (paused != actor.paused() || action != actor.action())
+            title();
+        const bool resized = window.width() != scene.width || window.height() != scene.height;
+        if (resized)
+            scene.resize(window.width(), window.height());
+        if (actor.paused() && !resized) {
+            Sleep(12);
+            continue;
+        }
+        if (!actor.paused())
+            scene.update(dt);
+        scene.draw(actor.paused() ? 0 : dt);
+    }
+}
+} // namespace
+} // namespace shinkou::locomotion
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    using namespace shinkou::locomotion;
+    int argc = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!args)
+        return 1;
+    auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    Settings settings;
+    int status = 0;
+    try {
+        settings.parse(argc, args);
+        if (!settings.probe.empty())
+            std::filesystem::create_directories(settings.probe);
+        run(settings);
+    } catch (const std::exception &e) {
+        status = 1;
+        if (settings.probe.empty())
+            MessageBoxW(nullptr, std::filesystem::u8path(e.what()).c_str(), L"Shinkou | Locomotion",
+                        MB_OK | MB_ICONERROR);
+        else
+            std::ofstream(settings.probe / "error.txt") << e.what() << '\n';
+    }
+    LocalFree(args);
+    if (SUCCEEDED(com))
+        CoUninitialize();
+    return status;
+}
