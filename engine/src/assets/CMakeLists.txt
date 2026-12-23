@@ -28,6 +28,11 @@ else()
     target_compile_options(shinkou_assets PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    install(TARGETS shinkou_assets ARCHIVE DESTINATION lib)
+    install(FILES ../../include/shinkou/assets/AssetSystem.h DESTINATION include/shinkou/assets)
+endif()
+
 option(SHINKOU_ASSETS_BUILD_TESTS "Build standalone asset library tests" ON)
 if(SHINKOU_ASSETS_BUILD_TESTS AND SHINKOU_BUILD_TESTS AND BUILD_TESTING)
     add_executable(shinkou_assets_tests ../../tests/assets/AssetSystemTests.cpp)

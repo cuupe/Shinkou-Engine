@@ -26,7 +26,9 @@ if(BUILD_TESTING AND (NOT DEFINED SHINKOU_BUILD_TESTS OR SHINKOU_BUILD_TESTS))
     add_test(NAME shinkou_core_tests COMMAND shinkou_core_tests)
 endif()
 install(TARGETS shinkou_core ARCHIVE DESTINATION lib)
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+# The root build installs the complete include tree. Standalone consumers
+# (including the Assets build) need the Core headers alongside its archive.
+if(NOT DEFINED SHINKOU_ENGINE_ROOT)
     install(DIRECTORY ../../include/shinkou/core ../../include/shinkou/data DESTINATION include/shinkou)
 endif()
 shinkou_install_dependency_licenses(json "${json_SOURCE_DIR}")

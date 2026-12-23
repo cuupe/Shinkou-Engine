@@ -104,17 +104,19 @@ target_compile_definitions(shinkou_engine PRIVATE
     SHINKOU_EDITOR_ICON_FONT_SOURCE="${codicons_SOURCE_DIR}/dist/codicon.ttf"
     SHINKOU_EDITOR_ICON_FONT_INSTALL="${CMAKE_INSTALL_PREFIX}/share/shinkou/editor/fonts/codicon.ttf")
 
-if(SHINKOU_ENABLE_AVX2)
-    if(MSVC)
-        target_compile_options(shinkou_engine PRIVATE /arch:AVX2)
-    else()
-        # MinGW's Win64 ABI guarantees 16-byte stack alignment; AVX2 register
-        # spills may require 32-byte alignment, so realign functions that use
-        # the optional backend.
-        target_compile_options(shinkou_engine PRIVATE -mavx2 -mstackrealign)
+# Keep the opt-in flags private to the engine and MMD implementation.
+function(shinkou_apply_avx2 target)
+    if(NOT SHINKOU_ENABLE_AVX2)
+        return()
     endif()
-endif()
-
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /arch:AVX2)
+    else()
+        # AVX2 spills can require 32-byte alignment on the Win64 ABI.
+        target_compile_options(${target} PRIVATE -mavx2 -mstackrealign)
+    endif()
+endfunction()
+shinkou_apply_avx2(shinkou_engine)
 
 if(SHINKOU_WITH_SPDLOG)
     target_link_libraries(shinkou_logging PUBLIC ${SHINKOU_SPDLOG_TARGET})
