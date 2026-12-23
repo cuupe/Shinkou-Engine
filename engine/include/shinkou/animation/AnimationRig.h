@@ -44,4 +44,18 @@ bool solve_two_bone_ik(const Skeleton &skeleton, Pose &pose, BoneIndex root, Bon
 bool aim_at(const Skeleton &skeleton, Pose &pose, BoneIndex bone, math::Vec3 localAxis,
             math::Vec3 target, float weight = 1) noexcept;
 
+// CCD with a bounded ancestor chain. Limits are XYZ radians relative to bind pose.
+// Failure denotes invalid input. An unreachable target returns the best pose found.
+struct JointLimit {
+    BoneIndex bone{InvalidBone};
+    math::Vec3 minimum{}, maximum{};
+};
+struct IkResult {
+    float error{};
+    unsigned iterations{};
+    bool reached{};
+};
+bool solve_chain_ik(const Skeleton &, Pose &, BoneIndex root, BoneIndex tip, math::Vec3 goal,
+                    math::ConstArrayView<JointLimit> limits, IkResult &, unsigned iterations = 16,
+                    float relativeTolerance = 1e-4f) noexcept;
 } // namespace shinkou::animation

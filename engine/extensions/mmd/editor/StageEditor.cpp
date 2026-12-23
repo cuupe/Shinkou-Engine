@@ -276,6 +276,17 @@ class StagePreview final : public EditorScenePreview {
     const ScenePlayback &playback() const override {
         return clock;
     }
+    std::shared_ptr<animation::RigTake> rig(std::size_t slot) override {
+        if (!scene || slot >= scene->cast.size())
+            return {};
+        auto &actor = scene->cast[slot];
+        auto take = actor.motion.inspect_rig();
+        if (take) {
+            take->offset = actor.timeOffset;
+            take->name = clock.tracks[slot + 1].name;
+        }
+        return take;
+    }
     void play(bool value) override {
         clock.playing = value;
         if (transport)

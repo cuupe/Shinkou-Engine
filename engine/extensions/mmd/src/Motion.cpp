@@ -1,10 +1,11 @@
 #include "shinkou/mmd/Motion.h"
-#include "shinkou/mmd/Pmx.h"
 #include "SkinnedCloth.h"
-#include "shinkou/physics/SpringRig.h"
+#include "shinkou/animation/RigTake.h"
 #include "shinkou/jobs/JobSystem.h"
-#include <chrono>
+#include "shinkou/mmd/Pmx.h"
+#include "shinkou/physics/SpringRig.h"
 #include "shinkou/render/PbrRenderPipeline.h"
+#include <chrono>
 
 #include <algorithm>
 #include <array>
@@ -397,6 +398,13 @@ struct MotionPlayer::Impl {
     std::unique_ptr<Dynamics> dynamics;
     const PmxModel *model{};
     std::uint32_t lastFrame{};
+    std::shared_ptr<animation::RigTake> inspection;
+    std::vector<animation::BoneIndex> sorted;
+    std::shared_ptr<const animation::AnimationClip> applied;
+    animation::Animator edits;
+    std::vector<unsigned char> changed;
+    double sampledFrame{};
+    void publish_pose();
     std::vector<std::vector<BoneKey>> bones;
     std::vector<std::vector<WeightKey>> morphs;
     std::vector<std::vector<IkKey>> switches;
@@ -904,10 +912,17 @@ void MotionPlayer::Impl::animate(double frame, bool skirtCollision) {
         }
     }
     forward();
+    std::size_t chainIndex = 0;
     for (int i : ikOrder) {
         const auto &track = switches[i];
         const auto next = upper(track, frame);
-        if (next == track.begin() || (next - 1)->enabled)
+        bool active = next == track.begin() || (next - 1)->enabled;
+        if (inspection) {
+            auto &chain = inspection->chains[chainIndex++];
+            chain.active = active;
+            active = active && chain.enabled;
+        }
+        if (active)
             solve(i);
     }
     if (skirtCollision)
@@ -917,6 +932,9 @@ void MotionPlayer::Impl::animate(double frame, bool skirtCollision) {
         dynamics->apply(frame/30., *model, boneOrder, local, world,
                         skirtCollision ? skirt : unrestrained);
     }
+    sampledFrame = frame;
+    if (inspection)
+        publish_pose();
     for (std::size_t i = 0; i < world.size(); ++i) {
         skin[i] = world[i];
         skin[i].position -= math::Rotate(world[i].rotation, model->bones[i].position);
@@ -1013,6 +1031,140 @@ bool MotionPlayer::load(const std::filesystem::path &vmd, const PmxModel &model,
     }
     impl_ = std::move(next);
     return true;
+}
+
+std::shared_ptr<animation::RigTake> MotionPlayer::inspect_rig() {
+    using namespace animation;
+    if (!impl_ || impl_->bones.size() > InvalidBone)
+        return {};
+    auto &d = *impl_;
+    if (d.inspection)
+        return d.inspection;
+    auto take = std::make_shared<RigTake>();
+    auto skeleton = std::make_shared<Skeleton>();
+    const auto n = d.boneOrder.size();
+    d.sorted.resize(n);
+    for (std::size_t i = 0; i < n; ++i)
+        d.sorted[d.boneOrder[i]] = BoneIndex(i);
+    auto clip = std::make_shared<AnimationClip>(n);
+    clip->set_duration(duration());
+    clip->set_name("VMD");
+    for (auto raw : d.boneOrder) {
+        const auto &b = d.model->bones[raw];
+        skeleton->parents.push_back(b.parent < 0 ? InvalidBone : d.sorted[b.parent]);
+        skeleton->names.push_back(b.name);
+        const auto offset =
+            b.position - (b.parent < 0 ? Vec3{} : d.model->bones[b.parent].position);
+        skeleton->bindPose.push_back({offset, {}});
+        skeleton->inverseBindMatrices.push_back(math::Translation(-b.position));
+        auto &t = clip->track(d.sorted[raw]);
+        for (auto &key : d.bones[raw]) {
+            float stamp = std::min(duration(), key.frame / 30.f);
+            if (!t.positions.empty() && stamp == t.positions.back().time) {
+                t.positions.pop_back();
+                t.rotations.pop_back();
+            }
+            t.positions.push_back({stamp, offset + key.translation});
+            t.rotations.push_back({stamp, unit(key.rotation)});
+        }
+    }
+    if (!clip->valid_for(*skeleton))
+        return {};
+    for (int i : d.ikOrder) {
+        const auto &b = d.model->bones[i];
+        IkChain c;
+        c.goal = d.sorted[i];
+        c.tip = d.sorted[b.ikTarget];
+        c.angle = b.ikAngleLimit;
+        c.iterations = unsigned(std::max(0, b.ikIterations));
+        for (auto &link : b.ikLinks) {
+            c.links.push_back(d.sorted[link.bone]);
+            if (link.limited)
+                c.limits.push_back({d.sorted[link.bone], link.minAngle, link.maxAngle});
+        }
+        for (auto &key : d.switches[i]) {
+            c.switches.push_back({key.frame / 30.f, key.enabled ? 1.f : 0.f});
+            if (key.frame <= d.sampledFrame)
+                c.active = key.enabled;
+        }
+        take->chains.push_back(std::move(c));
+    }
+    take->skeleton = skeleton;
+    take->original = take->clip = clip;
+    take->nativeCurves = true;
+    take->pose.resize(n);
+    d.inspection = take;
+    d.publish_pose();
+    return take;
+}
+
+// Evaluate only edited channels in the generic sampler. Untouched VMD curves keep
+// their native Bezier, append, IK and physics results instead of being resampled.
+void MotionPlayer::Impl::publish_pose() {
+    auto &take = *inspection;
+    take.time = float(sampledFrame / 30.);
+    auto &pose = take.pose;
+    const auto &s = *take.skeleton;
+    if (applied != take.clip) {
+        changed.assign(boneOrder.size(), 0);
+        if (take.clip != take.original && edits.set_skeleton(s) &&
+            edits.set_clip(take.clip.get())) {
+            edits.set_playback_mode(animation::PlaybackMode::Once);
+            for (size_t i = 0; i < changed.size(); ++i) {
+                auto &a = take.original->track(i);
+                auto &b = take.clip->track(i);
+                auto different = [](const auto &x, const auto &y) {
+                    if (x.size() != y.size())
+                        return true;
+                    for (size_t j = 0; j < x.size(); ++j)
+                        if (x[j].time != y[j].time ||
+                            math::LengthSquared(x[j].value - y[j].value) > 0)
+                            return true;
+                    return false;
+                };
+                changed[i] = (different(a.positions, b.positions) ||
+                                      a.positionInterpolation != b.positionInterpolation
+                                  ? 1
+                                  : 0) |
+                             (different(a.rotations, b.rotations) ||
+                                      a.rotationInterpolation != b.rotationInterpolation
+                                  ? 2
+                                  : 0);
+            }
+        }
+        applied = take.clip;
+    }
+    if (applied != take.original)
+        edits.seek(take.time);
+    for (size_t i = 0; i < boneOrder.size(); ++i) {
+        const auto &w = world[boneOrder[i]];
+        auto &t = pose.local[i];
+        auto p = s.parents[i];
+        if (p == animation::InvalidBone) {
+            t.position = w.position;
+            t.rotation = w.rotation;
+        } else {
+            const auto &parent = world[boneOrder[p]];
+            auto inv = math::Conjugate(parent.rotation);
+            t.position = math::Rotate(inv, w.position - parent.position);
+            t.rotation = unit(inv * w.rotation);
+        }
+        if (changed[i] & 1)
+            t.position = edits.pose().local[i].position;
+        if (changed[i] & 2)
+            t.rotation = edits.pose().local[i].rotation;
+    }
+    animation::update_model_matrices(s, pose);
+    if (applied == take.original)
+        return;
+    for (size_t i = 0; i < boneOrder.size(); ++i) {
+        auto &w = world[boneOrder[i]];
+        w.position = math::TransformPoint(pose.model[i], {});
+        auto parent = s.parents[i];
+        w.rotation = parent == animation::InvalidBone
+                         ? pose.local[i].rotation
+                         : unit(world[boneOrder[parent]].rotation * pose.local[i].rotation);
+    }
 }
 
 float MotionPlayer::duration() const {

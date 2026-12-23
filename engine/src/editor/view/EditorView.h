@@ -3,6 +3,7 @@
 #include "EditorSurface.h"
 #include "EditorToolWindow.h"
 #include "EditorWindowInput.h"
+#include "RigWorkspace.h"
 #include "shinkou/World.h"
 #include "shinkou/editor/EditorHierarchy.h"
 #include "shinkou/editor/EditorLayer.h"
@@ -49,6 +50,24 @@ class EditorView final {
     void settings_window(Box);
     void profiler_window(Box);
     void animation_window(Box);
+    std::unique_ptr<RigWorkspace> rigView;
+    void rig_window(Box);
+    void rig_inspector(Box);
+    void rig_preview(Box);
+    void rig_curves(Box);
+    void rig_pick();
+    void rig_tracks(Box);
+    void rig_seek(float);
+    void rig_pointer();
+    void rig_edit(animation::KeyAction, float destination = 0,
+                  const math::Transform *value = nullptr);
+    bool rig_apply(RigWorkspace::Clip, bool remember = true);
+    void rig_file(bool save);
+    void rig_transfer();
+    const animation::Pose &rig_pose() const;
+    void rig_switch(int);
+    void rig_history(bool);
+    void rig_solve();
     void timeline_pointer();
     float toolElapsed{1};
     Box timeline{}, gameDebugRect{};

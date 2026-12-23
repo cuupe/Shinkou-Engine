@@ -52,6 +52,7 @@ class EditorModelPreviewScene final {
     std::shared_ptr<const std::vector<math::Vec3>> transformedNormals_{};
     std::uint64_t projectionRevision_{0};
     animation::Animator animator_{};
+    std::shared_ptr<const animation::AnimationClip> edited_;
     std::vector<animation::SkinMatrix> skinPalette_;
     std::vector<float> morphWeights_;
     std::uint64_t transformedRevision_{};
@@ -68,6 +69,8 @@ class EditorModelPreviewScene final {
     void orbit(ui::Vec2 delta) noexcept;
     void zoom(float wheelDelta) noexcept;
     bool select_animation(std::int32_t index) noexcept;
+    bool preview_take(std::shared_ptr<const animation::AnimationClip> clip,float time);
+    auto working_clip() const { return edited_; }
     void play_animation() noexcept;
     void pause_animation() noexcept;
     void toggle_animation() noexcept;

@@ -40,6 +40,8 @@ class AnimationStream {
     // copy of this stream alive and unchanged while a player borrows the timeline pointer.
     bool open(std::istream &input, const Skeleton &skeleton);
     bool open(std::istream &, Skeleton &&) = delete;
+    // Authoring exports use one complete page. Restore original keys, tangents and events.
+    bool read_take(std::istream &input, AnimationClip &out) const;
     const AnimationClip *timeline() const noexcept;
     std::size_t page_count() const noexcept;
     // Returns page_count() on an invalid time.

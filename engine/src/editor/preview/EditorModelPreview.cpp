@@ -1,3 +1,4 @@
+#include "SkeletonPreview.h"
 #include "PreviewRevision.h"
 #include "shinkou/editor/EditorModelPreview.h"
 #include "shinkou/editor/EditorGltfPreview.h"
@@ -248,7 +249,7 @@ EditorModelPreviewResult load_editor_model_preview(const FileSystemService &file
     auto extension = std::filesystem::path(path).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    if (extension == ".gltf" || extension == ".glb")
+    if (extension == ".gltf" || extension == ".glb" || extension == ".vrm" || extension == ".vrma")
         return load_editor_gltf_preview(files, relativePath, generation, sourceStamp, cancel);
     if (extension == ".fbx")
         return load_editor_fbx_preview(files, relativePath, generation, sourceStamp, cancel);
@@ -290,6 +291,71 @@ EditorModelPreviewResult load_editor_obj_preview_bytes(std::string_view relative
                              sourceBytes.size());
     std::istringstream file{source};
     return load_obj_preview_stream(path, file, generation, sourceStamp, cancel);
+}
+
+// Keep motion-only exports on the regular rigid-node preview path. Each
+// triangle joins a parent to its child, with positions in their local frames.
+bool build_skeleton_preview(EditorModelPreviewSnapshot &snapshot) {
+    auto *next = &snapshot;
+    if (!next->animationSkeleton || !next->animationSkeleton->valid())
+        return false;
+    auto vertices = std::make_shared<std::vector<math::Vec3>>();
+    auto indices = std::make_shared<std::vector<std::uint32_t>>();
+    auto wire = std::make_shared<std::vector<ui::Vec2>>();
+    next->minX = next->minY = next->minZ = std::numeric_limits<float>::max();
+    next->maxX = next->maxY = next->maxZ = std::numeric_limits<float>::lowest();
+    const auto &rig = *next->animationSkeleton;
+    animation::Pose pose;
+    pose.reset_to_bind_pose(rig);
+    auto owners = std::make_shared<std::vector<animation::BoneIndex>>();
+    float extent = 0;
+    for (const auto &mat : pose.model) {
+        const auto p = math::TransformPoint(mat, {});
+        next->minX = std::min(next->minX, p.x);
+        next->maxX = std::max(next->maxX, p.x);
+        next->minY = std::min(next->minY, p.y);
+        next->maxY = std::max(next->maxY, p.y);
+        next->minZ = std::min(next->minZ, p.z);
+        next->maxZ = std::max(next->maxZ, p.z);
+    }
+    extent = std::max(
+        {next->maxX - next->minX, next->maxY - next->minY, next->maxZ - next->minZ, 1e-6f});
+    for (std::size_t i = 0; i < rig.bone_count(); ++i) {
+        const auto parent = rig.parents[i];
+        if (parent == animation::InvalidBone)
+            continue;
+        const auto a = math::TransformPoint(pose.model[parent], {}),
+                   b = math::TransformPoint(pose.model[i], {});
+        if (math::Length(b - a) < extent * 1e-6f)
+            continue;
+        auto axis = math::Normalize(b - a);
+        auto side = math::Normalize(
+            math::Cross(axis, std::abs(axis.z) < .9f ? math::Vec3{0, 0, 1} : math::Vec3{0, 1, 0}));
+        math::Mat4 inverse;
+        if (!math::InverseAffine(pose.model[parent], inverse))
+            continue;
+        auto d = math::TransformVector(inverse,
+                                       side * std::min(extent * .003f, math::Length(b - a) * .12f));
+        const auto first = static_cast<std::uint32_t>(vertices->size());
+        vertices->insert(vertices->end(), {-d, d, {}});
+        owners->insert(owners->end(), {parent, parent, static_cast<animation::BoneIndex>(i)});
+        indices->insert(indices->end(), {first, first + 1, first + 2, first + 2, first + 1, first});
+        for (auto p : {a, b})
+            wire->push_back({(p.x - next->minX) / extent, 1 - (p.y - next->minY) / extent});
+    }
+    if (indices->empty())
+        return false;
+    next->vertexBones = owners;
+    next->normals.reset();
+    next->textureCoordinates.reset();
+    next->vertexCount = vertices->size();
+    next->triangleCount = indices->size() / 3;
+
+    next->skeletonOnly = true;
+    next->vertices = vertices;
+    next->indices = indices;
+    next->wireSegments = wire;
+    return true;
 }
 
 } // namespace shinkou::editor

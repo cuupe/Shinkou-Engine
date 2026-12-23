@@ -142,6 +142,13 @@ float4 main(FragmentInput input) : SV_Target
     const float3 direct = shinkou_pbr_direct(albedo,materialMetallic,materialRoughness,
         normal,viewDirection,lightDirection,3.0.xxx);
     const float3 color = shinkou_linear_to_srgb(shinkou_tone_map(direct+albedo*0.03*(1.0-materialMetallic)));
+    // VRM primitives can use unrelated MToon textures. In the single-material
+    // preview use a neutral clay pass to make the deformation readable.
+    if (cameraPositionAndFlags.w > 0.5f) {
+        float diffuse = saturate(dot(normal, lightDirection)*0.5f+0.5f);
+        float rim = pow(1.0f - saturate(abs(dot(normal, viewDirection))), 3.0f);
+        return float4(float3(0.78f,0.84f,0.95f)*(0.29f+diffuse*0.66f)+rim*0.1f,1.0f);
+    }
     return float4(color, baseColor.a);
 }
 )hlsl";
@@ -292,7 +299,8 @@ PreviewSceneFrame make_scene_frame(const EditorModelPreviewSnapshot &snapshot,
     const float farPlane = std::max(100.0f, distance + radius * 8.0f);
     frame.viewProjection = math::Multiply(math::Perspective(0.85f, aspect, nearPlane, farPlane),
                                           math::LookAt(eye, center, up));
-    frame.cameraPositionAndFlags = {eye.x, eye.y, eye.z, 0.0f};
+    frame.cameraPositionAndFlags = {eye.x, eye.y, eye.z,
+                                    snapshot.sourceFormat == "vrm" ? 1.f : 0.f};
     return frame;
 }
 

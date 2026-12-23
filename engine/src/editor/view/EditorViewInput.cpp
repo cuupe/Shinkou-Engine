@@ -255,6 +255,14 @@ void EditorView::key(EditorKey k, World &world) {
                     break;
                 }
         }
+        if (toolId == "animation" && rigView && rigView->active &&
+            keys.modifiers == ControlModifier) {
+            if (k == EditorKey::S)
+                rig_file(true);
+            if (k == EditorKey::Z || k == EditorKey::Y)
+                rig_history(k == EditorKey::Y);
+            return;
+        }
         if (toolId == "animation" && k == EditorKey::Space)
             for (const auto &item : controls)
                 if (item.id == "animation.play" && item.click) {
@@ -380,6 +388,16 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
             change_scale(e.layout_.uiScale + amount * .1f);
             return;
         }
+        if (auto *target = hit();
+            target && target->id == "preview.model" && toolId == "animation") {
+            e.modelPreviewScene_.zoom(amount);
+            return;
+        }
+        if (auto *under = hit(); under && under->id == "preview.skeleton" && rigView) {
+            rigView->magnification =
+                std::clamp(rigView->magnification * std::pow(1.15f, amount), .2f, 100.f);
+            return;
+        }
         if (scene.contains({mouse.x, mouse.y}) && !showCommands)
             e.navigate_viewport(ViewportNavigation::Zoom, {0, amount});
         else
@@ -423,6 +441,8 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         start = mouse;
         dragged = false;
         pressed = focus = id;
+        if (id == "preview.skeleton" && rigView)
+            rigView->orbiting = false;
         if (auto it = ranges.find(id); it != ranges.end()) {
             if (e.begin_inspector_edit(it->second.id)) {
                 activeRange = it->second;
@@ -468,6 +488,15 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
             return;
         }
         if (!toolId.empty()) {
+            if (pressed == "preview.skeleton" && rigView) {
+                if (std::abs(mouse.x - start.x) + std::abs(mouse.y - start.y) > 3)
+                    rigView->orbiting = true;
+                if (rigView->orbiting) {
+                    rigView->yaw += (mouse.x - previous.x) * .012f;
+                    rigView->pitch =
+                        std::clamp(rigView->pitch + (mouse.y - previous.y) * .012f, -1.56f, 1.56f);
+                }
+            }
             if (pressed == "preview.model")
                 e.navigate_model_preview(ViewportNavigation::Orbit,
                                          {mouse.x - previous.x, mouse.y - previous.y});
@@ -546,8 +575,11 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
         }
     }
     ui::UiTimer timer(ui::UiStage::Input);
-    const auto nextScale =
+    auto nextScale =
         toolWindow.handle ? toolWindow.effective_scale(e.layout_.uiScale) : e.ui_dpi_scale();
+    if (toolId == "animation" && toolWindow.handle)
+        nextScale = std::max(
+            .25f, std::min({nextScale, toolWindow.width / 856.f, toolWindow.height / 602.f}));
     if (lastDpi && lastDpi != nextScale) {
         // A gesture started in the old coordinate system. Never commit the
         // monitor transition as a property edit or splitter movement.

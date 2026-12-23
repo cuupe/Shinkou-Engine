@@ -149,6 +149,8 @@ class AnimationClip {
     std::size_t compact_constant_keys();
     float sample_curve(std::size_t index, float time, float fallback = 0) const noexcept;
 
+    // Single-joint authoring query. Use sample() for full poses.
+    math::Transform sample_local(const Skeleton &, BoneIndex, float time) const noexcept;
     void sample(const Skeleton &skeleton, float time, Pose &output,
                 std::vector<SampleCursor> &cursors) const noexcept;
 };

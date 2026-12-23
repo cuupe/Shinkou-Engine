@@ -47,7 +47,7 @@ AssetPreviewKind AssetPreviewCatalog::classify(const std::filesystem::path &path
         return AssetPreviewKind::Video;
     }
     if (is_one_of(extension,
-                  {".obj", ".gltf", ".glb", ".fbx", ".dae", ".ply", ".stl", ".3ds", ".mesh"})) {
+                  {".obj", ".gltf", ".glb", ".vrm", ".vrma", ".fbx", ".dae", ".ply", ".stl", ".3ds", ".mesh"})) {
         return AssetPreviewKind::Model;
     }
     if (is_one_of(extension, {".scene", ".world", ".prefab"}))
@@ -133,7 +133,7 @@ std::string_view AssetPreviewCatalog::mime_type(AssetPreviewKind kind,
     case AssetPreviewKind::Model:
         if (extension == ".gltf")
             return "model/gltf+json";
-        if (extension == ".glb")
+        if (extension == ".glb" || extension == ".vrm" || extension == ".vrma")
             return "model/gltf-binary";
         return "model/*";
     case AssetPreviewKind::Font:

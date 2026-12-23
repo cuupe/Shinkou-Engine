@@ -402,6 +402,25 @@ bool AnimationStream::load(std::istream &input, float time, AnimationPage &page)
     return false;
 }
 
+bool AnimationStream::read_take(std::istream &input, AnimationClip &out) const {
+    AnimationPage page;
+    if (page_count() != 1 || !load(input, 0, page))
+        return false;
+    AnimationClip clip = *timeline();
+    for (size_t i = 0; i < clip.track_count(); ++i) {
+        auto &t = page.samples_.track(i);
+        if (!t.positions.empty() || !t.rotations.empty() || !t.scales.empty())
+            clip.track(i) = std::move(t);
+    }
+    for (size_t i = 0; i < clip.curves.size(); ++i) {
+        auto &curve = page.samples_.curves[i];
+        curve.name = clip.curves[i].name;
+        clip.curves[i] = std::move(curve);
+    }
+    out = std::move(clip);
+    return true;
+}
+
 bool AnimationPage::covers(float time) const noexcept {
     return index_ && index_->locate(time) == number_;
 }

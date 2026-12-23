@@ -1,5 +1,6 @@
-#include "shinkou/editor/EditorModelPreview.h"
+#include "SkeletonPreview.h"
 #include "shinkou/core/Hash.h"
+#include "shinkou/editor/EditorModelPreview.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -38,15 +39,15 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
                             std::vector<EditorModelAnimationPreview> &animations,
                             EditorModelPreviewSnapshot &snapshot, const std::atomic_bool *cancel) {
     const auto count = scene.nodes.count;
-    if (animations.empty() || animations.size() > 16 || count > 1024 ||
-        snapshot.vertexCount > 262144 || scene.blend_deformers.count ||
-        scene.cache_deformers.count || scene.constraints.count || scene.anim_curves.count == 0)
+    const bool motionOnly = !snapshot.vertexCount;
+    if (animations.size() > 64 || count > 4096 || snapshot.vertexCount > 500000 ||
+        scene.cache_deformers.count)
         return;
     const auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
     auto skeleton = std::make_shared<animation::Skeleton>();
     std::vector<animation::SkinJoint> joints;
     std::vector<animation::SkinWeights> weights(snapshot.vertexCount);
-    std::vector<bool> affectsMesh(count);
+    std::vector<bool> affectsMesh(count, motionOnly);
     for (const auto *node : scene.nodes) {
         const auto i = skeleton->bone_count();
         if (node->typed_id != i || node->inherit_mode != UFBX_INHERIT_MODE_NORMAL ||
@@ -121,7 +122,8 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
         }
     }
     auto skin = std::make_shared<animation::SkinBinding>();
-    if (!skin->bind(*skeleton, std::move(joints), std::move(weights)))
+    if (!skeleton->valid() ||
+        (!motionOnly && !skin->bind(*skeleton, std::move(joints), std::move(weights))))
         return;
     for (std::size_t i = count; i-- > 0;)
         if (affectsMesh[i] && skeleton->parents[i] != animation::InvalidBone)
@@ -129,7 +131,7 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
 
     // Bound the total work across takes. Evaluate only affected nodes, allowing
     // cancellation during sampling and preserving FBX pivots, layers and axis conversion.
-    std::size_t remaining = 65536;
+    std::size_t remaining = 1000000;
     bool playable = false;
     for (std::size_t take = 0; take < animations.size(); ++take) {
         const auto *stack = scene.anim_stacks.data[take];
@@ -149,8 +151,7 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
                 const std::string_view name(prop.prop_name.data, prop.prop_name.length);
                 if (!node || (name != UFBX_Lcl_Translation && name != UFBX_Lcl_Rotation &&
                               name != UFBX_Lcl_Scaling)) {
-                    supported = false;
-                    break;
+                    continue; // Property/visibility curves do not invalidate skeletal channels.
                 }
                 if (affectsMesh[node->typed_id])
                     active[node->typed_id] = true;
@@ -190,7 +191,9 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
         info.cpuClip = std::move(clip);
         info.cpuPlayable = playable = true;
     }
-    if (!playable)
+    // A skinned model without takes can receive an external motion.
+    // Unsupported takes must keep the previous static-preview fallback.
+    if (!playable && (motionOnly || !animations.empty() || !scene.skin_deformers.count))
         return;
     for (std::size_t i = 0; i < count; ++i) {
         nodes[i].bone = static_cast<animation::BoneIndex>(i);
@@ -198,7 +201,8 @@ void attach_fbx_animation(const ufbx_scene &scene, const std::vector<std::size_t
             nodes[i].parent = skeleton->parents[i];
     }
     snapshot.animationSkeleton = std::move(skeleton);
-    snapshot.skin = std::move(skin);
+    if (!motionOnly)
+        snapshot.skin = std::move(skin);
 }
 } // namespace
 
@@ -255,12 +259,11 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
     auto nodes = std::make_shared<std::vector<EditorModelNodePreview>>();
     std::vector<std::size_t> starts;
     std::vector<std::uint32_t> logicalVertices;
-    const bool recordVertices = scene->anim_stacks.count && scene->anim_stacks.count <= 16 &&
-                                scene->nodes.count <= 1024 && scene->skin_deformers.count;
+    const bool recordVertices = scene->nodes.count <= 4096 && scene->skin_deformers.count;
     next->minX = next->minY = next->minZ = std::numeric_limits<float>::max();
     next->maxX = next->maxY = next->maxZ = std::numeric_limits<float>::lowest();
     for (auto *node : scene->nodes) {
-        if (scene->anim_stacks.count && scene->nodes.count <= 1024)
+        if (scene->nodes.count <= 4096)
             starts.push_back(vertices->size());
         if (cancel && cancel->load()) {
             result.error = "model preview cancelled";
@@ -297,7 +300,7 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
                                    static_cast<float>(p.z)};
                 indices->push_back(static_cast<std::uint32_t>(vertices->size()));
                 vertices->push_back(v);
-                if (recordVertices && vertices->size() <= 262144)
+                if (recordVertices && vertices->size() <= 500000)
                     logicalVertices.push_back(mesh->vertex_indices.data[tri[i]]);
                 next->minX = std::min(next->minX, v.x);
                 next->maxX = std::max(next->maxX, v.x);
@@ -328,7 +331,7 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
             }
         }
     }
-    if (indices->empty()) {
+    if (indices->empty() && (!scene->anim_stacks.count || !scene->nodes.count)) {
         result.error = "FBX contains no previewable triangles";
         return result;
     }
@@ -386,6 +389,10 @@ EditorModelPreviewResult load_editor_fbx_preview(const FileSystemService &files,
     }
     if (cancel && cancel->load()) {
         result.error = "model preview cancelled";
+        return result;
+    }
+    if (indices->empty() && !build_skeleton_preview(*next)) {
+        result.error = "FBX has no previewable skeleton";
         return result;
     }
     next->animations = animations;

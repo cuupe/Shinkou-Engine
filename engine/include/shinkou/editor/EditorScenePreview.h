@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/animation/RigTake.h"
 #include "shinkou/editor/EditorViewportController.h"
 #include "shinkou/render/Renderer.h"
 #include "shinkou/ui/Render.h"
@@ -28,6 +29,9 @@ class EditorScenePreview {
     virtual ObjectId pick(const ViewportRay &) const = 0;
     virtual std::string_view error() const = 0;
     virtual const ScenePlayback &playback() const = 0;
+    virtual std::shared_ptr<animation::RigTake> rig(std::size_t) {
+        return {};
+    }
     virtual void play(bool) = 0;
     virtual void seek(float seconds) = 0;
     virtual void game_ui(render::Renderer &, void *window, ui::Rect pixels, bool debugVisible,

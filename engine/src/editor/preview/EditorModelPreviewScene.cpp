@@ -105,6 +105,7 @@ void EditorModelPreviewScene::set_snapshot(
 
 void EditorModelPreviewScene::clear_animation() noexcept {
     animator_ = {};
+    edited_.reset();
     skinPalette_.clear();
     transformedVertices_.reset();
     transformedNormals_.reset();
@@ -144,6 +145,7 @@ bool EditorModelPreviewScene::select_animation(std::int32_t index) noexcept {
     animator_.set_playback_mode(animation::PlaybackMode::Loop);
     animator_.play();
     animationIndex_ = index;
+    edited_.reset();
     animationRevision_ = animationRevision_ == std::numeric_limits<std::uint64_t>::max()
                              ? 1
                              : animationRevision_ + 1;
@@ -151,14 +153,24 @@ bool EditorModelPreviewScene::select_animation(std::int32_t index) noexcept {
     return true;
 }
 
+bool EditorModelPreviewScene::preview_take(std::shared_ptr<const animation::AnimationClip> clip,
+                                           float time) {
+    if (!snapshot_ || !clip || !animator_.set_clip(clip.get()))
+        return false;
+    edited_ = std::move(clip);
+    animator_.pause();
+    seek_animation(time);
+    return true;
+}
+
 void EditorModelPreviewScene::play_animation() noexcept {
-    if (animationIndex_ < 0 || !animator_.clip())
+    if (!animator_.clip())
         return;
     animator_.play();
 }
 
 void EditorModelPreviewScene::pause_animation() noexcept {
-    if (animationIndex_ < 0 || !animator_.clip())
+    if (!animator_.clip())
         return;
     animator_.pause();
 }
@@ -171,7 +183,7 @@ void EditorModelPreviewScene::toggle_animation() noexcept {
 }
 
 void EditorModelPreviewScene::seek_animation(float seconds) noexcept {
-    if (animationIndex_ < 0 || !animator_.clip() || !std::isfinite(seconds))
+    if (!animator_.clip() || !std::isfinite(seconds))
         return;
     animator_.seek(seconds);
     animationRevision_ = animationRevision_ == std::numeric_limits<std::uint64_t>::max()
@@ -181,7 +193,7 @@ void EditorModelPreviewScene::seek_animation(float seconds) noexcept {
 }
 
 void EditorModelPreviewScene::advance_animation(float deltaSeconds) noexcept {
-    if (animationIndex_ < 0 || !animator_.clip() || !std::isfinite(deltaSeconds))
+    if (!animator_.clip() || !std::isfinite(deltaSeconds))
         return;
     const auto before = animator_.time();
     animator_.update(std::clamp(deltaSeconds, -0.5f, 0.5f));

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+namespace shinkou::animation { struct RigTake; }
 namespace shinkou::render {
 struct PbrMeshVertex;
 }
@@ -40,6 +41,8 @@ class MotionPlayer {
     bool load(const std::filesystem::path &vmd, const PmxModel &model, std::string &error);
     bool load(const std::filesystem::path &, PmxModel &&, std::string &) = delete;
     float duration() const;
+    // Lazily create the inspector view. The live player remains the authoritative sampler.
+    std::shared_ptr<animation::RigTake> inspect_rig();
     // Optional, deterministic skirt clearance for supported PMX rigs. Off by default.
     void set_skirt_collision(bool enabled) noexcept;
     // Opt in after load. Each player has its own engine physics island.

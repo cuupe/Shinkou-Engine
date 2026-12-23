@@ -284,6 +284,14 @@ std::size_t AnimationClip::compact_constant_keys() {
     return removed;
 }
 
+math::Transform AnimationClip::sample_local(const Skeleton &s, BoneIndex bone,
+                                            float time) const noexcept {
+    if (bone >= tracks_.size() || bone >= s.bone_count() || !std::isfinite(time))
+        return {};
+    SampleCursor cursor;
+    return sample_bone(s, *this, bone, std::clamp(time, 0.f, duration_), cursor);
+}
+
 void AnimationClip::sample(const Skeleton &skeleton, float time, Pose &output,
                            std::vector<SampleCursor> &cursors) const noexcept {
     if (!valid_for(skeleton) || output.local.size() != tracks_.size() ||

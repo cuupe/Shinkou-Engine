@@ -15,7 +15,8 @@ void draw_preview(ui::UiRenderList &canvas, ui::Rect bounds,
 } // namespace
 void EditorView::capture_animation(render::Renderer &renderer) {
     auto &window = toolViews[2];
-    if (!window || window->toolWindow.minimized || !window->toolWindow.handle ||
+    if (!window || (window->rigView && window->rigView->active && window->rigView->view) ||
+        window->toolWindow.minimized || !window->toolWindow.handle ||
         window->previewElapsed < 1.f / 15 || !renderer.last_error().empty())
         return;
     const auto &model = e.assetPreviewState_.modelPreviewScene;
@@ -84,7 +85,10 @@ void EditorView::scene_animation(Box b, EditorScenePreview &scene) {
             p.play(!p.playback().playing);
         },
         s.playing);
-    text({114, 0, w - 314, bar}, s.title, c.fg);
+    text({114, 0, 125, bar}, s.title, c.fg);
+    button(
+        {240, 8, 130, row}, "animation.joints", label("Joint editor", "展开关节轨道"),
+        [this](World &) { rig_switch(0); }, false, s.tracks.size() > 1);
     for (int j = 0; j < 2; ++j) {
         button(
             {w - 196 + j * 92, 8, 86, row}, j ? "animation.next" : "animation.previous",
@@ -130,7 +134,13 @@ void EditorView::scene_animation(Box b, EditorScenePreview &scene) {
     }
     float bottom = top + row;
     for (auto &track : s.tracks) {
-        text({14, bottom, x - 20, row}, track.name, c.fg);
+        if (&track == &s.tracks.front())
+            text({14, bottom, x - 20, row}, track.name, c.fg);
+        else {
+            const int i = int(&track - s.tracks.data()) - 1;
+            button({6, bottom, x - 12, row - 1}, "animation.actor." + std::to_string(i),
+                   ">  " + track.name, [this, i](World &) { rig_switch(i); });
+        }
         canvas.rect({x, bottom + row * .35f, span, row * .3f}, c.selected, 2);
         float prev = -5;
         for (float t : track.times) {
@@ -147,202 +157,171 @@ void EditorView::scene_animation(Box b, EditorScenePreview &scene) {
     canvas.rect({pos - 4, top, 9, 5}, c.fg);
 }
 void EditorView::animation_window(Box bounds) {
-    if (e.scenePreview_ && e.scenePreview_->active()) {
-        scene_animation(bounds, *e.scenePreview_);
-        return;
-    }
-    const auto &scene = e.modelPreviewScene_;
-    const auto &source = scene.snapshot();
-    const auto &state = e.assetPreviewState_.modelPreviewScene;
-    const float width = bounds.width, height = bounds.height;
-    constexpr auto mid = ui::TextAlign::Center;
-    const float pad = 16, bar = row + 16;
+    if (!rigView)
+        rigView = std::make_unique<RigWorkspace>();
+    auto &r = *rigView;
+    auto *stage = e.scenePreview_ && e.scenePreview_->active() ? e.scenePreview_.get() : nullptr;
+    const auto &model = e.modelPreviewScene_.snapshot();
     timeline = {};
-    canvas.rect({0, 0, width, bar}, c.raised);
-    const bool hasClips = source && source->animations && !source->animations->empty();
-    const bool ready = hasClips && state && state->geometryRevision == source->revision &&
-                       state->animationPlayable && state->animationDuration > 0 &&
-                       state->animationIndex >= 0 &&
-                       size_t(state->animationIndex) < source->animations->size();
-    if (!ready) {
-        text({pad, 0, width - 2 * pad, bar}, label("Animation clips", "动画片段"), c.fg);
-        text({pad, height * .5f - 30, width - 2 * pad, 28},
-             hasClips ? label("No playable tracks", "没有可预览的动画轨道")
-                      : label("No animation selected", "尚未选择动画片段"),
-             c.fg, mid, 17);
-        text({pad, height * .5f + 3, width - 2 * pad, 28},
-             label("Select an animated glTF or GLB model in Assets.",
-                   "在资源浏览器中选择含动画的 glTF 或 GLB 模型。"),
-             c.dim, mid);
-        return;
-    }
-    if (clipRevision != source->revision || clipIndex != state->animationIndex) {
-        clipRevision = source->revision;
-        clipIndex = state->animationIndex;
-        rangeStart = 0;
-        rangeEnd = 1;
-        previewRange = false;
-        scroll["tracks"].offset = 0;
-    }
-    auto &entry = (*source->animations)[clipIndex];
-    const auto &animation = entry.cpuClip;
-    if (!animation)
-        return;
-    const float duration = state->animationDuration;
-    auto seconds = [](float t) {
-        char value[40];
-        std::snprintf(value, sizeof value, "%.3f", t);
-        return std::string(value);
-    };
-    const float u = std::clamp(state->animationTime / duration, 0.f, 1.f);
-    const float buttonWidth = std::min(90.f, (width - 2 * pad) / 4);
-    button(
-        {pad, 8, buttonWidth, row}, "animation.play",
-        state->animationPlaying ? tr("Pause") : tr("Play"),
-        [this](World &) {
+    if (stage) {
+        if (r.actor < 0 || size_t(r.actor + 1) >= stage->playback().tracks.size()) {
+            if (r.active)
+                r.reset({});
+            r.actor = -1;
+            scene_animation(bounds, *stage);
+            return;
+        }
+        auto take = stage->rig(r.actor);
+        if (!take) {
+            r.actor = -1;
+            scene_animation(bounds, *stage);
+            return;
+        }
+        if (take != r.active) {
+            edit = {};
+            r.reset(take);
+            r.path = "assets/Animations/" + stage->playback().title + "-" + std::to_string(r.actor);
+            scroll["rig.rows"].offset = 0;
+        }
+    } else if (model && model->animationSkeleton && model->animationSkeleton->bone_count()) {
+        int index = e.modelPreviewScene_.animation_index();
+        if (!r.model || r.revision != model->revision || r.clipIndex != index ||
+            r.model->skeleton != model->animationSkeleton) {
+            r.revision = clipRevision = model->revision;
+            r.clipIndex = clipIndex = index;
+            r.model = std::make_shared<animation::RigTake>();
+            r.model->skeleton = model->animationSkeleton;
+            r.model->hints = model->humanoidBones;
             auto &scene = e.modelPreviewScene_;
-            if (scene.animator().playing()) {
-                scene.pause_animation();
-                previewRange = false;
+            if (index >= 0) {
+                auto &entry = (*model->animations)[index];
+                r.model->original = entry.cpuClip;
+                r.model->name = entry.name;
             } else {
-                const auto &s = e.assetPreviewState_.modelPreviewScene;
-                if (!s)
-                    return;
-                if (s->animationTime < s->animationDuration * rangeStart ||
-                    s->animationTime >= s->animationDuration * rangeEnd)
-                    e.seek_model_animation(rangeStart);
-                scene.play_animation();
-                previewRange = true;
+                auto rest = std::make_shared<animation::AnimationClip>(
+                    model->animationSkeleton->bone_count());
+                rest->set_duration(1);
+                rest->set_name("Bind pose");
+                r.model->original = rest;
+                r.model->name = label("Bind pose", "绑定姿态");
             }
-        },
-        state->animationPlaying);
-    text({pad + buttonWidth + 10, 0, width - 2 * pad - 3 * buttonWidth - 16, bar},
-         entry.name.empty() ? label("Clip ", "片段 ") + std::to_string(clipIndex + 1) : entry.name,
-         c.fg);
-    for (int i = 0; i < 2; ++i)
-        button(
-            {width - pad - buttonWidth * (2 - i), 8, buttonWidth - 4, row},
-            i ? "animation.next" : "animation.previous",
-            i ? label("Next", "下一段") : label("Previous", "上一段"),
-            [this, i](World &) { e.select_model_animation(i ? 1 : -1); }, false,
-            source->animations->size() > 1);
-
-    const float previewH = std::clamp(height * .41f, 80.f, std::max(80.f, height - 6 * row - 88));
-    Box preview{0, bar, width, previewH};
-    canvas.rect(preview, c.window);
-    const float extent = std::min(width, previewH) - 22;
-    if (animationImage)
-        draw_preview(canvas, preview, animationImage);
-    else if (state->wireSegments) {
-        const auto &segments = *state->wireSegments;
-        const auto stride = 2 * std::max(size_t(1), (segments.size() + 4095) / 4096);
-        auto point = [&](ui::Vec2 p) {
-            return ui::Vec2{width * .5f + (p.x - .5f) * extent,
-                            bar + previewH * .5f + (p.y - .5f) * extent};
-        };
-        canvas.begin_clip(preview);
-        for (size_t i = 0; i + 1 < segments.size(); i += stride)
-            canvas.line(point(segments[i]), point(segments[i + 1]), c.dim, 1 / scale);
-        canvas.end_clip();
-    }
-    text({pad, bar + 6, width - 2 * pad, row}, e.assetBrowser_.selection, c.dim);
-    control(preview, "preview.model", {});
-    const float controls = bar + previewH + 7;
-    text({pad, controls, width * .35f, row},
-         seconds(state->animationTime) + " / " + seconds(duration) + " s", c.fg);
-    const float stride = std::min(100.f, (width * .63f - pad) / 3);
-    auto mark = [&](int i, const char *id, std::string name, Click click, bool enabled) {
-        button({width - pad - stride * (3 - i), controls, stride - 3, row}, id, name,
-               std::move(click), false, enabled);
-    };
-    mark(
-        0, "animation.in", label("Set in", "设为入点"), [this, u](World &) { rangeStart = u; },
-        u < rangeEnd);
-    mark(
-        1, "animation.out", label("Set out", "设为出点"), [this, u](World &) { rangeEnd = u; },
-        u > rangeStart);
-    mark(
-        2, "animation.reset", tr("Reset"),
-        [this](World &) {
+            r.model->clip = scene.working_clip() ? scene.working_clip() : r.model->original;
+            if (!scene.animator().clip() && !scene.preview_take(r.model->clip, 0)) {
+                edit = {};
+                r.reset({});
+                r.model.reset();
+                text(bounds, label("Invalid pose", "骨架姿态不可用"), c.dim, ui::TextAlign::Center);
+                return;
+            }
+        }
+        if (r.active != r.model) {
+            r.actor = -1;
+            edit = {};
+            r.reset(r.model);
+            auto asset = std::filesystem::u8path(e.assetBrowser_.selection).lexically_normal();
+            r.asset = asset.filename().u8string();
+            auto relative = asset.lexically_relative("assets");
+            if (relative.empty() || relative.is_absolute() || *relative.begin() == "..")
+                relative = asset.filename();
+            r.path = "assets/Animations/" + relative.generic_u8string() + "-" +
+                     std::to_string(std::max(0, index));
+            if (model->skeletonOnly)
+                r.view = 1;
+            scroll["rig.rows"].offset = 0;
             rangeStart = 0;
             rangeEnd = 1;
-        },
-        true);
-
-    const float x = std::min(212.f, width * .29f), w = width - x - 22;
-    const float first = controls + row + 12, last = height - 33;
-    if (last <= first + row || w < 60)
-        return;
-    timeline = {x, first, w, last - first};
-    control(timeline, "animation.timeline", {});
-    canvas.rect({0, first, width, row}, c.raised);
-    text({pad, first, x - pad, row}, label("Track", "轨道"), c.fg);
-    const auto spacing = duration / std::clamp(int(w / 74), 1, 20);
-    const auto unit = std::pow(10., std::floor(std::log10(double(spacing))));
-    const auto interval = unit * (spacing <= unit       ? 1
-                                  : spacing <= unit * 2 ? 2
-                                  : spacing <= unit * 5 ? 5
-                                                        : 10);
-    for (int i = 0; i <= 20 && i * interval <= duration * 1.000001; ++i) {
-        float at = x + w * float(i * interval / duration);
-        canvas.rect({at, first + row - 4, 1 / scale, last - first - row + 4}, c.line);
-        text({at - 32, first, 64, row}, detail::number(i * interval), c.dim, mid, 11);
-    }
-    canvas.rect({x + rangeStart * w, first + row - 3, (rangeEnd - rangeStart) * w, 3}, c.accent);
-    Box body{0, first + row, width, last - first - row};
-    const size_t tracks = animation->track_count(), count = tracks + animation->curves.size();
-    const auto offset = scrolling("tracks", body, count * row);
-    const auto range = ui::visible_range(count, row, offset, body.height, 0);
-    canvas.begin_clip(body);
-    for (size_t i = range.first; i < range.last && i < count; ++i) {
-        const float y = body.y + i * row - offset;
-        auto title = label("Bone ", "骨骼 ") + std::to_string(i);
-        if (i < tracks && source->animationSkeleton && i < source->animationSkeleton->names.size())
-            title = source->animationSkeleton->names[i];
-        if (i >= tracks)
-            title = animation->curves[i - tracks].name;
-        text({pad, y, x - pad - 6, row}, title, c.fg);
-        canvas.rect({0, y + row - 1 / scale, width, 1 / scale}, c.line);
-        auto ticks = [&](const auto &keys, Color ink, float dy) {
-            // Skip runs of keys projecting to the same timeline marker.
-            for (auto it = keys.begin(); it != keys.end();) {
-                float t = it->time;
-                canvas.rect(
-                    {x + std::clamp(t / duration, 0.f, 1.f) * w - 2, y + row * .5f + dy - 2, 4, 4},
-                    ink, 1);
-                it =
-                    std::lower_bound(it + 1, keys.end(), t + duration * 5 / w,
-                                     [](const auto &key, float point) { return key.time < point; });
-            }
-        };
-        if (i < tracks) {
-            const auto &track = animation->track(i);
-            ticks(track.positions, c.accent, -5);
-            ticks(track.rotations, c.success, 0);
-            ticks(track.scales, c.warning, 5);
-        } else
-            ticks(animation->curves[i - tracks].keys, c.accent, 0);
-    }
-    canvas.end_clip();
-    canvas.rect({x + u * w, first, 1.5f, last - first}, c.fg);
-    text({pad, last, width - 2 * pad, 32},
-         label("Preview range    ", "预览区间    ") + seconds(rangeStart * duration) + " – " +
-             seconds(rangeEnd * duration) + " s",
-         c.fg);
-    if (width > 550) {
-        for (int i = 0; i < 3; ++i) {
-            float left = width - 262 + i * 85;
-            canvas.rect({left, last + 12, 7, 7},
-                        i == 0   ? c.accent
-                        : i == 1 ? c.success
-                                 : c.warning,
-                        1);
-            text({left + 12, last, 70, 32},
-                 i == 0   ? label("Position", "位置")
-                 : i == 1 ? label("Rotation", "旋转")
-                          : label("Scale", "缩放"),
-                 c.dim);
+            previewRange = false;
         }
+        r.model->time = e.modelPreviewScene_.animator().time();
+    } else {
+        if (r.active)
+            r.reset({});
+        text(bounds,
+             label("Select a rigged FBX, VRM, glTF or a stage actor",
+                   "请选择带骨架的 FBX、VRM、glTF 或舞台角色"),
+             c.dim, ui::TextAlign::Center, 16);
+        return;
     }
+    rig_window(bounds);
+}
+
+void EditorView::rig_window(Box b) {
+    auto &r = *rigView;
+    auto &t = *r.active;
+    auto *stage = r.actor >= 0 ? e.scenePreview_.get() : nullptr;
+    const float w = b.width, bar = row + 14;
+    bool playing = stage ? stage->playback().playing : e.modelPreviewScene_.animator().playing();
+    canvas.rect({0, 0, w, bar}, c.raised);
+    button(
+        {9, 7, 67, row}, "animation.play", playing ? tr("Pause") : tr("Play"),
+        [this](World &) {
+            if (rigView->actor >= 0) {
+                auto &p = *e.scenePreview_;
+                p.play(!p.playback().playing);
+            } else {
+                auto &s = e.modelPreviewScene_;
+                if (!s.animator().playing() &&
+                    (s.animator().time() < rangeStart * s.animator().clip()->duration() ||
+                     s.animator().time() >= rangeEnd * s.animator().clip()->duration()))
+                    e.seek_model_animation(rangeStart);
+                s.toggle_animation();
+                previewRange = s.animator().playing();
+            }
+        },
+        playing);
+    if (stage)
+        button({81, 7, 92, row}, "animation.overview", label("Overview", "舞台总览"),
+               [this](World &) { rig_switch(-1); });
+    else
+        for (int i = 0; i < 2; ++i)
+            button(
+                {81 + i * 46.f, 7, 43, row}, i ? "animation.next" : "animation.previous",
+                i ? ">" : "<", [this, i](World &) { e.select_model_animation(i ? 1 : -1); }, false,
+                e.modelPreviewScene_.snapshot()->animationCount > 1);
+    text({183, 0, w - 538, bar},
+         r.title() + "    " + std::to_string(t.skeleton->bone_count()) + label(" joints", " 关节"),
+         c.fg);
+    button(
+        {w - 347, 7, 76, row}, "rig.undo", tr("Undo"), [this](World &) { rig_history(false); },
+        false, !r.undo.empty());
+    button(
+        {w - 267, 7, 76, row}, "rig.redo", tr("Redo"), [this](World &) { rig_history(true); },
+        false, !r.redo.empty());
+    button({w - 187, 7, 83, row}, "rig.load", label("Load", "读取副本"),
+           [this](World &) { rig_file(false); });
+    button(
+        {w - 100, 7, 90, row}, "rig.save", label("Save copy", "保存副本"),
+        [this](World &) { rig_file(true); }, true);
+    const float inspector = std::clamp(w * .345f, 324.f, 438.f);
+    float y = std::min(b.height - 6 * row - 61, std::max(bar + 9 * row + 22, b.height * .54f));
+    Box preview{0, bar, w - inspector - 1, y - bar};
+    canvas.rect(preview, c.window);
+    if (r.view)
+        rig_preview(preview);
+    else if (animationImage)
+        draw_preview(canvas, preview, animationImage);
+    else
+        text(preview, label("Preparing pose", "正在准备姿态预览"), c.dim, ui::TextAlign::Center);
+    if (!stage && !r.view)
+        control(preview, "preview.model", {});
+    for (int k = 0; k < 3; ++k) {
+        Box tab{preview.x + 8 + 62.f * k, preview.y + 6, 60, row};
+        canvas.rect(tab, c.raised);
+        button(
+            tab, "rig.view." + std::to_string(k),
+            k == 0   ? label("3D", "模型")
+            : k == 1 ? label("Bones", "骨架")
+                     : label("Curves", "曲线"),
+            [this, k](World &) { rigView->view = k; }, r.view == k);
+    }
+    rig_inspector({w - inspector, bar, inspector, y - bar});
+    canvas.rect({0, y, w, 1}, c.line);
+    rig_tracks({0, y + 1, w, b.height - y - row - 1});
+    canvas.rect({0, b.height - row, w, row}, c.raised);
+    text({12, b.height - row, w - 208, row}, r.message.empty() ? r.path + ".sanm" : r.message,
+         c.dim, ui::TextAlign::Start, 12);
+    text({w - 195, b.height - row, 181, row},
+         detail::number(t.time) + " / " + detail::number(t.clip->duration()) + " s", c.fg,
+         ui::TextAlign::End, 12);
 }
 } // namespace shinkou::editor

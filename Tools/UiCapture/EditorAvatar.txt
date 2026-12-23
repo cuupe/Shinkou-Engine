@@ -1,0 +1,82 @@
+wait 1300
+click "asset:assets/Action.fbx"
+wait 1800
+capture fbx
+menu "animation"
+wait 700
+capture-window "animation.play" source
+click "rig.mapped"
+capture-window "animation.play" fullrig
+click "rig.mapped"
+click "rig.tab.2"
+click "avatar.pin"
+capture-window "animation.play" pinned
+click "asset:assets/Vrm1.vrm"
+wait 3400
+capture model
+capture-window "animation.play" rest
+click "rig.tab.2"
+click "avatar.apply"
+wait 2300
+capture-window "animation.play" mapped
+click "animation.play"
+wait 1200
+click "animation.play"
+capture-window "animation.play" playing
+click "avatar.search"
+text "leftHand"
+key 13
+wait 400
+click "slot.leftHand"
+click "rig.tab.0"
+click "rig.view.1"
+wait 500
+capture-window "animation.play" bones
+click "rig.view.2"
+wait 300
+capture-window "animation.play" curve
+click "fk.1.0"
+text "25"
+key 13
+wait 350
+capture-window "animation.play" rotation
+click "key.time"
+text "0.54321"
+key 13
+wait 450
+capture-window "animation.play" moved
+click "key.delete"
+click "rig.undo"
+click "rig.redo"
+click "key.add"
+click "rig.tab.1"
+click "rig.view.1"
+click "ik.goal.1"
+text "1.12"
+key 13
+click "ik.solve"
+wait 650
+capture-window "animation.play" solve
+click "ik.limits"
+click "ik.link.enable"
+click "ik.max.0"
+text "75"
+key 13
+capture-window "animation.play" limits
+click "ik.solve"
+wait 450
+capture-window "animation.play" constrained
+click "rig.view.0"
+click "rig.tab.0"
+wait 600
+capture-window "animation.play" filter
+click "rig.save"
+wait 550
+capture-window "animation.play" saved
+click "rig.load"
+wait 450
+capture-window "animation.play" loaded
+click "rig.tab.1"
+click "ik.limits"
+capture-window "animation.play" restored
+close-panel "animation.play"

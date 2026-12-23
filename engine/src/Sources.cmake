@@ -2,6 +2,8 @@
 # Extensions, tools and separately linked modules own their source lists.
 target_sources(shinkou_engine PRIVATE
     engine/src/animation/Animation.cpp
+    engine/src/animation/Avatar.cpp
+    engine/src/animation/RigTake.cpp
     engine/src/animation/AnimationBlendSpace.cpp
     engine/src/animation/AnimationController.cpp
     engine/src/animation/AnimationPlayback.cpp
@@ -43,6 +45,9 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/view/EditorSettingsWindow.cpp
     engine/src/editor/view/EditorProfiler.cpp
     engine/src/editor/view/EditorAnimation.cpp
+    engine/src/editor/view/EditorRig.cpp
+    engine/src/editor/view/EditorRigInspector.cpp
+    engine/src/editor/view/EditorRigPreview.cpp
     engine/src/editor/view/EditorViewInput.cpp
     engine/src/editor/view/EditorWindowInput.cpp
     engine/src/editor/view/EditorPanels.cpp

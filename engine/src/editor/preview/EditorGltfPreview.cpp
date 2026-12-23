@@ -1,6 +1,7 @@
-#include "PreviewRevision.h"
-#include "shinkou/data/Json.h"
 #include "shinkou/editor/EditorGltfPreview.h"
+#include "PreviewRevision.h"
+#include "SkeletonPreview.h"
+#include "shinkou/data/Json.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1160,7 +1161,9 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
     auto extension = std::filesystem::path(path).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    const bool binary = extension == ".glb";
+    const bool vrm = extension == ".vrm";
+    const bool vrma = extension == ".vrma";
+    const bool binary = extension == ".glb" || vrm || vrma;
     std::string json;
     std::vector<std::uint8_t> embeddedBinary;
     if (binary) {
@@ -1184,12 +1187,15 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
     const auto *meshesValue = member(root, "meshes");
     if (!buffersValue || buffersValue->kind() != JsonValue::Kind::Array || !viewsValue ||
         viewsValue->kind() != JsonValue::Kind::Array || !accessorsValue ||
-        accessorsValue->kind() != JsonValue::Kind::Array || !meshesValue ||
-        meshesValue->kind() != JsonValue::Kind::Array || meshesValue->array_items().empty())
+        accessorsValue->kind() != JsonValue::Kind::Array ||
+        (meshesValue && meshesValue->kind() != JsonValue::Kind::Array) ||
+        (!meshesValue && !member(root, "animations")))
         return failed(path, generation, sourceStamp,
                       "glTF is missing buffers, accessors, bufferViews or meshes");
-    if (buffersValue->array_items().size() > 256 || viewsValue->array_items().size() > kMaxJsonArrayEntries ||
-        accessorsValue->array_items().size() > kMaxJsonArrayEntries || meshesValue->array_items().size() > 4096)
+    const auto meshCount = meshesValue ? meshesValue->array_items().size() : 0u;
+    if (buffersValue->array_items().size() > 256 ||
+        viewsValue->array_items().size() > kMaxJsonArrayEntries ||
+        accessorsValue->array_items().size() > kMaxJsonArrayEntries || meshCount > 4096)
         return failed(path, generation, sourceStamp, "glTF table exceeds the preview limit");
 
     std::vector<std::vector<std::uint8_t>> buffers;
@@ -1246,7 +1252,7 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
     std::vector<math::Transform> nodeBindPose;
     // Keep the original mesh order (including unreferenced assets), appending
     // additional instances in node order. Their skins and morph curves can differ.
-    std::vector<MeshInstance> instances(meshesValue->array_items().size());
+    std::vector<MeshInstance> instances(meshCount);
     std::vector<std::size_t> instanceCounts(instances.size(), 1);
     std::vector<std::size_t> nodeInstances;
     for (std::size_t i = 0; i < instances.size(); ++i)
@@ -1268,9 +1274,8 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
                 return failed(path, generation, sourceStamp, "glTF node is not an object");
             auto &node = nodeMetadata[index];
             if (!optional_string(value, "name", node.name, error) ||
-                !optional_index(value, "mesh",
-                                meshesValue->array_items().empty() ? 0 : meshesValue->array_items().size() - 1u,
-                                node.mesh, error))
+                !optional_index(value, "mesh", meshCount == 0 ? 0 : meshCount - 1u, node.mesh,
+                                error))
                 return failed(path, generation, sourceStamp, error);
             if (node.name.empty())
                 node.name = "Node #" + std::to_string(index + 1u);
@@ -1531,6 +1536,12 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             return failed(path, generation, sourceStamp, error);
     }
 
+    // Static VRM meshes often repeat all face shapes for every material.
+    // Zero, undriven defaults need no dense per-vertex deltas for pose preview.
+    const bool restMorphs =
+        vrm && !member(root, "animations") &&
+        std::all_of(morphs->defaultWeights.begin(), morphs->defaultWeights.end(),
+                    [](float w) { return w == 0; });
     std::vector<EditorModelAnimationPreview> animationMetadata;
     if (const auto *animationsValue = member(root, "animations")) {
         if (animationsValue->kind() != JsonValue::Kind::Array ||
@@ -1770,7 +1781,7 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             if (targets ? targets->kind() != JsonValue::Kind::Array ||
                           targets->array_items().size() != morph.count : morph.count != 0)
                 return failed(path, generation, sourceStamp, "glTF inconsistent morph target count");
-            for (std::size_t j = 0; j < morph.count; ++j) {
+            for (std::size_t j = 0; !restMorphs && j < morph.count; ++j) {
                 const auto &sourceTarget = targets->array_items()[j];
                 const auto *position = member(sourceTarget, "POSITION");
                 const auto *normal = member(sourceTarget, "NORMAL");
@@ -1886,17 +1897,20 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
             }
         }
     }
-    if (geometry.vertices.empty() || geometry.indices.empty())
+    const bool motionOnly = !meshCount && animationSkeleton &&
+                            std::any_of(animationMetadata.begin(), animationMetadata.end(),
+                                        [](const auto &entry) { return bool(entry.cpuClip); });
+    if (!motionOnly && (geometry.vertices.empty() || geometry.indices.empty()))
         return failed(path, generation, sourceStamp, "glTF contains no previewable geometry");
 
     auto snapshot = std::make_shared<EditorModelPreviewSnapshot>();
-    snapshot->sourceFormat = binary ? "glb" : "gltf";
+    snapshot->sourceFormat = vrma ? "vrma" : vrm ? "vrm" : binary ? "glb" : "gltf";
     snapshot->revision = revision(path, sourceStamp, geometry.vertices.size(),
                                   geometry.indices.size() / 3u, snapshot->sourceFormat);
     snapshot->vertexCount = geometry.vertices.size();
     snapshot->triangleCount = geometry.indices.size() / 3u;
     snapshot->objectCount = instances.size();
-    snapshot->meshCount = meshesValue->array_items().size();
+    snapshot->meshCount = meshCount;
     snapshot->primitiveCount = primitiveCount;
     snapshot->materialCount = materialMetadata.size();
     snapshot->textureCount = textureMetadata.size();
@@ -1917,8 +1931,9 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         normal.z = -normal.z;
     for (std::size_t i = 0; i + 2 < geometry.indices.size(); i += 3)
         std::swap(geometry.indices[i + 1], geometry.indices[i + 2]);
-    calculate_bounds_and_wire(geometry, *snapshot, cancel);
-    if (!snapshot->wireSegments)
+    if (!motionOnly)
+        calculate_bounds_and_wire(geometry, *snapshot, cancel);
+    if (!motionOnly && !snapshot->wireSegments)
         return failed(path, generation, sourceStamp, "model preview cancelled");
     snapshot->vertices =
         std::make_shared<const std::vector<math::Vec3>>(std::move(geometry.vertices));
@@ -1941,6 +1956,46 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
     snapshot->imageArtifacts =
         std::make_shared<const std::vector<EditorModelTextureArtifact>>(std::move(imageArtifacts));
     if (!nodeMetadata.empty()) {
+        const auto *extensions = member(root, "extensions");
+        if (extensions) {
+            auto *avatar = member(*extensions, "VRMC_vrm");
+            if (!avatar)
+                avatar = member(*extensions, "VRMC_vrm_animation");
+            const bool legacy = !avatar;
+            if (legacy)
+                avatar = member(*extensions, "VRM");
+            const auto *humanoid = avatar ? member(*avatar, "humanoid") : nullptr;
+            const auto *bones = humanoid ? member(*humanoid, "humanBones") : nullptr;
+            auto bind = [&](std::string name, const JsonValue &entry) {
+                std::size_t node;
+                if (!number_to_size(member(entry, "node"), nodeMetadata.size() - 1, node) ||
+                    name.empty())
+                    return false;
+                // 0.x calls the first two thumb joints proximal/intermediate.
+                if (legacy)
+                    for (const std::string side : {"leftThumb", "rightThumb"}) {
+                        if (name == side + "Proximal")
+                            name = side + "Metacarpal";
+                        else if (name == side + "Intermediate")
+                            name = side + "Proximal";
+                    }
+                snapshot->humanoidBones.emplace_back(std::move(name), nodeMetadata[node].bone);
+                return true;
+            };
+            if (bones && legacy && bones->kind() == JsonValue::Kind::Array) {
+                for (const auto &entry : bones->array_items()) {
+                    std::string name;
+                    if (!string_value(member(entry, "bone"), name) || !bind(name, entry))
+                        return failed(path, generation, sourceStamp, "Invalid VRM humanoid node");
+                }
+            } else if (bones && !legacy && bones->kind() == JsonValue::Kind::Object) {
+                for (const auto &entry : bones->object_items())
+                    if (!bind(entry.first, entry.second))
+                        return failed(path, generation, sourceStamp,
+                                      "Invalid VRMC_vrm humanoid node");
+            } else if (bones)
+                return failed(path, generation, sourceStamp, "Invalid VRM humanoid table");
+        }
         snapshot->nodes =
             std::make_shared<const std::vector<EditorModelNodePreview>>(std::move(nodeMetadata));
         snapshot->animationSkeleton = std::move(animationSkeleton);
@@ -1949,6 +2004,8 @@ load_editor_gltf_preview_source(const FileSystemService &files, std::string path
         std::make_shared<const std::vector<animation::BoneIndex>>(std::move(geometry.vertexBones));
     snapshot->animations = std::make_shared<const std::vector<EditorModelAnimationPreview>>(
         std::move(animationMetadata));
+    if (motionOnly && !build_skeleton_preview(*snapshot))
+        return failed(path, generation, sourceStamp, "Empty skeletal hierarchy");
     EditorModelPreviewResult result;
     result.generation = generation;
     result.sourceStamp = sourceStamp;

@@ -1,9 +1,11 @@
 #include "shinkou/animation/AnimationBlendSpace.h"
 #include "shinkou/animation/AnimationRig.h"
 #include "shinkou/animation/AnimationStream.h"
+#include "shinkou/animation/Avatar.h"
 #include "shinkou/animation/Skinning.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <iostream>
 #include <sstream>
@@ -50,6 +52,43 @@ int main(int argc, char **argv) {
     }
     std::cout << "frames=" << frames << " actors=" << actors << " bones=" << bones
               << " vertices=" << vertices << " removed_keys=" << walk.compact_constant_keys() << '\n';
+    std::cout << "workload, items_per_second, checksum\n";
+    Skeleton person;
+    person.parents = {InvalidBone, 0, 1, 1, 3, 4, 1, 6, 7, 0, 9, 10, 0, 12, 13};
+    person.names = {"hips",          "spine",         "head",          "leftUpperArm",
+                    "leftLowerArm",  "leftHand",      "rightUpperArm", "rightLowerArm",
+                    "rightHand",     "leftUpperLeg",  "leftLowerLeg",  "leftFoot",
+                    "rightUpperLeg", "rightLowerLeg", "rightFoot"};
+    person.bindPose.resize(bones);
+    person.inverseBindMatrices.resize(bones, math::Mat4::Identity());
+    person.bindPose[1].position.y = person.bindPose[2].position.y = .5f;
+    for (size_t i = 3; i < 9; ++i)
+        person.bindPose[i].position.x = i < 6 ? -.3f : .3f;
+    for (size_t i = 9; i < 15; ++i)
+        person.bindPose[i].position = {i == 9 ? -.1f : i == 12 ? .1f : 0, -.4f, 0};
+    for (size_t i = 15; i < bones; ++i) {
+        person.parents.push_back(1);
+        person.names.push_back("aux" + std::to_string(i));
+    }
+    auto profile = Avatar::detect(person);
+    AvatarTransfer transfer;
+    if (!profile.ready() || !transfer.bind(person, profile, person, profile))
+        return 1;
+    AvatarScratch scratch;
+    scratch.resize(person, person);
+    Pose sourcePose, avatarPose;
+    sourcePose.reset_to_bind_pose(person);
+    avatarPose.resize(bones);
+    measure("humanoid_pose", frames, actors, [&](int frame) {
+        double sum = 0;
+        for (size_t j = 0; j < actors; ++j) {
+            sourcePose.local[3].rotation = math::FromAxisAngle({0, 0, 1}, (frame + j) * .01f);
+            if (!transfer.apply(sourcePose, avatarPose, scratch))
+                std::abort();
+            sum += avatarPose.model[5].m[12];
+        }
+        return sum;
+    });
     std::vector<Animator> crowd(actors);
     AnimationSystem system;
     system.reserve(actors);
@@ -92,7 +131,6 @@ int main(int argc, char **argv) {
         !pages[0].evaluate(streamed))
         return 3;
     std::cout << "stream_bytes=" << archive.tellp() << " pages=" << stream.page_count() << '\n';
-    std::cout << "workload, items_per_second, checksum\n";
     unsigned frame = 0;
     measure("cached_page_bone", frames, bones, [&](int) {
         // Oscillate inside the page without a seek or another pose evaluation.

@@ -1,0 +1,31 @@
+wait 1400
+menu "animation"
+wait 850
+capture-window "animation.play" overview
+click "animation.joints"
+wait 700
+capture-window "animation.play" joints
+click "rig.expand"
+click "rig.search"
+text "leftHand"
+key 13
+wait 600
+capture-window "animation.play" search
+click "rig.view.1"
+wait 350
+capture-window "animation.play" bones
+click "rig.view.0"
+click "rig.tab.1"
+wait 400
+capture-window "animation.play" ik
+click "chain.0"
+click "chain.enable.0"
+click "chain.enable.0"
+capture-window "animation.play" chain
+click "rig.tab.2"
+capture-window "animation.play" avatar
+click "animation.overview"
+click "animation.actor.2"
+wait 300
+capture-window "animation.play" right
+close-panel "animation.play"

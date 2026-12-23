@@ -127,6 +127,9 @@ struct EditorModelPreviewSnapshot {
     std::shared_ptr<const std::vector<EditorModelTextureArtifact>> imageArtifacts{};
     std::shared_ptr<const std::vector<EditorModelNodePreview>> nodes{};
     std::shared_ptr<const animation::Skeleton> animationSkeleton{};
+    // Semantic slot and topologically sorted bone index (never a raw glTF node id).
+    std::vector<std::pair<std::string, animation::BoneIndex>> humanoidBones;
+    bool skeletonOnly{};
     // One entry per flattened vertex. InvalidBone means that the source
     // geometry is not attached to a previewable glTF node.
     std::shared_ptr<const std::vector<animation::BoneIndex>> vertexBones{};

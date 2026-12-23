@@ -107,9 +107,8 @@ Vec3 bend_direction(Vec3 axis, Vec3 pole, Vec3 current) noexcept {
 
 // Independent cosines retain precision for limbs of very different lengths.
 Vec3 segment_direction(Vec3 axis, Vec3 bend, double side, double opposite, double reach) noexcept {
-    const double cosine = std::clamp((reach * reach + (side - opposite) * (side + opposite)) /
-                                         (2.0 * reach * side),
-                                     -1.0, 1.0);
+    const double cosine = std::clamp(
+        (reach * reach + (side - opposite) * (side + opposite)) / (2.0 * reach * side), -1.0, 1.0);
     return axis * static_cast<float>(cosine) +
            bend * static_cast<float>(std::sqrt(1.0 - cosine * cosine));
 }
@@ -195,8 +194,8 @@ bool RetargetMap::apply(const Pose &source, const Skeleton &target, Pose &output
                 if (!finite_vector(value.position))
                     return false;
             }
-            value.rotation = math::Normalize(binding.parentFrame * input.rotation *
-                                             binding.postRotation);
+            value.rotation =
+                math::Normalize(binding.parentFrame * input.rotation * binding.postRotation);
         }
         output.local[i] = value;
     }
@@ -236,8 +235,8 @@ bool solve_two_bone_ik(const Skeleton &skeleton, Pose &pose, BoneIndex root, Bon
     const Quat rootRotation = math::Normalize(upper.rotation);
     const Quat midRotation = math::Normalize(lower.rotation);
     const Vec3 current = math::Rotate(rootRotation, first * (1.0f / a));
-    const double reach =
-        std::clamp<double>(distance, std::abs(static_cast<double>(a) - b), static_cast<double>(a) + b);
+    const double reach = std::clamp<double>(distance, std::abs(static_cast<double>(a) - b),
+                                            static_cast<double>(a) + b);
     Vec3 upperDirection, lowerDirection;
     if (reach == 0) {
         // Equal segments can fold back to the origin with any elbow direction.
@@ -280,6 +279,101 @@ bool aim_at(const Skeleton &skeleton, Pose &pose, BoneIndex bone, Vec3 localAxis
     const Quat delta = swing(math::Rotate(rotation, axis), direction);
     joint.rotation = math::Slerp(rotation, delta * rotation, weight);
     detail::build_models(skeleton, pose);
+    return true;
+}
+bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, Vec3 goal,
+                    math::ConstArrayView<JointLimit> limits, IkResult &result, unsigned iterations,
+                    float tolerance) noexcept {
+    if (!s.valid() || !p.compatible(s) || tip >= s.bone_count() || root >= tip ||
+        !finite_vector(goal) || !iterations || iterations > 128 || !math::IsFinite(tolerance) ||
+        tolerance <= 0 || limits.size() > 128 || (limits.size() && !limits.data()))
+        return false;
+    for (size_t i = 0; i < limits.size(); ++i) {
+        const auto &l = limits[i];
+        if (l.bone >= s.bone_count() || !finite_vector(l.minimum) || !finite_vector(l.maximum))
+            return false;
+        for (int j = 0; j < 3; ++j)
+            if (l.minimum[j] > l.maximum[j])
+                return false;
+    }
+    unsigned depth = 0;
+    float length = 0;
+    for (auto i = tip; i != root; i = s.parents[i]) {
+        auto parent = s.parents[i];
+        if (parent == InvalidBone || ++depth > 128)
+            return false;
+        length += math::Length(origin(p.model[i]) - origin(p.model[parent]));
+        math::Mat4 inv;
+        if (!parent_inverse(p, s.parents[parent], inv) ||
+            !valid_joint_rotation(p.local[parent].rotation))
+            return false;
+    }
+    if (!usable_length(length))
+        return false;
+    auto constrain = [&](BoneIndex i, Quat q) {
+        for (size_t k = 0; k < limits.size(); ++k)
+            if (limits[k].bone == i) {
+                auto bind = math::Normalize(rest(s, i).rotation);
+                auto v = math::ToEulerXYZ(math::Conjugate(bind) * q);
+                for (int j = 0; j < 3; ++j)
+                    v[j] = std::clamp(v[j], limits[k].minimum[j], limits[k].maximum[j]);
+                q = bind * math::FromEulerXYZ(v);
+            }
+        return q;
+    };
+    // An initially satisfied goal can still violate a newly enabled joint limit.
+    if (limits.size()) {
+        for (auto i = s.parents[tip];; i = s.parents[i]) {
+            p.local[i].rotation = constrain(i, p.local[i].rotation);
+            if (i == root)
+                break;
+        }
+        detail::build_models(s, p);
+    }
+    auto error = [&] { return math::Length(origin(p.model[tip]) - goal); };
+    result = {error(), 0, false};
+    if (!math::IsFinite(result.error))
+        return false;
+    while (result.iterations < iterations && result.error > length * tolerance) {
+        ++result.iterations;
+        auto before = result.error;
+        Quat previous[128];
+        unsigned saved = 0;
+        for (auto i = s.parents[tip];; i = s.parents[i]) {
+            previous[saved++] = p.local[i].rotation;
+            math::Mat4 inv;
+            if (!parent_inverse(p, s.parents[i], inv))
+                return false;
+            const auto center = origin(p.model[i]);
+            const auto from = math::TransformVector(inv, origin(p.model[tip]) - center);
+            const auto to = math::TransformVector(inv, goal - center);
+            if (usable_length(math::Length(from)) && usable_length(math::Length(to))) {
+                auto q = math::Normalize(swing(unit_or(from, {}), unit_or(to, {})) *
+                                         p.local[i].rotation);
+                p.local[i].rotation = constrain(i, q);
+                detail::build_models(s, p);
+            }
+            if (i == root)
+                break;
+        }
+        result.error = error();
+        if (!math::IsFinite(result.error))
+            return false;
+        if (result.error > before) {
+            unsigned k = 0;
+            for (auto i = s.parents[tip];; i = s.parents[i]) {
+                p.local[i].rotation = previous[k++];
+                if (i == root)
+                    break;
+            }
+            detail::build_models(s, p);
+            result.error = before;
+            break;
+        }
+        if (before - result.error <= length * math::Epsilon)
+            break;
+    }
+    result.reached = result.error <= length * tolerance;
     return true;
 }
 } // namespace shinkou::animation

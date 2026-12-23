@@ -44,3 +44,15 @@
 [游戏界面](EditorGameUI.txt) 验证颜色预设与撤销、文本、进度条和 ImGui 调试面板，使用开启 ImGui 的构建。比较 `expanded.bmp` 和 `clean.bmp`，检查调试面板只出现在游戏标签。
 
 [舞台](EditorStage.txt) 还需要启用 MMD，并准备[原始素材](../../docs/examples/MmdLive.md#在编辑器中打开)。可指定 `-StageAssets` 和 `-SoloMotion`。步骤会修改主光和角色位置，保存后切换场景并重读校验。检查 `trio.bmp`、`solo.bmp`、`hud.bmp` 及动画窗口 `moving.bmp`、`soloNext.bmp`。测试生成的场景副本仅位于本次临时项目中。
+
+
+### 关节和动作复用回归
+
+使用本地可授权素材，不把模型与动作提交到仓库。Avatar 场景需要一份人形 FBX 动作和一个有左手、左右四肢完整的 VRM。Joints 场景复用三人舞示例路径。
+
+```powershell
+./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario avatar -MotionFbx D:/Assets/Action.fbx -AvatarVrm D:/Assets/Actor.vrm
+./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario joints
+```
+
+检查 `mapped`、`bones`、`moved`、`solve`、`loaded` 截图，确认转换结果、手部选择、关键帧时间、末端误差和副本路径。`joints` 还验证舞台总览、关节搜索、原生 IK 开关与演员切换。

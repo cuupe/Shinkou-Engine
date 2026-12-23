@@ -81,7 +81,9 @@ void EditorView::draw_tools(Seconds dt) {
         }
         if (host.minimized)
             continue;
-        const auto factor = host.handle ? host.effective_scale(e.layout_.uiScale) : scale;
+        auto factor = host.handle ? host.effective_scale(e.layout_.uiScale) : scale;
+        if (i == 2 && host.handle)
+            factor = std::max(.25f, std::min({factor, host.width / 856.f, host.height / 602.f}));
         const float w = host.handle ? host.width / factor : 900.f;
         const float h = host.handle ? host.height / factor : 600.f;
         if (w <= 0 || h <= 0)
@@ -130,6 +132,10 @@ void EditorView::timeline_pointer() {
     if (pressed == "profiler.timeline" && profiler && profiler->count)
         profiler->select_displayed(x);
     if (pressed == "animation.timeline") {
+        if (rigView && rigView->active) {
+            rig_pointer();
+            return;
+        }
         if (e.scenePreview_ && e.scenePreview_->active()) {
             auto &p = *e.scenePreview_;
             p.play(false);

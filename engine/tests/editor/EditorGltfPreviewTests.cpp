@@ -389,15 +389,17 @@ void check_skin_and_morph(const std::filesystem::path &root,
     assert(!load().snapshot);
 }
 
-std::vector<std::uint8_t> triangle_glb() {
-    auto json = triangle_json();
-    const auto uri = json.find(",\"uri\":\"triangle.bin\"");
+std::vector<std::uint8_t> triangle_glb(std::string json = triangle_json(), bool motion = false) {
+    const std::string file = motion ? ",\"uri\":\"animated.bin\"" : ",\"uri\":\"triangle.bin\"";
+    const auto uri = json.find(file);
     assert(uri != std::string::npos);
-    json.erase(uri, std::string(",\"uri\":\"triangle.bin\"").size());
+    json.erase(uri, file.size());
     std::vector<std::uint8_t> jsonChunk(json.begin(), json.end());
-    while (jsonChunk.size() % 4u != 0u) jsonChunk.push_back(' ');
-    auto binary = triangle_binary();
-    while (binary.size() % 4u != 0u) binary.push_back(0);
+    while (jsonChunk.size() % 4u != 0u)
+        jsonChunk.push_back(' ');
+    auto binary = motion ? animated_triangle_binary() : triangle_binary();
+    while (binary.size() % 4u != 0u)
+        binary.push_back(0);
     std::vector<std::uint8_t> output;
     const auto total = 12u + 8u + static_cast<std::uint32_t>(jsonChunk.size()) +
         8u + static_cast<std::uint32_t>(binary.size());
@@ -540,6 +542,32 @@ int main() {
     const auto glb = shinkou::editor::load_editor_model_preview(files, "assets/triangle.glb", 5, 11);
     assert(glb.snapshot && glb.snapshot->valid());
     assert(glb.snapshot->sourceFormat == "glb" && glb.snapshot->vertexCount == 3 && glb.snapshot->triangleCount == 1);
+    auto motion = animated_triangle_json();
+    const auto start = motion.find(R"("nodes":[)");
+    const auto stop = motion.find(R"("animations":)");
+    motion.replace(
+        start, stop - start,
+        R"("nodes":[{"name":"Base","children":[1]},{"name":"Child","translation":[0,1,0]}],)");
+    motion.erase(motion.rfind(R"("meshes":)"));
+    auto loadMotion = [&](std::string extension, const char *path) {
+        auto source = triangle_glb(motion + R"("extensions":{)" + extension + "}}", true);
+        return shinkou::editor::load_editor_gltf_preview_bytes(files, path, source, 52, 112);
+    };
+    auto vrma =
+        loadMotion(R"("VRMC_vrm_animation":{"humanoid":{"humanBones":{"hips":{"node":0}}}})",
+                   "assets/walk.vrma");
+    assert(vrma.snapshot && vrma.snapshot->valid() && vrma.snapshot->skeletonOnly &&
+           vrma.snapshot->humanoidBones.size() == 1 &&
+           vrma.snapshot->humanoidBones.front().first == "hips" &&
+           vrma.snapshot->humanoidBones.front().second == 0 && vrma.snapshot->animationCount == 1);
+    auto old =
+        loadMotion(R"("VRM":{"humanoid":{"humanBones":[{"bone":"leftThumbProximal","node":1}]}})",
+                   "assets/legacy.vrm");
+    assert(old.snapshot && old.snapshot->humanoidBones.size() == 1 &&
+           old.snapshot->humanoidBones.front().first == "leftThumbMetacarpal");
+    auto invalid = loadMotion(R"("VRMC_vrm":{"humanoid":{"humanBones":{"hips":{"node":7}}}})",
+                              "assets/bad.vrm");
+    assert(!invalid.snapshot);
     const auto glbSource = triangle_glb();
     const auto glbFromAssetSystemBytes = shinkou::editor::load_editor_gltf_preview_bytes(
         files, "assets/triangle.glb", glbSource, 51, 111);
