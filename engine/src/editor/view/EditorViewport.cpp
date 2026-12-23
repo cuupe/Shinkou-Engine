@@ -22,11 +22,15 @@ void EditorView::viewport_panel(Box r, bool game, render::Renderer &renderer, Wo
                                      label("Snap", "吸附"),
                                      label("Grid", "网格")};
         for (int i = 0; i < 7; ++i) {
-            const float width = language.is_chinese() ? 47 : 53;
+            if (i == 4) {
+                canvas.rect({x + 4, r.y + 8, 1 / scale, 16}, c.line);
+                x += 12;
+            }
+            const float width = (language.is_chinese() ? 45 : 55) + (i >= 5 ? 5 : 0);
             if (x + width > r.right() - 4)
                 break;
             const bool checked = i < 4    ? int(e.viewportController_.tool()) == i - 1
-                                 : i == 4 ? e.preferences_.gizmo.localSpace
+                                 : i == 4 ? false
                                  : i == 5 ? e.preferences_.gizmo.snapping
                                           : e.preferences_.viewport.gridVisible;
             const auto id = i == 0   ? "viewport.select-tool"
@@ -49,6 +53,7 @@ void EditorView::viewport_panel(Box r, bool game, render::Renderer &renderer, Wo
                            it == modes.end() || ++it == modes.end() ? modes.front() : *it;
                        e.apply_render_view_mode(w, e.renderViewMode_);
                    });
+        canvas.rect({r.x, r.y + 32 - 1 / scale, r.width, 1 / scale}, c.line);
         r.y += 32;
         r.height -= 32;
     }

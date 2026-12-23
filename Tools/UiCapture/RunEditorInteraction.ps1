@@ -2,7 +2,7 @@ param(
     [string]$BuildDirectory = 'out/build/mingw-debug',
     [string]$OutputDirectory = ('out/qa/editor-' + (Get-Date -Format 'yyyyMMdd-HHmmss')),
     [ValidateSet('dark','light','high-contrast')][string]$Theme = 'dark',
-    [ValidateSet('interaction','workload')][string]$Scenario = 'interaction',
+    [ValidateSet('interaction','workload','animation')][string]$Scenario = 'interaction',
     [ValidateSet(100,125)][int]$ScalePercent = 100,
     [ValidateRange(50,500)][int]$MonitorPercent = 100
 )
@@ -28,6 +28,39 @@ if ($Scenario -eq 'workload') {
     $scriptPath = Join-Path $output 'workload.txt'
     $steps = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'EditorWorkload.txt') -Encoding utf8
     ($steps + "resize $size" + 'wait 250') | Set-Content -LiteralPath $scriptPath -Encoding utf8
+} elseif ($Scenario -eq 'animation') {
+    # A triangle, three indices plus padding, three key times, and three unit quaternions.
+    $writer = [IO.BinaryWriter]::new([IO.File]::Create((Join-Path $project 'assets/clip.bin')))
+    try {
+        foreach ($n in @(-1,-1,0, 1,-1,0, 0,1,0)) { $writer.Write([single]$n) }
+        foreach ($i in @(0,1,2,0)) { $writer.Write([uint16]$i) }
+        foreach ($n in @(0,1,2, 0,0,0,1, 0,0,0.70710678,0.70710678, 0,0,1,0)) { $writer.Write([single]$n) }
+    } finally { $writer.Dispose() }
+    $model = @"
+{
+  "asset": {"version":"2.0"},
+  "buffers": [{"byteLength":104,"uri":"clip.bin"}],
+  "bufferViews": [
+    {"buffer":0,"byteOffset":0,"byteLength":36},
+    {"buffer":0,"byteOffset":36,"byteLength":6},
+    {"buffer":0,"byteOffset":44,"byteLength":12},
+    {"buffer":0,"byteOffset":56,"byteLength":48}
+  ],
+  "accessors": [
+    {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+    {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},
+    {"bufferView":2,"componentType":5126,"count":3,"type":"SCALAR","min":[0],"max":[2]},
+    {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}
+  ],
+  "meshes": [{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+  "nodes": [{"name":"Rotor","mesh":0}],
+  "animations": [{"name":"Spin","samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"rotation"}}]}],
+  "scenes": [{"nodes":[0]}],
+  "scene": 0
+}
+"@
+    [IO.File]::WriteAllText((Join-Path $project 'assets/Animated.gltf'), $model)
+    $scriptPath = Join-Path $PSScriptRoot 'EditorAnimation.txt'
 } else {
     [IO.File]::WriteAllText((Join-Path $project 'assets/hello.txt'),'Editor asset preview works.')
     # High contrast uses a fixed palette and deliberately has no accent editor.

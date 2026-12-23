@@ -177,6 +177,8 @@ bool EditorLayer::initialize(bool enablePresentation) {
     load_style_file();
     sync_style_to_layout();
     load_workspace_file();
+    set_panel_visible("settings", false);
+    set_panel_visible("profiler", false);
     if (!themeRegistry_.find(layout_.theme))
         layout_.theme = std::string(kDarkTheme);
     themeRegistry_.switch_theme(layout_.theme);
@@ -302,6 +304,8 @@ void EditorLayer::handle_native_menu_command(std::uint32_t command, World &world
             out << "camera " << property_text(viewportController_.pose().position) << ' '
                 << property_text(viewportController_.pose().rotation) << ' '
                 << viewportController_.camera().orthographicSize << '\n';
+            if (view_)
+                view_->write_tool_regions(out);
             for (const auto &pair : ui_interaction_regions())
                 out << "region " << std::quoted(pair.first) << ' ' << pair.second.x << ' '
                     << pair.second.y << ' ' << pair.second.width << ' ' << pair.second.height
@@ -482,6 +486,7 @@ void EditorLayer::register_builtin_panels() {
     add("assets", "Asset Browser", true);
     add("console", "Console", true);
     add("profiler", "Profiler", false);
+    add("animation", "Animation", false);
     add("render-graph", "Render Graph", false);
     add("settings", "Editor Settings", false);
     add("media", "Media Preview", false);
@@ -503,9 +508,7 @@ void EditorLayer::build_default_workspace() {
         0);
     auto center = DockNode::split(leaf("viewport", "Viewport", true, {320.0f, 220.0f}),
                                   std::move(bottom), DockSplitOrientation::Vertical, 0.64f);
-    auto right = DockNode::split(leaf("inspector", "Inspector", true, {240.0f, 220.0f}),
-                                 leaf("profiler", "Profiler", false, {240.0f, 120.0f}),
-                                 DockSplitOrientation::Vertical, 0.72f);
+    auto right = leaf("inspector", "Inspector", true, {240.0f, 220.0f});
     auto middle = DockNode::split(std::move(center), std::move(right),
                                   DockSplitOrientation::Horizontal, 0.76f);
     dockWorkspace_.set_root(DockNode::split(leaf("hierarchy", "Hierarchy", true, {220.0f, 220.0f}),
@@ -516,13 +519,12 @@ void EditorLayer::build_default_workspace() {
     dockWorkspace_.add_tab(
         "console", DockPanel{"render-graph", "Render Graph", false, true, {240.0f, 120.0f}}, false);
     dockWorkspace_.add_tab(
-        "console", DockPanel{"settings", "Editor Settings", false, true, {240.0f, 160.0f}}, false);
-    dockWorkspace_.add_tab(
         "viewport", DockPanel{"media", "Media Preview", false, true, {280.0f, 180.0f}}, false);
     const auto isBuiltin = [](std::string_view id) {
         return id == "hierarchy" || id == "inspector" || id == "viewport" || id == "game" ||
                id == "assets" || id == "console" || id == "profiler" || id == "render-graph" ||
-               id == "settings" || id == "media" || id == "build" || id == "recovery";
+               id == "settings" || id == "animation" || id == "media" || id == "build" ||
+               id == "recovery";
     };
     for (const auto &panel : panels_) {
         if (!isBuiltin(panel.id))
@@ -536,7 +538,7 @@ void EditorLayer::build_default_workspace() {
 
 void EditorLayer::sync_workspace_visibility() noexcept {
     for (const auto &[id, visible] : panelVisibility_)
-        dockWorkspace_.set_panel_visibility(id, visible);
+        dockWorkspace_.set_panel_visibility(id, visible && !EditorView::is_tool(id));
 }
 
 void EditorLayer::sync_page_visibility() noexcept {
@@ -615,8 +617,11 @@ bool EditorLayer::set_panel_visible(std::string_view id, bool visible) {
         layout_.showBuild = visible;
     else if (id == "recovery")
         layout_.showRecovery = visible;
-    dockWorkspace_.set_panel_visibility(id, visible);
-    if (visible)
+    // A saved pre-window workspace may still contain legacy tabs or leaves.
+    dockWorkspace_.set_panel_visibility(id, visible && !EditorView::is_tool(id));
+    if (visible && view_ && EditorView::is_tool(id))
+        view_->activate_tool(id);
+    if (visible && !EditorView::is_tool(id))
         dockWorkspace_.activate_tab(id);
     sync_page_visibility();
     return true;
@@ -1465,6 +1470,10 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         break;
     case EditorCommand::TogglePage: {
         const auto page = target == "project" ? std::string_view{"assets"} : target;
+        if (EditorView::is_tool(page)) {
+            set_panel_visible(page, true);
+            break;
+        }
         bool visible = page == "scene"          ? layout_.showViewport
                        : page == "game"         ? layout_.showGame
                        : page == "hierarchy"    ? layout_.showHierarchy
@@ -1567,7 +1576,6 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
     }
     case EditorCommand::ProjectSettings:
         set_panel_visible("settings", true);
-        dockWorkspace_.activate_tab("settings");
         break;
     case EditorCommand::RefreshAssets:
         reset_asset_manifest("AssetSystem manifest refresh requested");
@@ -5522,9 +5530,6 @@ void EditorLayer::draw(render::Renderer &renderer, World &world, Seconds dt, Fra
     assetBrowser_.refresh(projectFiles_, projectFilesRevision_);
     uiModel_.set_asset_preview(assetPreviewState_);
     layout_.selectedObject = uiModel_.selected_object();
-    frameTimes_.push_back(std::max(dt, 0.0f) * 1000.0f);
-    if (frameTimes_.size() > 120)
-        frameTimes_.erase(frameTimes_.begin());
     if (view_) {
         view_->draw(renderer, world, dt, frame);
     }

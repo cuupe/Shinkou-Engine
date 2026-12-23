@@ -7,7 +7,7 @@
 1. Win32 原生菜单发送命令。窗口输入适配器收集鼠标、按键、Unicode 和失焦事件。没有 HWND 时，测试通过 InputSystem 注入同类事件。
 2. EditorLayer 在本帧更新前处理上一帧可见控件的命中、属性事务和相机操作。数据库、文档、撤销、异步预览、构建进程与文件操作归控制器所有。
 3. EditorUiModel 同步层级及反射字段。EditorView 根据 DockWorkspace 生成逻辑像素布局和 UiRenderList。Scene 与 Game 使用独立的 EditorWorldViewport。
-4. EditorSurface 把面板与场景纹理送入同一张渲染图。提交完成后，性能与渲染图面板读取已完成帧的计时，避免读取刚重置的图。
+4. EditorSurface 把面板与场景纹理送入同一张渲染图。提交完成后，性能分析器与渲染图面板读取已完成帧的计时，避免读取刚重置的图。
 
 ## 代码入口
 
@@ -17,11 +17,21 @@
 | 工作区、菜单、主题与公共控件 | [EditorView.cpp](../../engine/src/editor/view/EditorView.cpp) |
 | 原生事件队列 | [EditorWindowInput.cpp](../../engine/src/editor/view/EditorWindowInput.cpp) |
 | 焦点、文本编辑、手势与快捷键 | [EditorViewInput.cpp](../../engine/src/editor/view/EditorViewInput.cpp) |
-| 层级、检查器、资源、媒体、调试与设置 | [EditorPanels.cpp](../../engine/src/editor/view/EditorPanels.cpp) |
+| 层级、检查器、资源、媒体和渲染图 | [EditorPanels.cpp](../../engine/src/editor/view/EditorPanels.cpp) |
 | 世界视口、拾取和变换 | [EditorViewport.cpp](../../engine/src/editor/view/EditorViewport.cpp) |
 | 绘制列表栅格化、缓存与 GPU 合成 | [EditorSurface.cpp](../../engine/src/editor/view/EditorSurface.cpp) |
 
 `EditorLayer::initialize(false)` 可单独初始化控制器。`initialize(true)` 使用相同控制器并创建编辑器界面。无窗口测试可以检查实际逻辑布局。Null 后端不输出 GPU 图像。
+
+## 独立工具窗口
+
+[EditorTools.cpp](../../engine/src/editor/view/EditorTools.cpp) 管理工具的创建与释放。[EditorToolWindow.cpp](../../engine/src/editor/view/EditorToolWindow.cpp) 管理各自的 Win32 窗口、客户区尺寸与 DPI。三个窗口共用编辑器控制器，各自持有输入、布局、滚动、焦点和绘制缓存。主窗口保留场景与游戏的 GPU 合成路径。工具窗口复用 Direct2D 和 WIC 位图，变化时重绘，无需额外的场景交换链。
+
+| 工具 | 入口 |
+| --- | --- |
+| 分类、搜索与偏好保存 | [EditorSettingsWindow.cpp](../../engine/src/editor/view/EditorSettingsWindow.cpp) |
+| 历史记录、通道与 CPU 阶段 | [EditorProfiler.cpp](../../engine/src/editor/view/EditorProfiler.cpp) |
+| 模型片段与区间预览 | [EditorAnimation.cpp](../../engine/src/editor/view/EditorAnimation.cpp) |
 
 ## 自定义面板
 

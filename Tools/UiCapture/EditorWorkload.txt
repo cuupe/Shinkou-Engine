@@ -1,11 +1,11 @@
 wait 600
 hover "toolbar.play"
-hover "toolbar.undo"
-hover "toolbar.pause"
+hover "tab:viewport"
+hover "commands"
 hover "toolbar.save"
 hover "tab:game"
-hover "toolbar.step"
-hover "toolbar.settings"
+hover "viewport.grid"
+hover "viewport.camera"
 hover "command:create-empty"
 hover "field:name"
 axis-drag "transform:position:X" 52 0
@@ -63,10 +63,10 @@ wheel 1
 wait 60
 wheel 1
 wait 60
-click "toolbar.profiler"
+key 119
 wait 600
-capture profiler
-click "toolbar.profiler"
+capture-window "profiler.hold" profiler
+close-panel "profiler.hold"
 resize 1320x790
 wait 250
 capture finish

@@ -1,0 +1,16 @@
+wait 900
+click "asset:assets/Animated.gltf"
+wait 700
+capture model
+menu "animation"
+wait 500
+detached "animation.timeline"
+click-at "animation.timeline" 0.2 0.5
+click "animation.in"
+click-at "animation.timeline" 0.8 0.5
+click "animation.out"
+click "animation.play"
+wait 350
+capture-window "animation.timeline" animation
+close-panel "animation.play"
+capture workspace

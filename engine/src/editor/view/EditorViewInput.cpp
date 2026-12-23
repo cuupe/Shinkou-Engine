@@ -235,6 +235,30 @@ void EditorView::key(EditorKey k, World &world) {
     }
     if (showCommands)
         return;
+    if (!toolId.empty()) {
+        if (keys.modifiers == ControlModifier && k == EditorKey::Digit0)
+            change_scale(1);
+        if (toolId == "settings" && k == EditorKey::S && keys.modifiers == ControlModifier) {
+            for (const auto &item : controls)
+                if (item.id == "settings.save" && item.click) {
+                    item.click(world);
+                    break;
+                }
+        }
+        if (toolId == "animation" && k == EditorKey::Space)
+            for (const auto &item : controls)
+                if (item.id == "animation.play" && item.click) {
+                    item.click(world);
+                    break;
+                }
+        if (toolId == "profiler" && profiler) {
+            if (k == EditorKey::Space)
+                profiler->toggle();
+            if (k == EditorKey::Left || k == EditorKey::Right)
+                profiler->move(k == EditorKey::Left ? -1 : 1);
+        }
+        return;
+    }
     if (focus.rfind("asset:", 0) == 0) {
         if (k == EditorKey::F2) {
             renamePath = e.assetBrowser_.selection;
@@ -384,6 +408,10 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         start = mouse;
         dragged = false;
         pressed = focus = id;
+        if (!toolId.empty()) {
+            timeline_pointer();
+            return;
+        }
         if (!showCommands && e.layout_.allowDocking) {
             if (auto bar = e.dockWorkspace_.hit_test_splitter(area, {mouse.x, mouse.y}, options)) {
                 splitter = bar->path;
@@ -411,6 +439,13 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
                 s.offset =
                     std::clamp((mouse.y - s.rect.y - thumbGrip) / distance, 0.f, 1.f) * s.limit;
             ui::ui_performance().workload(ui::UiWorkload::Scroll);
+            return;
+        }
+        if (!toolId.empty()) {
+            if (pressed == "preview.model")
+                e.navigate_model_preview(ViewportNavigation::Orbit,
+                                         {mouse.x - previous.x, mouse.y - previous.y});
+            timeline_pointer();
             return;
         }
         float dx = mouse.x - start.x, dy = mouse.y - start.y;
@@ -466,9 +501,20 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
     }
 }
 void EditorView::process_input(const input::InputSystem &input, World &world) {
-    ui::UiTimer timer(ui::UiStage::Input);
     using Type = input::InputEventType;
-    const auto nextScale = e.ui_dpi_scale();
+    if (toolId.empty()) {
+        for (auto &tool : toolViews) {
+            if (!tool || !e.panel_visible(tool->toolId) || tool->toolWindow.closing)
+                continue;
+            tool->process_input(input, world);
+            // The headless adapter has only one event source. Route it once.
+            if (!e.nativeWindow_)
+                return;
+        }
+    }
+    ui::UiTimer timer(ui::UiStage::Input);
+    const auto nextScale =
+        toolWindow.handle ? toolWindow.effective_scale(e.layout_.uiScale) : e.ui_dpi_scale();
     if (lastDpi && lastDpi != nextScale) {
         // A gesture started in the old coordinate system. Never commit the
         // monitor transition as a property edit or splitter movement.
@@ -485,6 +531,7 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
     }
     scale = nextScale;
     for (const auto &ev : windowInput.poll(input)) {
+        toolWindow.dirty = true;
         ui::ui_performance().workload(ev.type == Type::MouseMove ? ui::UiWorkload::Hover
                                                                  : ui::UiWorkload::Input);
         switch (ev.type) {
@@ -520,6 +567,8 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
             break;
         }
         case Type::FocusLost:
+            if (!toolId.empty())
+                finish(false);
             bindingCapture.clear();
             bindingError.clear();
             if (activeScrub) {

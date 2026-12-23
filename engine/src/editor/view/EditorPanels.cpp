@@ -1,3 +1,4 @@
+#include "EditorFormat.h"
 #include "EditorView.h"
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/editor/EditorTextPreview.h"
@@ -6,33 +7,25 @@
 #include <cmath>
 #include <cstdio>
 namespace shinkou::editor {
-namespace {
-std::string number(double n) {
-    char buf[40];
-    std::snprintf(buf, sizeof buf, "%.5g", n);
-    return buf;
-}
-bool parse(std::string_view s, float &value) {
-    auto result = std::from_chars(s.data(), s.data() + s.size(), value);
-    return result.ec == std::errc{} && result.ptr == s.data() + s.size() && std::isfinite(value);
-}
-} // namespace
+using detail::number;
+using detail::parse;
 void EditorView::tree(Box r) {
     auto &m = e.uiModel_;
     hierarchy.refresh(m.object_roots(), m.hierarchy_revision(), !m.object_filter().empty());
     auto &rows = hierarchy.rows();
     stats.hierarchyRows = rows.size();
     stats.hierarchyRebuilds = hierarchy.rebuilds();
+    const float createWidth = r.width > 184 ? 62 : 30;
     field(
-        {r.x + 8, r.y + 7, r.width - 49, row}, "hierarchy.filter", m.object_filter(),
+        {r.x + 8, r.y + 7, r.width - createWidth - 19, row}, "hierarchy.filter", m.object_filter(),
         [this](std::string v) {
             e.uiModel_.set_object_filter(std::move(v));
             scroll["hierarchy"].offset = 0;
             return true;
         },
         true, label("Search objects", "搜索场景对象"));
-    command({r.right() - 37, r.y + 7, 30, row}, "command:create-empty", "+",
-            EditorCommand::CreateEmpty);
+    command({r.right() - createWidth - 7, r.y + 7, createWidth, row}, "command:create-empty",
+            createWidth > 32 ? label("+ New", "+ 新建") : "+", EditorCommand::CreateEmpty);
     r.y += row + 14;
     r.height -= row + 14;
     if (r.height <= 0)
@@ -103,7 +96,7 @@ void EditorView::assets(Box r) {
         },
         true, label("Search assets", "筛选资源"));
     x += filterWidth + 6;
-    action(38, "assets.up", "..",
+    action(50, "assets.up", label("Up", "上级"),
            [this, path](World &) { e.set_asset_directory(path.parent_path()); });
     action(
         48, "assets.tree", label("Tree", "树形"),
@@ -190,9 +183,26 @@ void EditorView::assets(Box r) {
         if (icons)
             text({b.x + 4, b.y + 44, b.width - 8, 26}, file.relativePath.filename().u8string(),
                  c.fg, ui::TextAlign::Center);
-        else
-            text({left + 22, b.y, b.right() - left - 26, row},
-                 file.relativePath.filename().u8string(), c.fg);
+        else {
+            float right = b.right() - 9;
+            if (b.width > 405 && !file.directory) {
+                auto type = file.relativePath.extension().u8string();
+                if (!type.empty())
+                    type.erase(0, 1);
+                for (auto &ch : type)
+                    if (ch >= 'a' && ch <= 'z')
+                        ch = char(ch - 'a' + 'A');
+                const auto size = file.size < 1024 ? std::to_string(file.size) + " B"
+                                  : file.size < 1024 * 1024
+                                      ? number(std::ceil(file.size / 1024.)) + " KiB"
+                                      : number(file.size / 1048576.) + " MiB";
+                text({right - 87, b.y, 87, row}, size, c.dim, ui::TextAlign::End, font - 1);
+                text({right - 164, b.y, 74, row}, type, c.dim, ui::TextAlign::Start, font - 1);
+                right -= 172;
+            }
+            text({left + 22, b.y, right - left - 22, row}, file.relativePath.filename().u8string(),
+                 c.fg);
+        }
         control(b, "asset:" + rel, [this, rel, dir = file.directory](World &) {
             if (dir) {
                 if (e.asset_view() == EditorAssetView::Tree)
@@ -242,8 +252,15 @@ void EditorView::inspector(Box r) {
         if (group != f.componentId) {
             group = f.componentId;
             canvas.rect({r.x, y, r.width, row}, c.raised);
-            text({left, y, width, row},
-                 (collapsed.count(group) ? "+   " : "−   ") + tr(f.componentName), c.fg);
+            const float cy = y + row * .5f;
+            if (collapsed.count(group)) {
+                canvas.line({left + 2, cy - 4}, {left + 6, cy}, c.dim, 1.4f);
+                canvas.line({left + 6, cy}, {left + 2, cy + 4}, c.dim, 1.4f);
+            } else {
+                canvas.line({left, cy - 2}, {left + 4, cy + 2}, c.dim, 1.4f);
+                canvas.line({left + 4, cy + 2}, {left + 8, cy - 2}, c.dim, 1.4f);
+            }
+            text({left + 18, y, width - 18, row}, tr(f.componentName), c.fg);
             control({left, y, width, row}, "component:" + std::to_string(group),
                     [this, group](World &) {
                         if (!collapsed.erase(group))
@@ -262,9 +279,9 @@ void EditorView::inspector(Box r) {
                 text(value, f.value, c.fg);
             else if (f.boolean) {
                 bool checked = f.value == "true" || f.value == "1";
-                value.width = std::min(value.width, 58.f);
-                button(
-                    value, id, checked ? label("On", "开启") : label("Off", "关闭"),
+                value.width = std::min(value.width, 32.f);
+                checkbox(
+                    value, id, {},
                     [this, fieldId = f.id, checked](World &) {
                         e.edit_inspector_value(fieldId, !checked);
                     },
@@ -405,7 +422,9 @@ void EditorView::commands(float w, float h) {
     auto needle = lower(query);
     std::vector<const EditorActionDefinition *> matches;
     for (const auto &a : e.actionRegistry_.actions()) {
-        if (a.held || a.id == "editor.commands")
+        if (a.held || a.id == "editor.commands" ||
+            (a.command == EditorCommand::Step && !e.uiModel_.paused()) ||
+            (a.command == EditorCommand::Pause && !e.uiModel_.playing()))
             continue;
         if (needle.empty() || lower(a.label + a.id + tr(a.label)).find(needle) != std::string::npos)
             matches.push_back(&a);
@@ -585,8 +604,10 @@ void EditorView::preview(Box r) {
         y += size + 5;
         button({x, y, w / 2, row}, "model.reset", label("Reset", "重置"),
                [this](World &) { e.reset_model_preview(); });
-        button({x + w / 2, y, w / 2, row}, "model.play", label("Animation", "动画"),
-               [this](World &) { e.toggle_model_animation(); });
+        button(
+            {x + w / 2, y, w / 2, row}, "model.animation", label("Animation…", "动画…"),
+            [this](World &) { e.set_panel_visible("animation", true); }, false,
+            e.modelPreviewSnapshot_ && e.modelPreviewSnapshot_->animationCount > 0);
         y += row + 4;
         button({x, y, w / 2, row}, "model.material", label("Material", "材质"),
                [this](World &) { e.select_model_material(1); });
@@ -621,97 +642,8 @@ void EditorView::preview(Box r) {
     } else
         text(b, a.assetSystemStatus, c.dim, ui::TextAlign::Center);
 }
-void EditorView::shortcuts(Box r) {
-    const float stride = row + 4;
-    const auto &bindings = e.preferences_.bindings;
-    const float x = r.x + 9, w = r.width - 18;
-    const auto offset = scrolling("shortcuts", r, (bindings.size() + 1) * stride + 4);
-    const auto visible = ui::visible_range(bindings.size() + 1, stride, offset, r.height, 0);
-    auto previous = clip;
-    clip = r;
-    canvas.begin_clip(r);
-    for (auto i = visible.first; i < visible.last && i <= bindings.size(); ++i) {
-        const float y = r.y + 2 + i * stride - offset;
-        if (i == bindings.size()) {
-            button({x, y, w, row}, "settings.reset-bindings",
-                   label("Restore default shortcuts", "恢复默认快捷键"), [this](World &) {
-                       auto p = e.preferences_;
-                       p.bindings = e.actionRegistry_.default_bindings();
-                       e.set_preferences(std::move(p));
-                   });
-            continue;
-        }
-        const auto &binding = bindings[i];
-        const auto *action = e.actionRegistry_.find(binding.action);
-        if (!action)
-            continue;
-        const bool capture = bindingCapture == binding.action;
-        auto title = tr(action->label);
-        if (action->context != EditorInputContext::Global)
-            title += "  /  " + tr(editor_context_name(action->context));
-        text({x, y, w * .45f - 3, row}, title, c.dim);
-        auto name =
-            capture
-                ? (bindingError.empty() ? label("Press keys (Esc cancels)", "按组合键，Esc 取消")
-                                        : bindingError)
-                : (binding.key ? editor_binding_name(binding) : label("Unbound", "未绑定"));
-        button(
-            {x + .45f * w, y, .39f * w - 2, row}, "settings.binding:" + binding.action, name,
-            [this, id = binding.action](World &) { bindingCapture = id; }, capture);
-        button(
-            {x + .84f * w, y, .16f * w, row}, "settings.unbind:" + binding.action, tr("Clear"),
-            [this, id = binding.action](World &) { set_binding({id, 0, 0}); }, false,
-            binding.key != 0);
-    }
-    canvas.end_clip();
-    clip = previous;
-}
 void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer) {
     float x = r.x + 10, w = r.width - 20;
-    if (id == "settings") {
-        const auto bw = w / 4;
-        button(
-            {x, r.y + 3, bw - 2, row}, "settings.general", label("General", "常规"),
-            [this](World &) { shortcutSettings = appearanceSettings = false; },
-            !shortcutSettings && !appearanceSettings);
-        button(
-            {x + bw, r.y + 3, bw - 2, row}, "settings.shortcuts", label("Shortcuts", "快捷键"),
-            [this](World &) {
-                shortcutSettings = true;
-                appearanceSettings = false;
-            },
-            shortcutSettings);
-        button(
-            {x + 2 * bw, r.y + 3, bw - 2, row}, "settings.appearance", label("Appearance", "外观"),
-            [this](World &) {
-                shortcutSettings = false;
-                appearanceSettings = true;
-            },
-            appearanceSettings);
-        button({x + 3 * bw, r.y + 3, bw, row}, "settings.save", label("Save", "保存"),
-               [this](World &) {
-                   const bool saved = e.save_preferences() && e.save_layout();
-                   if (saved)
-                       e.lastStatus_ =
-                           label("Preferences and workspace saved", "已保存偏好与工作区");
-                   else
-                       e.push_console(e.settingsStatus_);
-               });
-        r.y += row + 6;
-        r.height -= row + 6;
-        if (r.height <= 0)
-            return;
-        if (appearanceSettings) {
-            appearance(r);
-            return;
-        }
-        if (shortcutSettings) {
-            shortcuts(r);
-            return;
-        }
-        clip = r;
-        canvas.begin_clip(r);
-    }
     auto &s = scroll[id];
     s.rect = r;
     float y = r.y + 6 - s.offset;
@@ -732,39 +664,6 @@ void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer)
         for (size_t i = visible.first; i < visible.last; ++i)
             line(entries[entries.size() - 1 - i]);
         y += row * (entries.size() - visible.last);
-    } else if (id == "profiler") {
-        const auto &times = sampledTimes;
-        const float ms = times.empty() ? 0 : times.back();
-        const float hold = std::min(58.f, w / 3);
-        text({x, y, w - hold - 2, row},
-             number(ms) + " ms   " + std::to_string(ms > .001f ? int(std::round(1000 / ms)) : 0) +
-                 " FPS",
-             c.fg);
-        button(
-            {x + w - hold, y, hold, row}, "profiler.hold",
-            freezeMetrics ? label("Live", "继续") : label("Hold", "冻结"),
-            [this](World &) {
-                freezeMetrics = !freezeMetrics;
-                sampleElapsed = 1;
-            },
-            freezeMetrics);
-        y += row + 2;
-        canvas.rect({x, y, w, 52}, c.window);
-        const float step = w / 120;
-        for (size_t i = 0; i < times.size(); ++i) {
-            const auto height = std::min(50.f, times[i] * 1.5f);
-            canvas.rect({x + step * i, y + 51 - height, step, height},
-                        times[i] > 16.67f ? c.warning : c.accent);
-        }
-        y += 55;
-        line("P95    " + number(sampleP95) + " ms");
-        line(label("UI upload   ", "界面上传   ") + number(sampleBytes / 1024.0) +
-             label(" KiB/frame", " KiB/帧"));
-        line(label("Draw calls   ", "绘制调用   ") + std::to_string(drawCalls));
-        line(label("Instances   ", "实例   ") + std::to_string(sampleInstances));
-        line(label("Hierarchy   ", "层级   ") + std::to_string(stats.hierarchySubmitted) + " / " +
-             std::to_string(stats.hierarchyRows));
-        line(label("Frames   ", "帧数   ") + std::to_string(sampledFrame));
     } else if (id == "render-graph") {
         line(label("Pass     •     Draws     •     CPU / GPU (ms)",
                    "渲染通道     •     绘制次数     •     CPU / GPU 毫秒"));
@@ -773,143 +672,6 @@ void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer)
                  number(p.cpuNanoseconds / 1e6) + " / " + number(p.gpuNanoseconds / 1e6));
         if (!renderer.last_error().empty())
             line(renderer.last_error());
-    } else if (id == "settings") {
-        auto group = [&](std::initializer_list<std::pair<std::string, EditorCommand>> options) {
-            float i = 0;
-            for (const auto &[name, cmd] : options) {
-                const auto bw = w / options.size();
-                const bool active =
-                    cmd == EditorCommand::SetDarkTheme    ? e.layout_.theme == "dark"
-                    : cmd == EditorCommand::SetLightTheme ? e.layout_.theme == "light"
-                    : cmd == EditorCommand::SetHighContrastTheme
-                        ? e.layout_.theme == "high-contrast"
-                    : cmd == EditorCommand::SetChineseLanguage ? language.is_chinese()
-                    : cmd == EditorCommand::SetEnglishLanguage ? !language.is_chinese()
-                                                               : e.layout_.compactControls;
-                command({x + i, y, bw - 2, row}, "settings." + name, tr(name), cmd, {}, active);
-                i += bw;
-            }
-            y += row + 4;
-        };
-        group({{"Dark", EditorCommand::SetDarkTheme},
-               {"Light", EditorCommand::SetLightTheme},
-               {"High Contrast", EditorCommand::SetHighContrastTheme}});
-        group({{"中文", EditorCommand::SetChineseLanguage},
-               {"English", EditorCommand::SetEnglishLanguage},
-               {"Compact", EditorCommand::ToggleCompact}});
-        auto value = [&](std::string name, float current, auto apply) {
-            text({x, y, w * .48f, row}, name, c.dim);
-            field({x + w * .5f, y, w * .5f, row}, "settings." + name, number(current),
-                  [apply](std::string s) {
-                      float n;
-                      return parse(s, n) && apply(n);
-                  });
-            y += row + 4;
-        };
-        value(label("UI scale", "界面缩放"), e.layout_.uiScale, [this](float n) {
-            auto style = e.styleConfig_;
-            style.uiScale = n;
-            return e.apply_editor_style(style, e.layout_.language);
-        });
-        value(label("Fly speed", "飞行速度"), e.preferences_.camera.flySpeed, [this](float n) {
-            auto p = e.preferences_;
-            p.camera.flySpeed = n;
-            return e.set_preferences(p);
-        });
-        value(label("Render scale", "渲染比例"), e.preferences_.viewport.renderScale,
-              [this](float n) {
-                  auto p = e.preferences_;
-                  p.viewport.renderScale = n;
-                  return e.set_preferences(p);
-              });
-        value(label("Font size", "字号"), e.styleConfig_.fontSize, [this](float f) {
-            auto style = e.styleConfig_;
-            style.fontSize = f;
-            return e.apply_editor_style(style, e.layout_.language);
-        });
-        auto camera = [&](std::string name, float EditorCameraSettings::*member) {
-            value(std::move(name), e.preferences_.camera.*member, [this, member](float n) {
-                auto p = e.preferences_;
-                p.camera.*member = n;
-                return e.set_preferences(p);
-            });
-        };
-        camera(label("Field of view", "视野角度"), &EditorCameraSettings::fieldOfView);
-        camera(label("Look sensitivity", "转向灵敏度"), &EditorCameraSettings::lookSensitivity);
-        camera(label("Pan sensitivity", "平移灵敏度"), &EditorCameraSettings::panSensitivity);
-        camera(label("Zoom sensitivity", "缩放灵敏度"), &EditorCameraSettings::zoomSensitivity);
-        camera(label("Fast multiplier", "快速倍率"), &EditorCameraSettings::fastMultiplier);
-        camera(label("Precise multiplier", "精确倍率"), &EditorCameraSettings::preciseMultiplier);
-        camera(label("Near plane", "近裁剪面"), &EditorCameraSettings::nearPlane);
-        camera(label("Far plane", "远裁剪面"), &EditorCameraSettings::farPlane);
-        auto toggle = [&](std::string name, bool EditorCameraSettings::*member) {
-            button(
-                {x, y, w, row}, "camera." + name, name,
-                [this, member](World &) {
-                    auto p = e.preferences_;
-                    p.camera.*member = !(p.camera.*member);
-                    e.set_preferences(p);
-                },
-                e.preferences_.camera.*member);
-            y += row + 3;
-        };
-        toggle(label("Invert Y", "反转 Y 轴"), &EditorCameraSettings::invertY);
-        toggle(label("Planar flight", "水平飞行"), &EditorCameraSettings::planarFlight);
-        button({x, y, w, row}, "camera.look-button",
-               e.preferences_.camera.lookButton == 1 ? label("Look with right button", "右键转向")
-                                                     : label("Look with middle button", "中键转向"),
-               [this](World &) {
-                   auto p = e.preferences_;
-                   p.camera.lookButton = 3 - p.camera.lookButton;
-                   e.set_preferences(std::move(p));
-               });
-        y += row + 3;
-        auto setting = [&](std::string name, auto member) {
-            value(std::move(name), member(e.preferences_), [this, member](float v) {
-                auto p = e.preferences_;
-                member(p) = v;
-                return e.set_preferences(std::move(p));
-            });
-        };
-        setting(label("Move snap X", "移动吸附 X"),
-                [](auto &p) -> float & { return p.gizmo.translationStep.x; });
-        setting(label("Move snap Y", "移动吸附 Y"),
-                [](auto &p) -> float & { return p.gizmo.translationStep.y; });
-        setting(label("Move snap Z", "移动吸附 Z"),
-                [](auto &p) -> float & { return p.gizmo.translationStep.z; });
-        setting(label("Rotation snap", "旋转吸附角度"),
-                [](auto &p) -> float & { return p.gizmo.rotationStep; });
-        setting(label("Scale snap", "缩放吸附"),
-                [](auto &p) -> float & { return p.gizmo.scaleStep; });
-        setting(label("Grid spacing", "网格间距"),
-                [](auto &p) -> float & { return p.viewport.gridStep; });
-        setting(label("Grid fade", "网格淡出距离"),
-                [](auto &p) -> float & { return p.viewport.gridFadeDistance; });
-        button(
-            {x, y, w, row}, "grid.adaptive", label("Adaptive grid", "自适应网格"),
-            [this](World &) {
-                auto p = e.preferences_;
-                p.viewport.adaptiveGrid = !p.viewport.adaptiveGrid;
-                e.set_preferences(std::move(p));
-            },
-            e.preferences_.viewport.adaptiveGrid);
-        y += row + 3;
-        for (const char *api : {"dx11", "dx12", "vulkan"}) {
-            button(
-                {x, y, w, row}, std::string("backend.") + api,
-                label("Startup backend   ", "启动渲染后端   ") + api,
-                [this, api](World &) {
-                    auto p = e.preferences_;
-                    p.startupBackend = api;
-                    e.set_preferences(p);
-                },
-                e.preferences_.startupBackend == api);
-            y += row + 3;
-        }
-        line(e.settingsStatus_);
-        cmd("Save Layout", EditorCommand::SaveLayout);
-        cmd("Reset Layout", EditorCommand::ResetLayout);
-        canvas.end_clip();
     } else if (id == "build") {
         auto &b = e.uiModel_.build_state();
         line(b.status);

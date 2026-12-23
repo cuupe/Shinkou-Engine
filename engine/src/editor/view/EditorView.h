@@ -1,5 +1,7 @@
 #pragma once
+#include "EditorProfiler.h"
 #include "EditorSurface.h"
+#include "EditorToolWindow.h"
 #include "EditorWindowInput.h"
 #include "shinkou/World.h"
 #include "shinkou/editor/EditorHierarchy.h"
@@ -35,7 +37,32 @@ class EditorView final {
     };
     EditorLayer &e;
     EditorSurface surface;
+    EditorToolWindow toolWindow;
     EditorWindowInput windowInput;
+    std::string toolId;
+    std::array<std::unique_ptr<EditorView>, 3> toolViews;
+    explicit EditorView(EditorLayer &owner, std::string id)
+        : e(owner), toolId(std::move(id)), language(owner.layout_.language) {
+    }
+    void draw_tools(Seconds);
+    void begin_canvas(float dpi);
+    void settings_window(Box);
+    void profiler_window(Box);
+    void animation_window(Box);
+    void timeline_pointer();
+    float toolElapsed{1};
+    Box timeline{};
+    std::string settingsPage = "general";
+    std::string settingsSearch;
+    std::string savedMessage;
+    bool saveFailed{};
+    float rangeStart{}, rangeEnd{1};
+    int clipIndex{-1};
+    std::uint64_t clipRevision{};
+    bool previewRange{};
+    std::unique_ptr<EditorProfiler> profiler;
+    bool menuPlaying{}, menuPaused{};
+
     ui::UiRenderList canvas{512};
     EditorLocalization language;
     EditorHierarchy hierarchy;
@@ -64,10 +91,9 @@ class EditorView final {
     void change_scale(float);
     void appearance(Box);
     void symbol(Box, std::string_view, Color);
-    bool appearanceSettings{};
 
     std::string bindingCapture, bindingError;
-    bool shortcutSettings = false;
+
     std::uint64_t menuRevision{};
     void shortcuts(Box r);
     void capture_binding(EditorKey);
@@ -88,10 +114,12 @@ class EditorView final {
     static Box rect(DockRect d) {
         return {d.x, d.y, d.width, d.height};
     }
+    static constexpr unsigned menuBase = 42000;
     void update_menu();
     void text(Box, std::string_view, Color, ui::TextAlign align = ui::TextAlign::Start,
               float size = 0);
     void control(Box, std::string, Click);
+    void checkbox(Box, std::string, std::string, Click, bool);
     void button(Box, std::string, std::string, Click, bool selected = false, bool enabled = true);
     void field(Box, std::string, std::string, Setter, bool live = false, std::string hint = {});
     void command(Box, std::string, std::string, EditorCommand, std::string target = {},
@@ -107,13 +135,7 @@ class EditorView final {
     std::unordered_map<std::string, Scrub> scrubs;
     std::optional<Scrub> activeScrub;
     ObjectId inspected{};
-    std::uint64_t drawCalls{}, previousDraws{};
     float sampleElapsed{1};
-    bool freezeMetrics{}, sampled{};
-    std::vector<float> sampledTimes;
-    std::size_t intervalBytes{}, sampleBytes{}, sampleFrames{};
-    std::uint64_t sampledFrame{}, sampleInstances{};
-    float sampleP95{};
     std::size_t hierarchyCursor{};
     void key(EditorKey, World &);
     void pointer(const input::InputEvent &, World &);
@@ -144,32 +166,12 @@ class EditorView final {
         update_menu();
         windowInput.attach(e.nativeWindow_);
     }
-    void capture_render_stats(const render::Renderer &r) {
-        const auto total = r.stats().drawCalls;
-        const auto calls = total >= previousDraws ? total - previousDraws : total;
-        previousDraws = total;
-        if (freezeMetrics)
-            return;
-        intervalBytes += surface.uploaded_bytes();
-        ++sampleFrames;
-        if (sampleElapsed < .2f && sampled)
-            return;
-        sampled = true;
-        sampleElapsed = 0;
-        sampleBytes = intervalBytes / sampleFrames;
-        intervalBytes = sampleFrames = 0;
-        sampledFrame = r.stats().frames;
-        sampleInstances = e.model_scene_instance_count();
-        drawCalls = calls;
-        timings = r.graph().pass_timings();
-        sampledTimes = e.frameTimes_;
-        if (!sampledTimes.empty()) {
-            auto sorted = sampledTimes;
-            auto pos = sorted.begin() + (sorted.size() * 95 - 1) / 100;
-            std::nth_element(sorted.begin(), pos, sorted.end());
-            sampleP95 = *pos;
-        }
+    static bool is_tool(std::string_view id) {
+        return id == "settings" || id == "profiler" || id == "animation";
     }
+    void activate_tool(std::string_view);
+    void write_tool_regions(std::ostream &) const;
+    void capture_render_stats(const render::Renderer &);
     void process_input(const input::InputSystem &, World &);
     void draw(render::Renderer &, World &, Seconds, FrameIndex);
     bool menu_command(std::uint32_t, World &);

@@ -38,6 +38,11 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/assets/FileHistory.cpp
     engine/src/editor/assets/FileSystem.cpp
     engine/src/editor/view/EditorView.cpp
+    engine/src/editor/view/EditorToolWindow.cpp
+    engine/src/editor/view/EditorTools.cpp
+    engine/src/editor/view/EditorSettingsWindow.cpp
+    engine/src/editor/view/EditorProfiler.cpp
+    engine/src/editor/view/EditorAnimation.cpp
     engine/src/editor/view/EditorViewInput.cpp
     engine/src/editor/view/EditorWindowInput.cpp
     engine/src/editor/view/EditorPanels.cpp

@@ -101,6 +101,10 @@ bool EditorLayer::can_execute_action(std::string_view id, const World &world) co
     const auto *action = actionRegistry_.find(id);
     if (!action || action->held)
         return false;
+    if (action->command == EditorCommand::Step)
+        return uiModel_.playing() && uiModel_.paused();
+    if (action->command == EditorCommand::Pause)
+        return uiModel_.playing();
     if (action->command == EditorCommand::Undo)
         return !undoHistory_.empty() && !inspectorEdit_;
     if (action->command == EditorCommand::Redo)

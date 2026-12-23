@@ -182,7 +182,6 @@ class EditorLayer {
     std::unordered_map<std::string, bool> panelVisibility_;
     std::vector<std::string> assetEntries_;
     std::vector<std::string> consoleEntries_;
-    std::vector<float> frameTimes_;
     std::string lastStatus_;
     EditorAssetBrowser assetBrowser_{};
     std::vector<FileEntry> projectFiles_;

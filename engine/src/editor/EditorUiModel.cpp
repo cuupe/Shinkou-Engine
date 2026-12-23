@@ -274,7 +274,7 @@ void EditorUiModel::build_default_menus() {
              item("delete-object", "Delete Object", EditorCommand::DeleteObject, "Delete"),
              separator(),
              item("frame-selection", "Frame Selected", EditorCommand::FrameSelection, "F"),
-             item("project-settings", "Project Settings", EditorCommand::ProjectSettings),
+             item("project-settings", "Preferences", EditorCommand::ProjectSettings),
          }},
         {"assets",
          "Assets",
@@ -324,6 +324,10 @@ void EditorUiModel::build_default_menus() {
          {
              item("add-component", "Add Component...", EditorCommand::AddComponent),
          }},
+        {"simulation", "Simulation",
+         {item("run", "Play / Stop", EditorCommand::Play),
+          item("pause", "Pause / Resume", EditorCommand::Pause),
+          item("advance", "Advance Simulation", EditorCommand::Step)}},
         {"window",
          "Window",
          {
@@ -333,6 +337,8 @@ void EditorUiModel::build_default_menus() {
              item("inspector", "Inspector", EditorCommand::TogglePage, {}, "inspector"),
              item("project", "Project", EditorCommand::TogglePage, {}, "project"),
              item("console", "Console", EditorCommand::TogglePage, {}, "console"),
+             separator(),
+             item("animation", "Animation", EditorCommand::TogglePage, {}, "animation"),
              item("profiler", "Profiler", EditorCommand::TogglePage, {}, "profiler"),
              item("render-graph", "Render Graph", EditorCommand::TogglePage, {}, "render-graph"),
              item("build", "Build", EditorCommand::TogglePage, {}, "build"),

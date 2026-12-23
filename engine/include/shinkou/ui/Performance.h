@@ -19,6 +19,11 @@ public:
     void begin_frame() noexcept { frame_.fill(0); workload_ = UiWorkload::Idle; }
     void workload(UiWorkload workload) noexcept { if (workload > workload_) workload_ = workload; }
     void add(UiStage stage, double value) noexcept { frame_[static_cast<std::size_t>(stage)] += value; }
+    // Read on the frame thread after submission, before the next begin_frame.
+    double current(UiStage stage) const noexcept {
+        const auto i=static_cast<std::size_t>(stage);
+        return i<frame_.size()?frame_[i]:0;
+    }
     void end_frame() noexcept;
     UiPercentiles summary(UiWorkload workload, UiStage stage) const;
     bool write_csv(const std::string& path) const;

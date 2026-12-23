@@ -1,3 +1,4 @@
+#include "../../src/editor/view/EditorProfiler.h"
 #include "shinkou/World.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/input/InputSystem.h"
@@ -125,10 +126,13 @@ int main() {
         click("toolbar.play");
         require(editor.consume_simulation_step(),
                 "play button did not dispatch the controller command");
+        require(!editor.can_execute_action("simulation.step",world), "advance enabled while running");
         click("toolbar.pause");
+        require(editor.can_execute_action("simulation.step",world), "advance disabled when paused");
         require(!editor.consume_simulation_step(),
                 "pause button did not dispatch the controller command");
         click("toolbar.play");
+        require(!editor.can_execute_action("simulation.step",world) && !editor.can_execute_action("simulation.pause",world), "inactive simulation accepted controls");
         click("assets.filter");
         input::InputEvent text;
         text.type = input::InputEventType::TextInput;
@@ -137,7 +141,18 @@ int main() {
         tick();
         require(editor.asset_browser().filter == "NEEDLE",
                 "editor input did not update shared browser state");
-        click("toolbar.settings");
+        require(!editor.ui_interaction_regions().count("toolbar.step") &&
+                    !editor.ui_interaction_regions().count("toolbar.settings") &&
+                    !editor.ui_interaction_regions().count("toolbar.profiler"),
+                "specialist controls leaked onto the scene toolbar");
+        const auto originalView = editor.ui_interaction_regions().at("viewport.surface");
+        editor.execute_command(EditorCommand::ProjectSettings, {}, world);
+        tick();
+        const auto withTool = editor.ui_interaction_regions().at("viewport.surface");
+        require(originalView.width == withTool.width && originalView.height == withTool.height &&
+                    !editor.ui_interaction_regions().count("tab:settings"),
+                "settings displaced scene");
+
         click("settings.shortcuts");
         auto keyPress = [&](const std::string &key) {
             input::InputEvent ev;
@@ -179,7 +194,40 @@ int main() {
                     editor.editor_style().themeOverride.colors.at("accent") == chosen,
                 "accent did not survive workspace reload");
         tick();
-        click("toolbar.settings");
+        click("settings.close");
+        require(!editor.panel_visible("settings"), "closing preferences failed");
+        editor.set_panel_visible("profiler", true);
+        tick();
+        require(editor.ui_interaction_regions().count("profiler.hold") != 0 &&
+                    editor.ui_interaction_regions().at("viewport.surface").width ==
+                        originalView.width,
+                "profiler is missing or changed scene geometry");
+        editor.set_panel_visible("profiler", false);
+        tick();
+        EditorProfiler recorder;
+        std::vector<render::RenderPassTiming> passes{{"Scene", 3000000, 1000000, 3}};
+        for (unsigned i = 1; i <= 300; ++i)
+            recorder.push(i, float(i), 12, 2, passes, i, i+1);
+        require(recorder.count == 240 && recorder.at(0).frame == 61 &&
+                    recorder.percentile(95) == 288,
+                "profiler ring or percentile incorrect");
+        recorder.mark_displayed();
+        recorder.push(301, 1, 0, 0, passes);
+        recorder.select_displayed(2.f/239);
+        passes.clear();
+        recorder.push(302, 1, 0, 0, passes);
+        const auto &chosenFrame = recorder.at(recorder.selection);
+        require(recorder.held && chosenFrame.frame == 63 && chosenFrame.cpuMs == 3 &&
+                    chosenFrame.gpuMs == 1 && chosenFrame.passes.size() == 1 &&
+                    chosenFrame.hierarchySubmitted==63 && chosenFrame.hierarchyRows==64,
+                "paused sample not retained");
+        recorder.move(-10);
+        require(recorder.selection == 0, "selection underflow");
+        recorder.toggle();
+        recorder.push(302, 4, 0, 0, passes);
+        require(recorder.at(recorder.selection).frame == 302 &&
+                    recorder.at(recorder.selection).gpuMs == 0,
+                "profiler resume reused old GPU measurements");
         click("tab:assets");
         int customDraws = 0;
         require(

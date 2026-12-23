@@ -142,7 +142,7 @@ struct EditorSurface::Raster {
         }
     }
     bool paint(const ui::UiRenderList &list, const std::vector<PixelBox> &bounds, PixelBox patch,
-               unsigned w, unsigned h, TextureUpdate &output) {
+               unsigned w, unsigned h, TextureUpdate *result) {
         if (!resize(w, h))
             return false;
         target->SetDpi(96 * list.dpi_scale(), 96 * list.dpi_scale());
@@ -212,6 +212,9 @@ struct EditorSurface::Raster {
             target.Reset();
             return false;
         }
+        if (!result)
+            return true;
+        auto &output = *result;
         output.x = patch.left;
         output.y = patch.top;
         output.width = patch.width();
@@ -229,11 +232,58 @@ struct EditorSurface::Raster {
 #else
 struct EditorSurface::Raster {
     bool paint(const ui::UiRenderList &, const std::vector<PixelBox> &, PixelBox, unsigned,
-               unsigned, TextureUpdate &) {
+               unsigned, TextureUpdate *) {
         return false;
     }
 };
 #endif
+
+bool EditorSurface::present_window(void *window, const ui::UiRenderList &list, unsigned width,
+                                   unsigned height) {
+#ifdef SHINKOU_PLATFORM_WINDOWS
+    if (!raster_)
+        raster_ = std::make_unique<Raster>();
+    for (const auto &box : damage_.update(list, int(width), int(height), 1)) {
+        if (!raster_->paint(list, damage_.footprints(), box, width, height, nullptr)) {
+            damage_.invalidate();
+            return false;
+        }
+        const RECT dirty{box.left, box.top, box.right, box.bottom};
+        InvalidateRect(static_cast<HWND>(window), &dirty, FALSE);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool EditorSurface::blit(void *dc) {
+#ifdef SHINKOU_PLATFORM_WINDOWS
+    if (!raster_ || !raster_->pixels)
+        return false;
+    const int width = int(raster_->width), height = int(raster_->height);
+    const WICRect bounds{0, 0, width, height};
+    ComPtr<IWICBitmapLock> lock;
+    if (FAILED(raster_->pixels->Lock(&bounds, WICBitmapLockRead, &lock)))
+        return false;
+    UINT bytes{}, pitch{};
+    BYTE *data{};
+    if (FAILED(lock->GetStride(&pitch)) || pitch < UINT(width) * 4 || pitch % 4 ||
+        FAILED(lock->GetDataPointer(&bytes, &data)) ||
+        bytes < pitch * (height - 1) + UINT(width) * 4)
+        return false;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = LONG(pitch / 4);
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    return StretchDIBits(static_cast<HDC>(dc), 0, 0, width, height, 0, 0, width, height, data,
+                         &info, DIB_RGB_COLORS, SRCCOPY) > 0;
+#else
+    return false;
+#endif
+}
 
 EditorSurface::EditorSurface() = default;
 EditorSurface::~EditorSurface() = default;
@@ -347,7 +397,7 @@ float4 main(float4 pixel:SV_Position):SV_Target {
     for (const auto &patch : patches) {
         {
             ui::UiTimer timer(ui::UiStage::Raster);
-            if (!raster_->paint(list, damage_.footprints(), patch, width, height, pixels_)) {
+            if (!raster_->paint(list, damage_.footprints(), patch, width, height, &pixels_)) {
                 damage_.invalidate();
                 return false;
             }

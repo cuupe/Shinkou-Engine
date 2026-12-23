@@ -66,7 +66,13 @@ EditorActionRegistry::EditorActionRegistry() {
         ControlModifier | ShiftModifier);
     add("simulation.play", "Play / Stop", "Simulation", EditorCommand::Play, EditorKey::F5);
     add("simulation.pause", "Pause", "Simulation", EditorCommand::Pause, EditorKey::F6);
-    add("simulation.step", "Step", "Simulation", EditorCommand::Step, EditorKey::F7);
+    add("simulation.step", "Advance Simulation", "Simulation", EditorCommand::Step, EditorKey::F7);
+    add("window.profiler", "Profiler", "Editor", EditorCommand::TogglePage, EditorKey::F8,
+        0, EditorInputContext::Global, false, "profiler");
+    add("window.animation", "Animation", "Editor", EditorCommand::TogglePage, EditorKey::A,
+        ControlModifier | ShiftModifier, EditorInputContext::Global, false, "animation");
+    add("window.graph", "Render Graph", "Editor", EditorCommand::TogglePage, EditorKey::None,
+        0, EditorInputContext::Global, false, "render-graph");
     add("assets.refresh", "Refresh Assets", "Assets", EditorCommand::RefreshAssets,
         EditorKey::None);
     add("camera.forward", "Move Forward", "Camera", EditorCommand::None, EditorKey::W, 0,

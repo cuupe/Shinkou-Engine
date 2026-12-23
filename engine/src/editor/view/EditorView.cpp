@@ -8,13 +8,11 @@
 #include <windows.h>
 #endif
 namespace shinkou::editor {
-namespace {
-constexpr unsigned menuBase = 42000;
-}
 void EditorView::update_menu() {
 #ifdef SHINKOU_PLATFORM_WINDOWS
     auto hwnd = static_cast<HWND>(e.nativeWindow_);
-    if (!hwnd || (menuLanguage == language.language() && menuRevision == e.preferencesRevision_))
+    if (!hwnd || (menuLanguage == language.language() && menuRevision == e.preferencesRevision_ &&
+                  menuPlaying == e.uiModel_.playing() && menuPaused == e.uiModel_.paused()))
         return;
     auto menu = CreateMenu();
     if (!menu)
@@ -26,6 +24,8 @@ void EditorView::update_menu() {
         return result;
     };
     menuItems.clear();
+    menuPlaying = e.uiModel_.playing();
+    menuPaused = e.uiModel_.paused();
     for (const auto &group : e.uiModel_.menus()) {
         auto popup = CreatePopupMenu();
         for (auto item : group.items) {
@@ -33,6 +33,10 @@ void EditorView::update_menu() {
                 AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
                 continue;
             }
+            if (item.command == EditorCommand::Pause)
+                item.enabled = menuPlaying;
+            if (item.command == EditorCommand::Step)
+                item.enabled = menuPlaying && menuPaused;
             auto title = tr(item.label);
             if (auto *action = e.actionRegistry_.find_command(item.command, item.target))
                 item.shortcut = e.binding_label(action->id);
@@ -67,6 +71,8 @@ bool EditorView::menu_command(std::uint32_t id, World &world) {
     return true;
 }
 void EditorView::shutdown(render::Renderer *renderer) {
+    for (auto &tool : toolViews)
+        tool.reset();
     if (renderer) {
         for (auto &view : views)
             view.release(*renderer);
@@ -109,15 +115,13 @@ void EditorView::symbol(Box r, std::string_view id, Color ink) {
     const auto bar = [&](float l, float t, float w, float h) {
         canvas.rect({x + l, y + t, w, h}, ink, .7f);
     };
-    if (id == "toolbar.play" || id == "toolbar.step") {
+    if (id == "toolbar.play") {
         if (id == "toolbar.play" && e.uiModel_.playing())
             bar(3, 3, 10, 10);
         else {
             line(3, 2, 3, 14);
             line(3, 2, 12, 8);
             line(12, 8, 3, 14);
-            if (id == "toolbar.step")
-                bar(13, 2, 1.7f, 12);
         }
     } else if (id == "toolbar.pause") {
         bar(4, 2, 3, 12);
@@ -185,24 +189,74 @@ void EditorView::symbol(Box r, std::string_view id, Color ink) {
         bar(4, 9, 5, 1);
     }
 }
+void EditorView::checkbox(Box value, std::string id, std::string title, Click action,
+                          bool checked) {
+    if (!title.empty()) {
+        if (value.contains(mouse))
+            canvas.rect(value, c.raised, 2);
+        text({value.x, value.y, value.width - 28, value.height}, title, c.fg);
+    }
+    Box check{title.empty() ? value.x + 2 : value.right() - 20, value.y + (value.height - 14) / 2,
+              14, 14};
+    canvas.rect(check, checked ? c.accent : c.window, 2);
+    if (value.contains(mouse) || !checked)
+        canvas.border(check, c.dim, 1 / scale);
+    if (checked) {
+        canvas.line({check.x + 3, check.y + 7}, {check.x + 6, check.y + 10}, c.onAccent, 1.6f);
+        canvas.line({check.x + 6, check.y + 10}, {check.x + 11, check.y + 4}, c.onAccent, 1.6f);
+    }
+    control(value, std::move(id), std::move(action));
+}
 void EditorView::button(Box r, std::string id, std::string title, Click action, bool selected,
                         bool enabled) {
     if (r.width <= 0 || r.height <= 0 || r.bottom() <= clip.y || r.y >= clip.bottom())
         return;
     const bool hover = enabled && r.contains(mouse);
-    const bool primary = id == "toolbar.play" && !selected;
+    const bool primary = (id == "toolbar.play" && !selected) || id == "settings.save";
+    const bool fieldAction = id.rfind("field:", 0) == 0 || id.rfind("settings.binding:", 0) == 0;
+    const bool segment = toolId == "settings" &&
+                         (id.rfind("settings.", 0) == 0 || id.rfind("backend.", 0) == 0 ||
+                          id.rfind("appearance.zoom:", 0) == 0) &&
+                         !fieldAction && id.rfind("settings.unbind:", 0) != 0 && !primary;
+    const bool outlined = fieldAction || id == "component.add" || segment ||
+                          id.rfind("general:", 0) == 0 || id == "profiler.hold" ||
+                          id == "profiler.budget" || id == "profiler.export" ||
+                          id == "camera.look-button" || id == "appearance.reset";
+    const bool hot = hover && !primary;
     const bool destructive = id == "delete.yes" || id == "assets.delete";
     const bool glyph =
-        r.width >= 61 && (id == "toolbar.play" || id == "toolbar.step" || id == "toolbar.pause" ||
-                          id == "toolbar.save" || id == "toolbar.undo" || id == "toolbar.redo");
-    const auto bg = primary    ? c.accent
-                    : selected ? c.selected
-                    : hover    ? (pressed == id ? c.selected : c.raised)
-                               : c.panel;
-    const auto ink = primary ? c.onAccent : !enabled ? c.dim : destructive ? c.danger : c.fg;
-    canvas.rect(r, bg, 4);
-    if (focus == id || selected || (primary && hover))
-        canvas.border(r, selected ? c.accent : primary ? c.onAccent : c.dim, 1 / scale, 4);
+        r.width >= 61 && (id == "toolbar.play" || id == "toolbar.pause" || id == "toolbar.save" ||
+                          id == "toolbar.undo" || id == "toolbar.redo");
+    const auto bg = primary                                ? c.accent
+                    : (selected || (hot && pressed == id)) ? c.selected
+                    : hot                                  ? c.raised
+                    : (fieldAction || segment)             ? c.window
+                                                           : c.panel;
+    auto ink = primary ? c.onAccent : !enabled ? c.dim : destructive ? c.danger : c.fg;
+    if (!enabled && !(c.window == c.panel))
+        ink = {.56f * c.panel.r + .44f * ink.r, .56f * c.panel.g + .44f * ink.g,
+               .56f * c.panel.b + .44f * ink.b};
+    const bool toggle = id == "viewport.grid" || id == "viewport.snapping";
+    if (toggle) {
+        if (hot)
+            canvas.rect(r, c.raised, 3);
+        const float size = 7;
+        Box marker{r.x + 3, r.y + (r.height - size) / 2, size, size};
+        if (selected)
+            canvas.rect(marker, c.accent, 2);
+        else
+            canvas.border(marker, c.dim, 1 / scale);
+        text({r.x + 11, r.y, r.width - 11, r.height}, title, selected || hot ? c.fg : c.dim,
+             ui::TextAlign::Center, std::min(font, 13.f));
+        control(r, std::move(id), std::move(action));
+        return;
+    }
+    if (primary || selected || hot || outlined)
+        canvas.rect(r, bg, 3);
+    if ((primary && hover) || (outlined && !selected) || (selected && c.panel == c.window))
+        canvas.border(r, primary ? c.onAccent : selected ? c.accent : c.line, 1 / scale);
+    if (selected && !primary && (!segment || c.panel == c.window))
+        canvas.rect({r.x + 4, r.bottom() - 2 / scale, r.width - 8, 2 / scale}, c.accent);
     if (glyph)
         symbol({r.x + 8, r.y, 16, r.height}, id, ink);
     const float indent = glyph ? 25 : 2;
@@ -222,7 +276,7 @@ void EditorView::field(Box r, std::string id, std::string value, Setter setter, 
                        std::string hint) {
     const bool active = edit.id == id;
     canvas.rect(r, active && edit.selected ? c.selected : c.window, 3);
-    if (active || r.contains(mouse) || c.window == c.panel)
+    if (active || r.contains(mouse) || c.window == c.panel || id == "settings.search")
         canvas.border(r, active ? (edit.invalid ? c.warning : c.accent) : c.line, active ? 1.5f : 1,
                       3);
     auto shown = active ? edit.text : value;
@@ -281,170 +335,62 @@ void EditorView::change_scale(float value) {
     e.styleConfig_.uiScale = e.layout_.uiScale;
     e.settingsDirty_ = true;
 }
-void EditorView::toolbar(float width) {
-    canvas.rect({0, 0, width, 42}, c.raised);
-    const auto &m = e.uiModel_;
-    float x = 8;
-    auto tool = [&](float w, std::string id, std::string name, EditorCommand cmd,
-                    bool active = false) {
-        command({x, 7, w, 28}, std::move(id), std::move(name), cmd, {}, active);
-        x += w + 4;
-    };
-    if (width >= 700) {
-        tool(72, "toolbar.save", tr("Save"), EditorCommand::SaveScene);
-        tool(70, "toolbar.undo", tr("Undo"), EditorCommand::Undo);
-        tool(70, "toolbar.redo", tr("Redo"), EditorCommand::Redo);
+void EditorView::toolbar(float w) {
+    const auto &model = e.uiModel_;
+    const bool running = model.playing();
+    const float pad = 10, unit = std::min(86.f, w * .34f);
+    const float center = (w - unit) * .5f;
+    const auto slash = e.scenePath_.find_last_of("/\\");
+    const auto name = e.scenePath_.substr(slash == std::string::npos ? 0 : slash + 1);
+    canvas.rect({0, 0, w, 42}, c.panel);
+    float x = pad;
+    if (center > 322) {
+        const float span = std::min(215.f, center - 242);
+        symbol({x + 4, 0, 16, 42}, "viewport", c.dim);
+        text({x + 28, 0, span - 32, 42}, name + (e.sceneDirty_ ? "  *" : ""),
+             e.sceneDirty_ ? c.warning : c.fg);
+        x += span;
+        canvas.rect({x, 11, 1 / scale, 20}, c.line);
+        x += 10;
     }
-    const float unit = std::min(width > 620 ? 74.f : 54.f, std::max(1.f, (width - 24) / 3));
-    const float center = width * .5f - (unit * 3 + 8) * .5f;
-    if (center - x > 125) {
-        const auto slash = e.scenePath_.find_last_of("/\\");
-        const auto sceneName = e.scenePath_.substr(slash == std::string::npos ? 0 : slash + 1);
-        canvas.rect({x + 8, 12, 1 / scale, 18}, c.line);
-        text({x + 20, 7, center - x - 28, 28}, sceneName + (e.sceneDirty_ ? "  *" : ""),
-             e.sceneDirty_ ? c.warning : c.dim);
-    }
-    x = std::max(x, center);
-    tool(unit, "toolbar.play", m.playing() ? tr("Stop") : tr("Play"), EditorCommand::Play,
-         m.playing());
-    tool(unit, "toolbar.pause", tr("Pause"), EditorCommand::Pause, m.paused());
-    tool(unit, "toolbar.step", tr("Step"), EditorCommand::Step);
-    float right = width - 8;
-    auto panelButton = [&](const char *id, std::string name, float w) {
-        if (right - w < x)
+    auto action = [&](const char *id, const char *title, const char *key, float size) {
+        if (x + size > center - 6)
             return;
-        right -= w;
+        const bool enabled = e.activeWorld_ && e.can_execute_action(key, *e.activeWorld_);
         button(
-            {right, 7, w, 28}, std::string("toolbar.") + id, name,
-            [this, id](World &) { e.set_panel_visible(id, !e.panel_visible(id)); },
-            e.panel_visible(id));
-        right -= 5;
+            {x, 7, size, 28}, id, tr(title),
+            [this, key](World &world) { e.execute_action(key, world); }, false, enabled);
+        x += size + 3;
     };
-    panelButton("settings", tr("Settings"), 68);
-    panelButton("profiler", label("Profiler", "性能"), 70);
-    panelButton("render-graph", label("Render graph", "渲染图"), 98);
-    if (right - x > 100)
-        button({right - 100, 7, 100, 28}, "commands", label("Commands", "命令搜索"),
-               [this](World &) { e.commandSearchRequested_ = true; });
+    action("toolbar.save", "Save", "scene.save", 68);
+    action("toolbar.undo", "Undo", "edit.undo", 68);
+    action("toolbar.redo", "Redo", "edit.redo", 68);
+    command({center, 7, unit, 28}, "toolbar.play", running ? tr("Stop") : label("Run", "运行"),
+            EditorCommand::Play, {}, running);
+    float right = center + unit + 8;
+    if (running && right + 76 <= w) {
+        command({right, 7, 76, 28}, "toolbar.pause", model.paused() ? tr("Resume") : tr("Pause"),
+                EditorCommand::Pause, {}, model.paused());
+        right += 82;
+    }
+    const float search = std::min(232.f, w - right - 2 * pad);
+    if (search > 100) {
+        Box box{w - pad - search, 7, search, 28};
+        canvas.rect(box, c.window, 3);
+        if (box.contains(mouse) || showCommands || c.window == c.panel)
+            canvas.border(box, showCommands ? c.accent : c.line, 1 / scale);
+        symbol({box.x + 9, 7, 16, 28}, "commands", c.dim);
+        const auto chord = e.binding_label("editor.commands");
+        bool hint = search >= 208 && !chord.empty();
+        text({box.x + 33, 7, search - (hint ? 135 : 40), 28}, label("Commands", "搜索命令"), c.dim);
+        if (hint)
+            text({box.right() - 101, 7, 90, 28}, chord, c.dim, ui::TextAlign::End, 11);
+        control(box, "commands", [this](World &) { e.commandSearchRequested_ = true; });
+    }
 }
-void EditorView::appearance(Box r) {
-    const float x = r.x + 10, w = r.width - 20;
-    auto &state = scroll["appearance"];
-    float y = r.y + 4 - state.offset;
-    auto previous = clip;
-    clip = r;
-    canvas.begin_clip(r);
-    const bool contrast = e.layout_.theme == "high-contrast";
-    auto setAccent = [this](unsigned rgb) {
-        e.styleConfig_.themeOverride.colors["accent"] = {
-            ((rgb >> 16) & 255) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f};
-        e.settingsDirty_ = true;
-    };
-    auto reset = [this](World &) {
-        e.styleConfig_.themeOverride.colors.erase("accent");
-        e.settingsDirty_ = true;
-    };
-    if (contrast) {
-        text({x, y, w, row}, label("High contrast keeps system colors", "高对比度主题使用固定配色"),
-             c.dim);
-    } else {
-        const auto byte = [](float v) {
-            return unsigned(std::round(std::clamp(v, 0.f, 1.f) * 255));
-        };
-        const auto accent = (byte(c.accent.r) << 16) | (byte(c.accent.g) << 8) | byte(c.accent.b);
-        char hex[8];
-        std::snprintf(hex, sizeof hex, "#%06X", accent);
-        text({x, y, w * .3f, row}, label("Accent", "强调色"), c.dim);
-        field({x + w * .3f, y, w * .42f, row}, "appearance.hex", hex,
-              [setAccent](std::string value) {
-                  if (!value.empty() && value.front() == '#')
-                      value.erase(0, 1);
-                  if (value.size() != 6)
-                      return false;
-                  unsigned rgb{};
-                  auto result = std::from_chars(value.data(), value.data() + value.size(), rgb, 16);
-                  if (result.ec != std::errc{} || result.ptr != value.data() + value.size())
-                      return false;
-                  setAccent(rgb);
-                  return true;
-              });
-        button({x + w * .73f, y, w * .27f, row}, "appearance.reset", label("Default", "默认"),
-               reset);
-        y += row + 5;
-        constexpr unsigned colors[] = {0x5ba7ff, 0x39c5b4, 0x9f89ff, 0xff9f55, 0xf57ca5, 0x8cc95e};
-        const float stride = w / std::size(colors);
-        for (size_t i = 0; i < std::size(colors); ++i) {
-            const auto rgb = colors[i];
-            Box b{x + i * stride, y, stride - 4, row};
-            canvas.rect({b.x + 3, b.y + 3, b.width - 6, row - 6},
-                        {(rgb >> 16) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f}, 3);
-            if (accent == rgb || b.contains(mouse))
-                canvas.border(b, c.fg, 1 / scale);
-            if (accent == rgb)
-                text(b, "✓", c.onAccent, ui::TextAlign::Center);
-            control(b, "appearance.accent:" + std::to_string(i),
-                    [setAccent, rgb](World &) { setAccent(rgb); });
-        }
-    }
-    y += row + 6;
-    text({x, y, w * .28f, row}, label("UI scale", "界面缩放"), c.dim);
-    const float part = w * .72f / 4;
-    for (int i = 0; i < 4; ++i) {
-        float factor = 1.f + .25f * i;
-        button(
-            {x + w * .28f + i * part, y, part - 2, row},
-            "appearance.zoom:" + std::to_string(100 + 25 * i), std::to_string(100 + 25 * i) + "%",
-            [this, factor](World &) { change_scale(factor); },
-            std::abs(e.layout_.uiScale - factor) < .001f);
-    }
-    y += row + 4;
-    auto option = [&](const char *id, std::string title, bool EditorLayoutState::*member) {
-        button(
-            {x, y, w, row}, id, std::move(title),
-            [this, member](World &) {
-                e.layout_.*member = !(e.layout_.*member);
-                e.sync_layout_to_style();
-                e.settingsDirty_ = true;
-            },
-            e.layout_.*member);
-        y += row + 3;
-    };
-    option("appearance.compact", label("Compact rows", "紧凑行距"),
-           &EditorLayoutState::compactControls);
-    option("appearance.toolbar", label("Show toolbar", "显示工具栏"),
-           &EditorLayoutState::showToolbar);
-    option("appearance.status", label("Show status bar", "显示状态栏"),
-           &EditorLayoutState::showStatusBar);
-    option("appearance.docking", label("Allow docking", "允许拖动停靠"),
-           &EditorLayoutState::allowDocking);
-    text({x, y, w, row},
-         label("Ctrl + wheel to zoom, Ctrl + 0 to reset", "Ctrl + 滚轮缩放，Ctrl + 0 恢复默认"),
-         c.dim);
-    scrolling("appearance", r, y + state.offset + row + 5 - r.y);
-    canvas.end_clip();
-    clip = previous;
-}
-void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, FrameIndex frame) {
-    if (e.panel_visible("profiler") || e.panel_visible("render-graph"))
-        sampleElapsed += std::max(0.f, float(dt));
-    else {
-        sampleElapsed = 1;
-        freezeMetrics = false;
-        sampled = false;
-        intervalBytes = sampleFrames = 0;
-    }
-    scale = e.ui_dpi_scale();
-    const float w = e.displayWidth_ / scale, h = e.displayHeight_ / scale;
-    if (lastWidth != w || lastHeight != h || lastDpi != scale) {
-        ui::ui_performance().workload(ui::UiWorkload::Resize);
-        lastWidth = w;
-        lastHeight = h;
-        lastDpi = scale;
-    }
-    if (w < 1 || h < 1)
-        return;
+void EditorView::begin_canvas(float dpi) {
     language.set_language(e.layout_.language);
-    update_menu();
+    scale = dpi;
     const auto *theme = e.themeRegistry_.active();
     auto token = [&](const char *name) {
         if (e.layout_.theme != "high-contrast") {
@@ -485,11 +431,29 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
     scrubs.clear();
     for (auto &s : scroll)
         s.second.rect = {};
+}
+void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, FrameIndex frame) {
+    if (e.panel_visible("render-graph"))
+        sampleElapsed += std::max(0.f, float(dt));
+    else
+        sampleElapsed = 1;
+    scale = e.ui_dpi_scale();
+    const float w = e.displayWidth_ / scale, h = e.displayHeight_ / scale;
+    if (lastWidth != w || lastHeight != h || lastDpi != scale) {
+        ui::ui_performance().workload(ui::UiWorkload::Resize);
+        lastWidth = w;
+        lastHeight = h;
+        lastDpi = scale;
+    }
+    if (w < 1 || h < 1)
+        return;
+    begin_canvas(scale);
+    update_menu();
     const float top = e.layout_.showToolbar ? 42 : 0, bottom = e.layout_.showStatusBar ? 24 : 0;
     area = {0, top, w, std::max(0.f, h - top - bottom)};
     options.tabBarHeight = 30;
-    options.tabWidth = 112;
-    options.splitterThickness = 4;
+    options.tabWidth = language.is_chinese() ? 106 : 125;
+    options.splitterThickness = 3;
     options.splitterHitSlop = 1;
     DockLayoutResult layout;
     {
@@ -510,11 +474,12 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
                 canvas.rect(r, tab.active ? c.panel : c.raised);
             if (tab.active)
                 canvas.rect({r.x, r.y, r.width, 2}, c.accent);
-            const bool icon = r.width >= 96 && (language.is_chinese() || tab.title.size() <= 9);
+            const bool icon = r.width >= 86 && (language.is_chinese() || tab.title.size() <= 9);
             if (icon)
                 symbol({r.x + 9, r.y, 16, r.height}, tab.panelId, tab.active ? c.fg : c.dim);
             const float inset = icon ? 31 : 7;
-            text({r.x + inset, r.y, r.width - inset - 4, r.height}, tr(tab.title),
+            text({r.x + inset, r.y, r.width - inset - 4, r.height},
+                 tab.panelId == "viewport" ? label("Scene", "场景") : tr(tab.title),
                  tab.active ? c.fg : c.dim);
             control(r, "tab:" + tab.panelId,
                     [this, id = tab.panelId](World &) { e.dockWorkspace_.activate_tab(id); });
@@ -538,9 +503,23 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
         scrollbars(false);
         if (bottom) {
             canvas.rect({0, h - bottom, w, bottom}, c.raised);
-            canvas.rect({10, h - 14, 6, 6}, c.success, 3);
-            text({24, h - bottom, w - 240, bottom}, e.lastStatus_, c.dim, ui::TextAlign::Start,
-                 font - 1);
+            auto status = e.lastStatus_;
+            if (status.empty() || status.rfind("AssetSystem manifest ready", 0) == 0 ||
+                status.rfind("Layout loaded", 0) == 0 || status == "Simulation stopped")
+                status = label("Ready", "就绪");
+            if (status == "Simulation running")
+                status = label("Running", "模拟运行中");
+            if (status == "Simulation paused")
+                status = label("Paused", "模拟已暂停");
+            const bool error = status.find("failed") != std::string::npos ||
+                               status.find("error") != std::string::npos;
+            canvas.rect({10, h - 14, 6, 6},
+                        error                  ? c.danger
+                        : e.uiModel_.playing() ? c.success
+                                               : c.dim,
+                        3);
+            text({24, h - bottom, w - 240, bottom}, status, error ? c.danger : c.dim,
+                 ui::TextAlign::Start, font - 1);
             auto api = renderer.capabilities().api;
             std::string backend = api == render::BackendApi::DirectX11   ? "D3D11"
                                   : api == render::BackendApi::DirectX12 ? "D3D12"
@@ -569,6 +548,7 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
     }
     stats.uploadBytes = surface.uploaded_bytes();
     stats.uploadRegions = surface.patches();
+    draw_tools(dt);
 }
 void EditorView::panel(const DockPanelLayout &p, render::Renderer &r, World &w, Seconds dt,
                        FrameIndex frame) {

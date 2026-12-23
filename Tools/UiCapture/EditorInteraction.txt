@@ -16,10 +16,10 @@ click "tab:viewport"
 remember-camera
 look-hold 30 8
 camera-changed
-click "toolbar.render-graph"
+menu "render-graph"
 wait 150
 capture graph
-click "toolbar.render-graph"
+menu "render-graph"
 click "command:create-empty"
 wait 200
 click "field:name"
@@ -56,7 +56,8 @@ click "toolbar.play"
 state "playing=1"
 click "toolbar.pause"
 state "paused=1"
-click "toolbar.step"
+menu "advance"
+state "paused=1"
 click "toolbar.play"
 state "playing=0"
 click "tab:assets"
@@ -65,23 +66,39 @@ text "hello"
 key 13
 click "asset:assets/hello.txt"
 capture assets
-click "toolbar.profiler"
-wait 250
+key 119
+wait 2200
+detached "profiler.hold"
 click "profiler.hold"
-capture profiler
+capture-window "profiler.hold" profiler
+click-at "profiler.timeline" 0.65 0.4
+key 37
+click "profiler.sort:2"
+capture-window "profiler.hold" selection
+click "profiler.stages"
+capture-window "profiler.hold" stages
+click "profiler.export"
 click "profiler.hold"
-click "toolbar.settings"
-capture settings
+close-panel "profiler.hold"
+docked "toolbar.play"
+menu "project-settings"
+detached "settings.general"
+capture-window "settings.general" settings
+click "settings.camera"
+capture-window "settings.camera" camera
+click "settings.viewport"
+capture-window "settings.viewport" viewportSettings
 click "settings.shortcuts"
 click "settings.binding:scene.new"
 key 116
 binding "scene.new" "Ctrl+N"
 state "playing=0"
+detached "settings.shortcuts"
 key 27
 click "settings.binding:scene.new"
 key 120
 binding "scene.new" "F9"
-capture shortcuts
+capture-window "settings.save" shortcuts
 click "settings.unbind:scene.new"
 binding "scene.new" "Unbound"
 click "settings.binding:scene.new"
@@ -94,10 +111,10 @@ click "settings.appearance"
 # accent-only
 click "appearance.accent:1"
 # end-accent
-capture appearance
+capture-window "settings.save" appearance
 click "appearance.zoom:125"
 wait 200
-capture zoom
+capture-window "settings.save" zoom
 down 17
 key 48
 up 17
@@ -106,10 +123,21 @@ wait 200
 click "appearance.hex"
 text "#9F89FF"
 key 13
-capture accent
+capture-window "settings.save" accent
 click "appearance.reset"
 # end-accent
 click "settings.general"
+resize-tool "settings.general" 920x710
+wait 350
+capture-window "settings.save" smallSettings
+close-panel "settings.close"
+docked "toolbar.play"
+down 17
+key 188
+up 17
+detached "settings.save"
+click "settings.close"
+docked "toolbar.play"
 resize 1024x768
 wait 400
 capture narrow

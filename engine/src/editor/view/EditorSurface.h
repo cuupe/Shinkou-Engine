@@ -27,6 +27,9 @@ class EditorSurface final {
     EditorSurface();
     ~EditorSurface();
     bool submit(render::Renderer &, const ui::UiRenderList &, unsigned width, unsigned height);
+    // Owned tool windows use a WIC backing store without a scene swapchain.
+    bool present_window(void *window, const ui::UiRenderList &, unsigned width, unsigned height);
+    bool blit(void *dc);
     void release(render::Renderer &);
 };
 } // namespace shinkou::editor

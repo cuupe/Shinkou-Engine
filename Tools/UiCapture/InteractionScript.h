@@ -1,7 +1,7 @@
 #pragma once
 
-// Included in WindowCapture.cpp's anonymous namespace. Every action travels
-// through Win32 -> SDL -> InputSystem -> EditorUi; no editor command injection.
+// Included in WindowCapture.cpp's anonymous namespace. Interactions use
+// native window messages and the editor's own input queue.
 bool run_interaction_script(HWND window, const std::filesystem::path& script,
                             const std::filesystem::path& output, const std::filesystem::path& snapshot,
                             bool nativeKeyboard = false, bool queuedKeyboard = false) {
@@ -16,7 +16,12 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
     SetForegroundWindow(window);
     SetActiveWindow(window);
     SetFocus(window);
-    struct CursorRestore { POINT position{}; CursorRestore() { GetCursorPos(&position); } ~CursorRestore() { SetCursorPos(position.x,position.y); } } restoreCursor;
+    struct CursorRestore {
+        POINT position{};
+        bool restore;
+        explicit CursorRestore(bool enabled) : restore(enabled && GetCursorPos(&position)) {}
+        ~CursorRestore() { if (restore) SetCursorPos(position.x,position.y); }
+    } restoreCursor(!queuedKeyboard);
     POINT cursor{};
     HWND activeWindow=window;
     struct KeyboardQueue {
@@ -50,11 +55,9 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
             if (!SetKeyboardState(queue.state.data())) throw std::runtime_error("Editor keyboard queue state was rejected");
         }
         if (nativeKeyboard && !queuedKeyboard) {
-            // Win32's ImGui backend reads OS modifier state. Posted WM_KEYDOWN
-            // messages cannot simulate Ctrl/Shift state; use native keyboard
-            // injection only while our own editor window has foreground focus.
-            if (GetForegroundWindow()!=window) { SetForegroundWindow(window); pause(60); }
-            if (GetForegroundWindow()!=window) throw std::runtime_error("Editor lost foreground focus before native keyboard input");
+            // Restrict hardware-style injection to the target foreground window.
+            if (GetForegroundWindow()!=activeWindow) { SetForegroundWindow(activeWindow); pause(60); }
+            if (GetForegroundWindow()!=activeWindow) throw std::runtime_error("Editor lost foreground focus before native keyboard input");
             INPUT event{}; event.type=INPUT_KEYBOARD;
             event.ki.wVk=unicode?0:vk; event.ki.wScan=unicode?vk:0;
             event.ki.dwFlags=(unicode?KEYEVENTF_UNICODE:0)|(up?KEYEVENTF_KEYUP:0);
@@ -110,7 +113,11 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
             }
         }
         if (!found) throw std::runtime_error("No visible region: "+id);
-        if(surfaceWindow){activeWindow=surfaceWindow;result=surfaceRect;}
+        if(surfaceWindow){
+            if (GetWindow(surfaceWindow,GW_OWNER)!=window) throw std::runtime_error("Invalid tool owner");
+            activeWindow=surfaceWindow;
+            result=surfaceRect;
+        }
         return result;
     };
     WPARAM mouseButtons = 0;
@@ -119,9 +126,9 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
             SetForegroundWindow(activeWindow);SetActiveWindow(activeWindow);SetFocus(activeWindow);pause(150);
         }
         cursor={x,y}; POINT screen=cursor; ClientToScreen(activeWindow,&screen);
-        // SDL samples the global cursor between pumps, including while dragging.
-        // Keep that sample consistent with the targeted native motion payload.
-        SetCursorPos(screen.x,screen.y);
+        // EditorWindowInput reads the coordinates from each native message.
+        // The queued tests must not take over the user's system pointer.
+        if (!queuedKeyboard) SetCursorPos(screen.x,screen.y);
         POINT observed{};GetCursorPos(&observed);RECT bounds{};GetWindowRect(activeWindow,&bounds);
         log<<"{\"pointer\":["<<screen.x<<','<<screen.y<<"],\"observed\":["<<observed.x<<','<<observed.y<<"],\"window\":"<<reinterpret_cast<std::uintptr_t>(activeWindow)
             <<",\"hit\":"<<reinterpret_cast<std::uintptr_t>(WindowFromPoint(screen))<<",\"bounds\":["<<bounds.left<<','<<bounds.top<<','<<bounds.right<<','<<bounds.bottom<<"]}\n";
@@ -148,12 +155,45 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
         PostMessageW(activeWindow,message,message==WM_MOUSEWHEEL ? MAKEWPARAM(mouseButtons,static_cast<SHORT>(data)) : mouseButtons,MAKELPARAM(point.x,point.y));
     };
     auto capture = [&](std::string name) {
+        if(name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos)
+            throw std::runtime_error("Invalid capture name");
+        if(activeWindow!=window){
+            // Native tools have no scene swapchain. Ask their real WM_PAINT
+            // backing store for the client image, even if another window overlaps.
+            RECT rect{};
+            if(GetWindow(activeWindow,GW_OWNER)!=window || !GetClientRect(activeWindow,&rect) ||
+               rect.right<=0 || rect.bottom<=0) throw std::runtime_error("Invalid tool window");
+            BITMAPINFO info{};
+            auto &header=info.bmiHeader;
+            header.biSize=sizeof(header);
+            header.biWidth=rect.right;
+            header.biHeight=-rect.bottom;
+            header.biPlanes=1;
+            header.biBitCount=32;
+            void *pixels=nullptr;
+            HDC dc=CreateCompatibleDC(nullptr);
+            auto bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+            auto old=bitmap?SelectObject(dc,bitmap):nullptr;
+            const auto bytes=std::size_t(rect.right)*rect.bottom*4;
+            // PrintWindow transfers the DC to the owning process. A raw HDC
+            // sent across processes is not a valid painting target.
+            bool ok=bitmap && PrintWindow(activeWindow,dc,PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+            GdiFlush();
+            if(!ok)std::cerr<<"PrintWindow failed: "<<GetLastError()<<"\\n";
+            ok=ok && has_visible_pixels(static_cast<const std::uint8_t*>(pixels),bytes) &&
+                write_bitmap(output.parent_path()/(name+".bmp"),info,pixels,bytes);
+            if(old) SelectObject(dc,old);
+            if(bitmap)DeleteObject(bitmap);
+            if(dc)DeleteDC(dc);
+            if(!ok)throw std::runtime_error("Native client capture failed");
+            std::filesystem::copy_file(snapshot,output.parent_path()/(name+".state.txt"),std::filesystem::copy_options::overwrite_existing);
+            return;
+        }
         {std::ofstream target(std::filesystem::path(output).concat(".target"));target<<(activeWindow==window?0:reinterpret_cast<std::uintptr_t>(activeWindow));}
         DeleteFileW(output.wstring().c_str());PostMessageW(window,WM_COMMAND,49001,0);
         bool ready=false;
         for(int i=0;i<150;++i) { pause(20);int w{},h{};if(read_bitmap_dimensions(output,w,h)){ready=true;break;} }
         if(!ready) throw std::runtime_error("GPU capture timed out");
-        if(name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos) throw std::runtime_error("Invalid capture name");
         std::filesystem::copy_file(output,output.parent_path()/(name+".bmp"),std::filesystem::copy_options::overwrite_existing);
         std::filesystem::copy_file(snapshot,output.parent_path()/(name+".state.txt"),std::filesystem::copy_options::overwrite_existing);
     };
@@ -165,6 +205,23 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
             ++step;
             std::istringstream row(line);std::string op;row>>op;
             if(op=="wait") {int ms=200;row>>ms;pause(ms);}
+            else if(op=="menu"){
+                std::string id;row>>std::quoted(id);region("toolbar.play");
+                std::ifstream file(snapshot);std::string entry;unsigned command{};
+                while(std::getline(file,entry)){
+                    std::istringstream fields(entry);std::string kind,key;
+                    if(fields>>kind>>std::quoted(key) && kind=="menu" && key==id){fields>>command;break;}
+                }
+                if(!command || !GetMenu(window)) throw std::runtime_error("Missing enabled native menu item: "+id);
+                PostMessageW(window,WM_COMMAND,command,0);
+                pause(240);
+            }
+            else if(op=="resize-tool"){
+                std::string id,token;row>>std::quoted(id)>>token;region(id);
+                Size size{};std::wstring value(token.begin(),token.end());
+                if(activeWindow==window||!parse_size(value,size)||!resize_client(activeWindow,size))
+                    throw std::runtime_error("Tool resize failed");
+            }
             else if(op=="click"||op=="double"||op=="right"||op=="hover"||op=="sweep") {
                 std::string id;row>>std::quoted(id);const auto r=region(id);
                 pointer((r.left+r.right)/2,(r.top+r.bottom)/2);
@@ -226,6 +283,8 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
                 std::string id;row>>std::quoted(id);region(id);
                 if(activeWindow==window)throw std::runtime_error("Panel is not detached: "+id);
                 PostMessageW(activeWindow,WM_CLOSE,0,0);pause(300);
+                if(IsWindow(activeWindow))throw std::runtime_error("Tool window remained open");
+                activeWindow=window;
                 if(!IsWindow(window))throw std::runtime_error("Closing a panel closed the editor");
             } else if(op=="typed" || op=="binding") {
                 std::string name,expected;row>>std::quoted(name)>>std::quoted(expected);region("toolbar.play");
