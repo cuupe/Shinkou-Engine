@@ -12,12 +12,12 @@ if(NOT TARGET shinkou_core)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../core" "${CMAKE_CURRENT_BINARY_DIR}/shinkou_core")
 endif()
 add_library(shinkou_assets STATIC
-    src/AssetSystem.cpp
+    AssetSystem.cpp
 )
 set_target_properties(shinkou_assets PROPERTIES OUTPUT_NAME shinkou_assets)
 add_library(ShinkouEngine::Assets ALIAS shinkou_assets)
 target_include_directories(shinkou_assets PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
 )
 target_compile_features(shinkou_assets PUBLIC cxx_std_17)
 target_link_libraries(shinkou_assets PUBLIC ShinkouEngine::Core)
@@ -30,7 +30,7 @@ endif()
 
 option(SHINKOU_ASSETS_BUILD_TESTS "Build standalone asset library tests" ON)
 if(SHINKOU_ASSETS_BUILD_TESTS AND SHINKOU_BUILD_TESTS AND BUILD_TESTING)
-    add_executable(shinkou_assets_tests tests/AssetSystemTests.cpp)
+    add_executable(shinkou_assets_tests ../../tests/assets/AssetSystemTests.cpp)
     target_link_libraries(shinkou_assets_tests PRIVATE shinkou_assets)
     if(MSVC)
         target_compile_options(shinkou_assets_tests PRIVATE /UNDEBUG)
@@ -39,6 +39,6 @@ if(SHINKOU_ASSETS_BUILD_TESTS AND SHINKOU_BUILD_TESTS AND BUILD_TESTING)
     endif()
     add_test(NAME shinkou_assets_tests COMMAND shinkou_assets_tests)
 
-    add_executable(shinkou_assets_benchmarks tests/AssetSystemBenchmarks.cpp)
+    add_executable(shinkou_assets_benchmarks ../../benchmarks/AssetSystemBenchmarks.cpp)
     target_link_libraries(shinkou_assets_benchmarks PRIVATE shinkou_assets)
 endif()

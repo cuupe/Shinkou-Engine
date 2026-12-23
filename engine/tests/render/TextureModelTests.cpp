@@ -1,5 +1,5 @@
 #include "shinkou/render/TextureModel.h"
-#include "../src/render/backends/NativeTextureCache.h"
+#include "../../src/render/backends/NativeTextureCache.h"
 #include <iostream>
 #include <limits>
 

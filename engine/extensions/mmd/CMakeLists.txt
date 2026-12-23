@@ -1,0 +1,86 @@
+# Only consumers of this extension see the shinkou/mmd headers.
+add_library(shinkou_mmd STATIC src/Camera.cpp src/Motion.cpp src/Pmx.cpp)
+add_library(ShinkouEngine::MMD ALIAS shinkou_mmd)
+target_include_directories(shinkou_mmd PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shinkou_mmd PUBLIC ShinkouEngine::Engine)
+if(WIN32)
+    target_compile_definitions(shinkou_mmd PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN SHINKOU_PLATFORM_WINDOWS=1)
+endif()
+if(MSVC)
+    target_compile_options(shinkou_mmd PRIVATE /utf-8 /W4 /permissive-)
+else()
+    target_compile_options(shinkou_mmd PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE src/Motion.cpp sample/Main.cpp sample/MmdMesh.cpp sample/Stage.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
+if(NOT WIN32)
+    find_package(Iconv QUIET)
+    if(Iconv_FOUND)
+        target_link_libraries(shinkou_mmd PRIVATE Iconv::Iconv)
+        set_property(SOURCE src/Motion.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS SHINKOU_VMD_ICONV=1)
+    else()
+        message(STATUS "VMD name matching limited to ASCII without iconv")
+    endif()
+endif()
+
+install(TARGETS shinkou_mmd ARCHIVE DESTINATION lib)
+install(DIRECTORY include/ DESTINATION include)
+
+# Keep the executables beside the engine DLLs and the generated launch scripts.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+if(SHINKOU_BUILD_TESTS AND BUILD_TESTING)
+    add_executable(shinkou_mmd_cloth_tests tests/MmdClothTests.cpp)
+    target_link_libraries(shinkou_mmd_cloth_tests PRIVATE ShinkouEngine::MMD)
+    add_test(NAME shinkou_mmd_cloth_tests COMMAND shinkou_mmd_cloth_tests)
+endif()
+
+if(WIN32 AND SHINKOU_BUILD_SAMPLE)
+    add_executable(shinkou_mmd_live WIN32
+        sample/Main.cpp
+        sample/ControlPanel.cpp
+        sample/Stage.cpp
+        sample/MmdMesh.cpp)
+    target_link_libraries(shinkou_mmd_live PRIVATE ShinkouEngine::MMD shinkou_anime_pipeline ole32 windowscodecs winmm avrt)
+    if(SHINKOU_WITH_IMGUI)
+        target_include_directories(shinkou_mmd_live PRIVATE "${IMGUI_INCLUDE_DIR}")
+        target_compile_definitions(shinkou_mmd_live PRIVATE SHINKOU_MMD_IMGUI=1)
+        if(TARGET shinkou_imgui)
+            target_link_libraries(shinkou_mmd_live PRIVATE shinkou_imgui)
+        elseif(IMGUI_LIBRARY)
+            target_link_libraries(shinkou_mmd_live PRIVATE "${IMGUI_LIBRARY}")
+        endif()
+    endif()
+    enable_language(RC)
+    add_executable(shinkou_stage_bundle WIN32 EXCLUDE_FROM_ALL
+        sample/Portable.cpp sample/Portable.rc)
+    # MSVC embeds a default manifest at link time. Use our own asInvoker manifest.
+    if(MSVC)
+        target_link_options(shinkou_stage_bundle PRIVATE /MANIFEST:NO)
+    endif()
+    target_compile_features(shinkou_stage_bundle PRIVATE cxx_std_17)
+    target_compile_definitions(shinkou_stage_bundle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(shinkou_stage_bundle PRIVATE shinkou_asset_readers ole32 shell32)
+    target_include_directories(shinkou_stage_bundle PRIVATE "${miniz_SOURCE_DIR}" "${SHINKOU_MINIZ_INCLUDE_DIR}")
+    if(MINGW)
+        target_link_options(shinkou_stage_bundle PRIVATE -static -Wl,--strip-debug)
+    elseif(MSVC)
+        target_compile_options(shinkou_stage_bundle PRIVATE /utf-8)
+    endif()
+    file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_solo.cmd"
+        CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --solo %*\r\n")
+    foreach(res IN ITEMS 1080p 1440p)
+        file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_${res}.cmd"
+            CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --${res} --uncapped %*\r\n")
+    endforeach()
+    file(GENERATE OUTPUT "$<TARGET_FILE_DIR:shinkou_mmd_live>/shinkou_mmd_1440p_performance.cmd"
+        CONTENT "@start \"\" \"%~dp0$<TARGET_FILE_NAME:shinkou_mmd_live>\" --1440p --uncapped --rt-samples 1 --msaa 2 %*\r\n")
+    target_compile_definitions(shinkou_mmd_live PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(shinkou_mmd_live PRIVATE /utf-8)
+    elseif(MINGW)
+        target_link_options(shinkou_mmd_live PRIVATE -static -Wl,--strip-debug)
+    endif()
+endif()

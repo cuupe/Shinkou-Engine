@@ -2,7 +2,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     cmake_minimum_required(VERSION 3.25)
     project(ShinkouPhysics VERSION 0.1.0 LANGUAGES CXX)
     set(SHINKOU_PHYSICS_STANDALONE_PROJECT ON)
-    set(SHINKOU_ENGINE_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+    set(SHINKOU_ENGINE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
@@ -13,13 +13,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     option(SHINKOU_BUILD_TESTS "Build standalone physics tests" ON)
     list(APPEND CMAKE_MODULE_PATH "${SHINKOU_ENGINE_ROOT}/../cmake")
     include(ShinkouDependencies)
+    include(ShinkouPhysicsRuntime)
     if(SHINKOU_BUILD_TESTS)
         include(CTest)
     endif()
 endif()
 
 if(NOT DEFINED SHINKOU_ENGINE_ROOT)
-    get_filename_component(SHINKOU_ENGINE_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+    get_filename_component(SHINKOU_ENGINE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 endif()
 if(NOT DEFINED SHINKOU_BUILD_PHYSICS_EXAMPLE)
     option(SHINKOU_BUILD_PHYSICS_EXAMPLE "Build the standalone physics library example" ON)
@@ -47,7 +48,7 @@ endif()
 set_target_properties(shinkou_physics PROPERTIES OUTPUT_NAME shinkou_physics EXPORT_NAME Physics)
 add_library(ShinkouEngine::Physics ALIAS shinkou_physics)
 if(SHINKOU_BUILD_TESTS)
-    add_executable(shinkou_cloth_tests "${SHINKOU_ENGINE_ROOT}/tests/ClothSurfaceTests.cpp")
+    add_executable(shinkou_cloth_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/ClothSurfaceTests.cpp")
     target_link_libraries(shinkou_cloth_tests PRIVATE shinkou_physics)
     add_test(NAME shinkou_cloth_tests COMMAND shinkou_cloth_tests)
 endif()
@@ -81,86 +82,34 @@ if(SHINKOU_WITH_PHYSX)
 endif()
 
 if(SHINKOU_BUILD_PHYSICS_EXAMPLE)
-    add_executable(shinkou_physics_example examples/PhysicsStandaloneExample.cpp)
+    add_executable(shinkou_physics_example "${SHINKOU_ENGINE_ROOT}/samples/physics/PhysicsStandaloneExample.cpp")
     target_link_libraries(shinkou_physics_example PRIVATE shinkou_physics)
     set_target_properties(shinkou_physics_example PROPERTIES OUTPUT_NAME shinkou_physics_example)
-    if(WIN32 AND SHINKOU_WITH_PHYSX AND SHINKOU_PHYSX_ROOT)
-        file(GLOB_RECURSE SHINKOU_PHYSX_RUNTIME_DLLS LIST_DIRECTORIES false
-            "${SHINKOU_PHYSX_ROOT}/bin/*.dll"
-            "${SHINKOU_PHYSX_ROOT}/lib/*.dll")
-        foreach(SHINKOU_PHYSX_RUNTIME_DLL IN LISTS SHINKOU_PHYSX_RUNTIME_DLLS)
-            get_filename_component(SHINKOU_PHYSX_RUNTIME_NAME
-                "${SHINKOU_PHYSX_RUNTIME_DLL}" NAME)
-            add_custom_command(TARGET shinkou_physics_example POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${SHINKOU_PHYSX_RUNTIME_DLL}"
-                    "$<TARGET_FILE_DIR:shinkou_physics_example>/${SHINKOU_PHYSX_RUNTIME_NAME}"
-                VERBATIM)
-        endforeach()
-    endif()
+    shinkou_copy_physx_runtime(shinkou_physics_example)
     if(BUILD_TESTING)
         add_test(NAME shinkou_physics_example COMMAND shinkou_physics_example)
     endif()
 endif()
 
 if(SHINKOU_PHYSICS_STANDALONE_PROJECT OR BUILD_TESTING)
-    add_executable(shinkou_physics_real_scene_test examples/PhysicsRealSceneTest.cpp)
+    add_executable(shinkou_physics_real_scene_test "${SHINKOU_ENGINE_ROOT}/tests/physics/PhysicsRealSceneTest.cpp")
     target_link_libraries(shinkou_physics_real_scene_test PRIVATE shinkou_physics)
-    if(WIN32 AND SHINKOU_WITH_PHYSX AND SHINKOU_PHYSX_ROOT)
-        file(GLOB_RECURSE SHINKOU_PHYSX_RUNTIME_DLLS LIST_DIRECTORIES false
-            "${SHINKOU_PHYSX_ROOT}/bin/*.dll"
-            "${SHINKOU_PHYSX_ROOT}/lib/*.dll")
-        foreach(SHINKOU_PHYSX_RUNTIME_DLL IN LISTS SHINKOU_PHYSX_RUNTIME_DLLS)
-            get_filename_component(SHINKOU_PHYSX_RUNTIME_NAME
-                "${SHINKOU_PHYSX_RUNTIME_DLL}" NAME)
-            add_custom_command(TARGET shinkou_physics_real_scene_test POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${SHINKOU_PHYSX_RUNTIME_DLL}"
-                    "$<TARGET_FILE_DIR:shinkou_physics_real_scene_test>/${SHINKOU_PHYSX_RUNTIME_NAME}"
-                VERBATIM)
-        endforeach()
-    endif()
+    shinkou_copy_physx_runtime(shinkou_physics_real_scene_test)
     if(BUILD_TESTING)
         add_test(NAME shinkou_physics_real_scene_test COMMAND shinkou_physics_real_scene_test)
     endif()
 endif()
 
 if(SHINKOU_BUILD_PHYSICS_PERFORMANCE_TEST)
-    add_executable(shinkou_physics_dense_performance examples/PhysicsDensePerformanceTest.cpp)
+    add_executable(shinkou_physics_dense_performance "${SHINKOU_ENGINE_ROOT}/benchmarks/PhysicsDensePerformanceTest.cpp")
     target_link_libraries(shinkou_physics_dense_performance PRIVATE shinkou_physics)
-    if(WIN32 AND SHINKOU_WITH_PHYSX AND SHINKOU_PHYSX_ROOT)
-        file(GLOB_RECURSE SHINKOU_PHYSX_RUNTIME_DLLS LIST_DIRECTORIES false
-            "${SHINKOU_PHYSX_ROOT}/bin/*.dll"
-            "${SHINKOU_PHYSX_ROOT}/lib/*.dll")
-        foreach(SHINKOU_PHYSX_RUNTIME_DLL IN LISTS SHINKOU_PHYSX_RUNTIME_DLLS)
-            get_filename_component(SHINKOU_PHYSX_RUNTIME_NAME
-                "${SHINKOU_PHYSX_RUNTIME_DLL}" NAME)
-            add_custom_command(TARGET shinkou_physics_dense_performance POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${SHINKOU_PHYSX_RUNTIME_DLL}"
-                    "$<TARGET_FILE_DIR:shinkou_physics_dense_performance>/${SHINKOU_PHYSX_RUNTIME_NAME}"
-                VERBATIM)
-        endforeach()
-    endif()
+    shinkou_copy_physx_runtime(shinkou_physics_dense_performance)
 endif()
 
 if(SHINKOU_PHYSICS_STANDALONE_PROJECT AND BUILD_TESTING)
-    add_executable(shinkou_physics_world_tests "${SHINKOU_ENGINE_ROOT}/tests/PhysicsWorldTests.cpp")
+    add_executable(shinkou_physics_world_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/PhysicsWorldTests.cpp")
     target_link_libraries(shinkou_physics_world_tests PRIVATE shinkou_physics)
-    if(WIN32 AND SHINKOU_WITH_PHYSX AND SHINKOU_PHYSX_ROOT)
-        file(GLOB_RECURSE SHINKOU_PHYSX_RUNTIME_DLLS LIST_DIRECTORIES false
-            "${SHINKOU_PHYSX_ROOT}/bin/*.dll"
-            "${SHINKOU_PHYSX_ROOT}/lib/*.dll")
-        foreach(SHINKOU_PHYSX_RUNTIME_DLL IN LISTS SHINKOU_PHYSX_RUNTIME_DLLS)
-            get_filename_component(SHINKOU_PHYSX_RUNTIME_NAME
-                "${SHINKOU_PHYSX_RUNTIME_DLL}" NAME)
-            add_custom_command(TARGET shinkou_physics_world_tests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${SHINKOU_PHYSX_RUNTIME_DLL}"
-                    "$<TARGET_FILE_DIR:shinkou_physics_world_tests>/${SHINKOU_PHYSX_RUNTIME_NAME}"
-                VERBATIM)
-        endforeach()
-    endif()
+    shinkou_copy_physx_runtime(shinkou_physics_world_tests)
     add_test(NAME shinkou_physics_world_tests COMMAND shinkou_physics_world_tests)
 endif()
 
