@@ -54,11 +54,36 @@ std::string RigWorkspace::title() const {
                     : active->name;
     return actor < 0 ? asset + "   /   " + name : name;
 }
+void RigWorkspace::pin_source(AvatarTransfer::PoseSampler sampler) {
+    // Keep independently captured takes available across changes of base asset.
+    constexpr size_t capacity = 8;
+    auto old = std::find_if(sources.begin(), sources.end(), [&](const Source &s) {
+        return s.clip == active->clip && s.skeleton == active->skeleton;
+    });
+    if (old != sources.end())
+        sources.erase(old);
+    else if (sources.size() == capacity)
+        sources.erase(sources.begin());
+    sources.push_back({active->skeleton, active->clip, avatar, std::move(sampler), title()});
+    sourceIndex = sources.size() - 1;
+}
+void RigWorkspace::forget_source() {
+    if (!sources.empty()) {
+        sources.erase(sources.begin() + sourceIndex);
+        if (sourceIndex && sourceIndex == sources.size())
+            --sourceIndex;
+    }
+}
 void RigWorkspace::reset(Take take) {
     active = std::move(take);
     rows.clear();
     children.clear();
     undo.clear();
+    layers.clear();
+    generation = 0;
+    selectedLayer = 0;
+    editMask = false;
+    ++layerRevision;
     redo.clear();
     closed.clear();
     opened.clear();
@@ -78,7 +103,8 @@ void RigWorkspace::reset(Take take) {
     zoom = 1;
     start = 0;
     end = 1;
-    mode = 0;
+    if (mode != 3 || sources.empty())
+        mode = 0;
     kind = AvatarKind::Automatic;
     hasGoal = false;
     if (!active)
@@ -171,40 +197,60 @@ void EditorView::rig_seek(float time) {
     t.time = time;
     toolWindow.dirty = true;
 }
-bool EditorView::rig_apply(RigWorkspace::Clip clip, bool remember) {
+void RigWorkspace::remember() {
+
+    // Bound the history on dense baked takes as well as tiny authoring clips.
+    auto cost = [](const AnimationClip &clip) {
+        size_t bytes = clip.track_count() * sizeof(BoneTrack);
+        for (size_t i = 0; i < clip.track_count(); ++i) {
+            const auto &t = clip.track(i);
+            bytes += (t.positions.size() + t.scales.size()) * sizeof(Vec3Key) +
+                     t.rotations.size() * sizeof(QuatKey);
+            bytes += (t.positionTangents.size() + t.scaleTangents.size()) *
+                         sizeof(Tangents<math::Vec3>) +
+                     t.rotationTangents.size() * sizeof(Tangents<math::Quat>);
+        }
+        for (auto &c : clip.curves)
+            bytes += c.keys.size() * sizeof(FloatKey);
+        return bytes + clip.events.size() * sizeof(AnimationEvent);
+    };
+    std::unordered_set<const AnimationClip *> seen;
+    auto size = [&](const History &h) {
+        size_t n = seen.insert(h.clip.get()).second ? cost(*h.clip) : 0;
+        for (auto &layer : h.layers) {
+            n += layer.mask.weights.size() * sizeof(float) +
+                 layer.envelope.size() * sizeof(FloatKey);
+            if (layer.clip && seen.insert(layer.clip.get()).second)
+                n += cost(*layer.clip);
+        }
+        return n;
+    };
+    auto old = snapshot();
+    size_t bytes = size(old), keep = 0;
+    for (auto it = undo.rbegin(); it != undo.rend() && keep < 11; ++it) {
+        bytes += size(*it);
+        if (bytes > (96u << 20))
+            break;
+        ++keep;
+    }
+    undo.erase(undo.begin(), undo.end() - keep);
+    undo.push_back(std::move(old));
+    redo.clear();
+}
+bool EditorView::rig_apply(RigWorkspace::Clip clip, bool remember,
+                           std::optional<unsigned> generation) {
     auto &r = *rigView;
     if (!r.active || !clip || !clip->valid_for(*r.active->skeleton))
         return false;
     auto &t = *r.active;
-    if (r.actor < 0 && !e.modelPreviewScene_.preview_take(clip, t.time))
+    if (r.actor < 0 &&
+        !e.modelPreviewScene_.preview_take(clip, t.time, generation.value_or(r.generation)))
         return false;
-    if (remember) {
-        // Bound the history on dense baked takes as well as tiny authoring clips.
-        auto cost = [](const AnimationClip &clip) {
-            size_t bytes = clip.track_count() * sizeof(BoneTrack);
-            for (size_t i = 0; i < clip.track_count(); ++i) {
-                const auto &t = clip.track(i);
-                bytes += (t.positions.size() + t.scales.size()) * sizeof(Vec3Key) +
-                         t.rotations.size() * sizeof(QuatKey);
-                bytes += (t.positionTangents.size() + t.scaleTangents.size()) *
-                             sizeof(Tangents<math::Vec3>) +
-                         t.rotationTangents.size() * sizeof(Tangents<math::Quat>);
-            }
-            for (auto &c : clip.curves)
-                bytes += c.keys.size() * sizeof(FloatKey);
-            return bytes + clip.events.size() * sizeof(AnimationEvent);
-        };
-        size_t bytes = cost(*t.clip), keep = 0;
-        for (auto it = r.undo.rbegin(); it != r.undo.rend() && keep < 11; ++it) {
-            bytes += cost(**it);
-            if (bytes > (96u << 20))
-                break;
-            ++keep;
-        }
-        r.undo.erase(r.undo.begin(), r.undo.end() - keep);
-        r.undo.push_back(t.clip);
-        r.redo.clear();
-    }
+    if (remember)
+        r.remember();
+    if (!r.layers.empty())
+        rig_set_layers({}, 0, false);
+    r.generation = generation.value_or(r.generation);
     t.clip = std::move(clip);
     r.keyDirty = true;
     rig_seek(t.time);
@@ -217,15 +263,24 @@ void EditorView::rig_history(bool redo) {
     auto &stack = redo ? r.redo : r.undo;
     if (stack.empty())
         return;
-    auto old = r.active->clip;
-    if (rig_apply(stack.back(), false)) {
-        stack.pop_back();
-        (redo ? r.undo : r.redo).push_back(old);
-    }
+    auto old = r.snapshot();
+    const auto &target = stack.back();
+    if (target.clip != old.clip && !rig_apply(target.clip, false, target.generation))
+        return;
+    if (r.actor < 0 && !rig_set_layers(target.layers, target.selected, false))
+        return;
+    stack.pop_back();
+    (redo ? r.undo : r.redo).push_back(std::move(old));
+    r.message = redo ? tr("Redo") : tr("Undo");
 }
 void EditorView::rig_edit(KeyAction action, float dest, const math::Transform *overrideValue) {
     auto &r = *rigView;
     auto &t = *r.active;
+    if (!r.layers.empty()) {
+        r.message = label("Bake or remove the layers before editing keys",
+                          "请先烘焙或移除混合层，再编辑关键帧");
+        return;
+    }
     auto clip = std::make_shared<AnimationClip>(*t.clip);
     auto v = overrideValue ? *overrideValue : rig_pose().local[r.selected];
     r.select_key_times();
@@ -245,8 +300,9 @@ void EditorView::rig_edit(KeyAction action, float dest, const math::Transform *o
 void EditorView::rig_file(bool save) {
     auto &r = *rigView;
     auto &t = *r.active;
-    const auto relative = std::filesystem::u8path(r.path + ".sanm");
-    const auto profile = std::filesystem::u8path(r.path + ".avatar");
+    const auto path = r.output_path();
+    const auto relative = std::filesystem::u8path(path + ".sanm");
+    const auto profile = std::filesystem::u8path(path + ".avatar");
     std::string error;
     if (r.saving.valid())
         return;
@@ -262,14 +318,17 @@ void EditorView::rig_file(bool save) {
             r.message = label("Unable to capture motion", "无法捕获求解姿态");
             return;
         }
-        auto solved = std::filesystem::u8path(r.path + ".solved.sanm");
+        auto solved = std::filesystem::u8path(path + ".solved.sanm");
+        auto mix = std::filesystem::u8path(path + ".smix");
+        if (!r.layers.empty())
+            e.expect_editor_file_change(mix.generic_u8string());
         e.expect_editor_file_change(relative.generic_u8string());
         if (sampler)
             e.expect_editor_file_change(solved.generic_u8string());
         r.message = label("Saving motion…", "正在保存动作…");
         r.saving = std::async(
             std::launch::async,
-            [relative, solved, files = e.fileSystem_,
+            [relative, solved, mix, layers = r.layers, files = e.fileSystem_,
              source = AnimationSource{t.skeleton, t.clip, std::move(settings), std::move(sampler)},
              failure = label("Invalid animation or export budget exceeded",
                              "动画无效或超出导出预算")]() mutable {
@@ -287,7 +346,22 @@ void EditorView::rig_file(bool save) {
                     result.saved = path.generic_u8string();
                     return true;
                 };
-                if (saveTake(relative, *source.clip) && source.sample) {
+                std::ostringstream project(std::ios::binary);
+                if (!layers.empty() && !write_layers(project, *source.skeleton, layers)) {
+                    result.error = failure;
+                    return result;
+                }
+                if (!saveTake(relative, *source.clip))
+                    return result;
+                if (!layers.empty()) {
+                    if (!files.write_text_atomic(mix, project.str(), &result.error)) {
+                        result.error =
+                            result.saved + " · " + (result.error.empty() ? failure : result.error);
+                        return result;
+                    }
+                    result.saved += " + " + mix.filename().u8string();
+                }
+                if (source.sample) {
                     AnimationAsset evaluated;
                     if (!source.import(evaluated) || !saveTake(solved, evaluated.clip))
                         result.error = result.saved + "  ·  " +
@@ -347,7 +421,7 @@ void EditorView::rig_file(bool save) {
                         r.map();
                     }
                 }
-                r.message = label("Loaded ", "已读取 ") + r.path + ".sanm";
+                r.message = label("Loaded ", "已读取 ") + path + ".sanm";
                 return;
             }
         }
@@ -356,8 +430,10 @@ void EditorView::rig_file(bool save) {
                     ? label("Clip incompatible or over budget", "骨架不兼容或片段超过预算")
                     : error;
 }
-void EditorView::rig_transfer() {
+void EditorView::rig_transfer(bool addLayer) {
+    rigView->job = addLayer ? RigWorkspace::Job::AddLayer : RigWorkspace::Job::Transfer;
     auto &r = *rigView;
+    r.jobRevision = r.layerRevision;
     r.destination = r.active;
     r.startClip = r.active->clip;
     r.avatar.limits.clear();
@@ -365,9 +441,9 @@ void EditorView::rig_transfer() {
         r.avatar.limits.push_back(limit);
     r.message = label("Retargeting…", "正在重定向…");
     r.work = std::async(std::launch::async,
-                        [src = r.source, dst = r.active->skeleton, from = r.sourceAvatar,
-                         to = r.avatar, clip = r.sourceClip, fix = r.poseCorrection,
-                         feet = r.plantFeet, sampler = r.sampler] {
+                        [src = r.source().skeleton, dst = r.active->skeleton,
+                         from = r.source().avatar, to = r.avatar, clip = r.source().clip,
+                         fix = r.poseCorrection, feet = r.plantFeet, sampler = r.source().sampler] {
                             AvatarTransfer transfer;
                             auto result = std::make_shared<AnimationClip>();
                             if (!transfer.bind(*src, from, *dst, to, fix))

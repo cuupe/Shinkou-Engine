@@ -80,15 +80,20 @@ void EditorView::rig_preview(Box b) {
         auto parent = s.parents[i];
         while (parent != InvalidBone && !r.visible[parent])
             parent = s.parents[parent];
-        if (parent != InvalidBone)
-            line(r.projected[parent], r.projected[i], c.dim, 1.25f);
+        if (parent != InvalidBone) {
+            const bool mask = r.mode == 3 && r.selectedLayer < r.layers.size();
+            float weight = mask ? r.layers[r.selectedLayer].mask.at(BoneIndex(i)) : 0.f;
+            line(r.projected[parent], r.projected[i],
+                 weight > .999f ? c.success : weight > 0 ? c.accent : c.dim,
+                 1.25f + 2.5f * weight);
+        }
     }
     for (auto &joint : r.avatar.joints)
         if (joint.bone != InvalidBone && r.avatar.kind == AvatarKind::Humanoid) {
             auto p = r.projected[joint.bone];
             canvas.rect({p.x - 2, p.y - 2, 4, 4}, c.accent, 2);
         }
-    int depth = r.mode == 1 ? r.depth : 1;
+    int depth = r.mode == 1 ? r.depth : (r.mode == 3 ? 0 : 1);
     for (auto i = r.selected; depth-- && s.parents[i] != InvalidBone; i = s.parents[i])
         line(r.projected[s.parents[i]], r.projected[i], c.warning, 3);
     auto tip = r.projected[r.selected];

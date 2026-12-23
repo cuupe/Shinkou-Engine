@@ -202,6 +202,8 @@ inline bool rig_signature(const Skeleton &rig, std::uint32_t &result) {
     return writer.valid;
 }
 
+bool emit(std::ostream &, std::uint32_t tag, const Writer &);
+bool receive(std::istream &, std::uint32_t tag, Reader &);
 bool encode_rig(Writer &, const Skeleton &);
 bool decode_rig(Reader &, Skeleton &);
 bool encode_profile(Writer &, const AvatarProfile &);

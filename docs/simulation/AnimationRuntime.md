@@ -96,6 +96,35 @@ const auto &pose = animation.pose();
 
 在 Windows x64、MinGW GCC 15.2、Release、单线程下，用 64 个角色、每个 96 骨骼和 180 帧跑三次独立基准。包含源姿态矩阵更新时，普通重定向中位数约为每秒 9.94 万姿态，启用双脚接触后约为 6.89 万姿态。运行 `engine/benchmarks/animation` 的 `shinkou_animation_benchmarks` 可复测，结果不含渲染或文件导入。
 
+### 骨骼蒙版和动作层
+
+使用 `AnimationLayers.h` 将一个或多个动作层绑定给 `Animator` 或 `AnimationController`。下面的函数为已绑定基础动作的角色添加上身覆盖，保留腿部行走。传入的片段必须已按目标骨架的索引与绑定姿态制作。异骨架输入先用 `AvatarTransfer` 重定向。片段本身不携带源骨架，不能只靠轨道数判断兼容。
+
+```cpp
+#include "shinkou/animation/AnimationLayers.h"
+
+using namespace shinkou::animation;
+bool overlay(Animator &player, const Avatar &avatar,
+             std::shared_ptr<const AnimationClip> wave) {
+    auto *rig = player.skeleton();
+    MotionLayer layer;
+    if (!rig || !player.clip() || !layer.mask.select(*rig, avatar, BodyRegion::Upper))
+        return false;
+    layer.clip = std::move(wave);
+    layer.channels = {false, true, false};
+    layer.envelope = {{0, 0}, {.15f, 1}, {.85f, 1}, {1, 0}};
+    auto plan = AnimationLayers::compile(*rig, {layer});
+    return plan && player.set_layers(plan) && player.set_layer_weight(0, .8f);
+}
+```
+
+- `AvatarMask` 空数组表示全身。用 `weights.assign(rig.bone_count(), 0)` 清空，再用 `paint(rig, joint, .6f, true)` 给整条分支赋权。末项为 `false` 时只写指定关节。人形预设按 Avatar 槽位选分支，包含中间辅助骨。上身从脊柱开始，下身包含髋与双腿分支，根骨不会因下身预设自动选中。
+- 最多 32 层依次合成。覆盖在前一结果和采样值间插值。叠加使用局部位置、缩放差和相对旋转，基准为绑定姿态，`firstFrame` 可换成动作首帧。位置、旋转、缩放可分别关闭。所有参与片段都没有键的通道保持下层值。每层有效权重为实例权重、蒙版和 `envelope` 的乘积。乘数键按基础片段归一化时间严格递增，首尾之外保持端值。时间、键值和权重均在 0 到 1 之间。
+- 默认与基础片段同步相位。`syncPhase = false` 用基础片段当前秒数除以来源时长，混合空间采用加权时长。相位乘 `speed` 后加以周期计的 `offset`，再执行单次截断、循环或往返。基础片段换片、循环或跳转也会改变层时钟。事件、标量曲线和运行时根运动提取归基础片段。若要求烘焙后根轨道不变，请从蒙版排除根骨或关闭相关通道。
+- `clip` 和 `space` 二选一。混合空间沿用下节的点和三角形，由 `set_layer_parameter(index, {x, y})` 控制。计划共享只读片段或空间，空间借用的骨架和采样片段须在使用期间存活且不可修改。编译时跳过静音层、全零乘数和零权重关节。每个实例有独立的权重、参数和游标。只调整权重或参数无需重新编译，下次求值时生效，常驻片段暂停时可用 `update(0)`。层叠加在基础过渡之后，最终只传播一次骨骼层级。中断过渡时保留叠层前的姿态，防止重复叠加。
+- `set_layers(nullptr)` 移除计划。重新绑定骨架也会清空计划，直接换基础片段会保留。分页基础片段由 `AnimationPage::evaluate` 采样，附加层需常驻。编译失败返回空指针，绑定前应先检查，避免意外清空旧计划。
+- `write_mask` 和 `read_mask` 读写 `.smask`，`write_layers` 和 `read_layers` 读写 `.smix`。文件使用骨架签名与校验值，载荷上限 32 MiB。分层文件内嵌各层片段、蒙版、通道、时钟和曲线，基础片段另存。参数混合空间只在运行时绑定。`bake_layers` 使用计划默认权重和参数离线采样，默认 60 Hz，保留事件、标量曲线和未参与混合的原始通道及切线。受影响通道以采样键近似，中间时刻和阶跃边缘可能与实时混合有差异。
+
 ### 混合、重定向与约束
 
 - `AnimationBlendSpace.h` 的一维点按横坐标排序，二维点使用显式三角形，顺逆时针均可。域外投影到最近边，重叠时采用首个覆盖三角形。令每个实例持有 `BlendSpaceCursors cursors(rig.bone_count())` 和预分配 Pose，调用 `space.sample({speed, direction}, phase, pose, cursors)`。使用共同的 0 到 1 相位，至多混合三个片段，旋转以最大权重样本为半球基准。循环相位、事件和根运动由控制播放的宿主管理。
@@ -173,19 +202,20 @@ if (!animations.bind_stream(owner, cache))
 
 ## 验证记录和复现
 
-Windows x64、MinGW GCC 15.2、C++17、Debug 增量构建。核心构建关闭 VRM 与 MMD，运行 59 项无窗口测试。另一配置同时启用 VRM 和 MMD，关闭 ImGui，运行两项扩展测试。下表的图形后端结果来自此前的验收。原生管线的对照条件见[联合验收](SkinningIntegration.md#验收记录)。
+Windows x64、MinGW GCC 15.2、C++17、Debug 增量构建。核心构建关闭 VRM 与 MMD，运行 60 项无窗口测试。另一配置同时启用 VRM 和 MMD，关闭 ImGui，运行两项扩展测试。下表的图形后端结果来自此前的验收。原生管线的对照条件见[联合验收](SkinningIntegration.md#验收记录)。
 
 | 检查入口 | 主要覆盖 | 结果 |
 | --- | --- | --- |
+| AnimationLayerTests.cpp | 分区权重、叠加与覆盖、时钟、混合空间、过渡中断、分页、烘焙、读写与 64 个并行实例 | 通过 |
 | AnimationAssetTests.cpp | 自包含与旧版分页、损坏输入、无窗口预览、资源释放、128 个并行实例、压缩误差、矩阵对照 | 通过 |
 | AnimationTests.cpp | 插值、事件、根运动、过渡、IK、重定向、蒙皮、文件读页、损坏页、异步取消、ECS 缺页保持与中断淡入 | 通过 |
-| EditorModelPreviewSceneTests.cpp | 播放、暂停、跳转、相机、快照 | 通过 |
+| EditorModelPreviewSceneTests.cpp | 播放、暂停、跳转、相机、快照、蒙版层权重预览、动作源和烘焙路径 | 通过 |
 | EditorGltfPreviewTests.cpp | glTF/GLB 共享网格多节点、插值、权重和形变、无效数据与取消 | 通过 |
 | EditorModelPreviewTests.cpp | OBJ 回归、FBX 刚性动画和双关节权重、预算回退 | 通过 |
 | AvatarTests.cpp | 编号骨架推断、参考旋转、扭转分配、限位、长链与多目标 IK | 通过 |
 | EditorModelPreviewRendererTests.cpp | DX11、DX12、Vulkan 隐藏窗口预览、动画更新和读回 | 此前通过，本轮未运行 |
 
-扩展构建的 `shinkou_mmd_cloth_tests <model.pmx> <motion.vmd> <output.sanm>` 可导出 0.8 秒的求解片段，按 60 Hz 对比首尾在内的 49 个姿态。`shinkou_vrm_tests <project> --export <motion.fbx> <a.vrm> <b.vrm> <c.vrm>` 将重定向结果写到测试项目根目录。用单独的测试目录保存输出。关闭扩展的 `shinkou_animation_asset_tests` 可接收多个原生文件路径，检查重新打开、编辑、烘焙、双向传递和矩阵有限性。三套 MMD 与三套 VRM 组合得到 30 对有方向的传递，每对抽查 25 个时刻。这项检查不评估视觉自然度。
+扩展构建的 `shinkou_mmd_cloth_tests <model.pmx> <motion.vmd> <output.sanm>` 可导出 0.8 秒的求解片段，按 60 Hz 对比首尾在内的 49 个姿态。`shinkou_vrm_tests <project> --export <motion.fbx> <a.vrm> <b.vrm> <c.vrm>` 将重定向结果写到测试项目根目录。用单独的测试目录保存输出。关闭扩展的 `shinkou_animation_asset_tests` 可接收多个原生文件路径，检查重新打开、编辑、烘焙、双向传递和矩阵有限性。三套 MMD 与三套 VRM 组合得到 30 对有方向的传递，每对抽查 25 个时刻，逐关节比较上身覆盖后的局部变换和基础动作保留的通道。这项检查不评估视觉自然度。
 
 ### 独立 CPU 基准
 
@@ -199,22 +229,23 @@ cmake --build out/animation-bench --parallel 1
 
 另建目录并给 CMake 传入 `-DSHINKOU_ANIMATION_SCALAR=ON` 可禁用姿态矩阵的显式 SSE2 路径。两组使用相同输入和校验值。线性通道的旋转误差设为 0.001 弧度时，基准动作额外移除 1,213 个键，四页文件从 145,212 字节降至 122,092 字节，原始键处最大角误差 0.00099946 弧度。
 
-本次独立 Release 基准采用单线程、64 个角色，每个 96 根骨骼。片长 1 秒，每通道 61 个原始键，折叠 11,460 个重复键。分段文件 145,212 字节，共 4 页。蒙皮段独立使用 8,192 个顶点，每顶点四个影响。各段预热后计时 180 帧。加 `--quick` 可缩短至 8 帧。
+本次独立 Release 基准采用单线程、64 个角色，每个 96 根骨骼。片长 1 秒，每通道 61 个原始键，折叠 11,460 个重复键。分段文件 145,212 字节，共 4 页。蒙皮段独立使用 8,192 个顶点，每顶点四个影响。双层用例在子树 2 上使用覆盖层，子树 5 上使用相对首帧的叠加层，包含基础采样、层采样和层级计算。各段预热后计时 180 帧。加 `--quick` 可缩短至 8 帧。
 
 每种实现运行三轮，表中为单线程每秒处理量的中位数。标量列使用可移植的姿态矩阵代码，编译器仍可能自动向量化。两列的基准校验输出一致。
 
 | 工作负载 | SSE2 | 标量对照 |
 | --- | ---: | ---: |
-| 人形重定向含输入 FK，次 | 80,716 | 71,914 |
-| 人形重定向含脚部锁定，次 | 61,984 | 52,004 |
-| FABRIK 求解含姿态重置，次 | 173,973 | 139,078 |
-| 缓存命中后的姿态求值，根骨骼 | 22,547,000 | 20,834,300 |
-| 从内存解码动画页，页 | 15,871 | 15,911 |
-| 每帧时钟、采样和层级求值，角色更新 | 233,508 | 211,019 |
-| 四帧错峰，角色更新 | 859,933 | 742,479 |
-| 一维双片段混合及层级计算，根骨骼 | 16,254,400 | 13,398,500 |
-| 通用重定向及层级计算，根骨骼 | 14,145,400 | 12,293,700 |
-| 构建 3×4 调色板，关节 | 192,000,000 | 169,412,000 |
-| CPU 位置蒙皮，顶点 | 97,018,200 | 98,111,700 |
+| 人形重定向含输入 FK，次 | 101,623 | 92,945 |
+| 人形重定向含脚部锁定，次 | 76,598 | 66,212 |
+| FABRIK 求解含姿态重置，次 | 213,429 | 183,125 |
+| 缓存命中后的姿态求值，根骨骼 | 31,441,000 | 25,679,900 |
+| 从内存解码动画页，页 | 20,112 | 18,548 |
+| 每帧时钟、采样和层级求值，角色更新 | 291,597 | 223,112 |
+| 每帧含两个蒙版动作层，角色更新 | 119,562 | 115,331 |
+| 四帧错峰，角色更新 | 1,004,600 | 937,958 |
+| 一维双片段混合及层级计算，根骨骼 | 16,452,400 | 15,413,400 |
+| 通用重定向及层级计算，根骨骼 | 15,992,600 | 16,768,600 |
+| 构建 3×4 调色板，关节 | 222,968,000 | 226,772,000 |
+| CPU 位置蒙皮，顶点 | 125,147,000 | 116,174,000 |
 
 错峰数据包含只推进逻辑的角色，内存解码不包含磁盘读取。每项独立测量，不能相加或推算整机帧率和旧版提速。发布前需固定机器与素材重复运行，记录中位数、尾帧、内存峰值和稳态分配。

@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/animation/AnimationLayers.h"
 #include "shinkou/animation/RigTake.h"
 #include <future>
 #include <unordered_map>
@@ -16,24 +17,61 @@ struct RigWorkspace {
         std::size_t matches{};
         float ratio{};
         bool contactsUnavailable{};
+        std::vector<animation::MotionLayer> layers{};
     };
     Take active, model;
-    std::vector<Clip> undo, redo;
-    std::shared_ptr<const animation::Skeleton> source;
-    Clip sourceClip;
-    animation::AvatarTransfer::PoseSampler sampler;
+    struct History {
+        Clip clip;
+        std::vector<animation::MotionLayer> layers;
+        std::size_t selected{};
+        unsigned generation{};
+    };
+    std::vector<History> undo, redo;
+    History snapshot() const {
+        return {active->clip, layers, selectedLayer, generation};
+    }
+    void remember();
+    unsigned layerRevision{}, jobRevision{}, generation{};
+    std::string output_path() const {
+        if (!generation)
+            return path;
+        return path + ".baked" + (generation == 1 ? std::string{} : std::to_string(generation));
+    }
+    bool editMask{};
+    float keyWeight{1};
+    float barLeft{}, barWidth{};
+    struct Source {
+        std::shared_ptr<const animation::Skeleton> skeleton;
+        Clip clip;
+        animation::Avatar avatar;
+        animation::AvatarTransfer::PoseSampler sampler;
+        std::string name;
+    };
+    std::vector<Source> sources;
+    std::size_t sourceIndex{};
+    const Source &source() const {
+        static const Source empty;
+        return sources.empty() ? empty : sources[sourceIndex];
+    }
+    void pin_source(animation::AvatarTransfer::PoseSampler);
+    void forget_source();
     bool plantFeet{true};
-    animation::Avatar sourceAvatar, avatar;
+    animation::Avatar avatar;
     animation::AvatarHints manual;
     animation::AvatarKind kind{};
     struct SaveResult {
         std::string saved, error;
     };
     std::future<SaveResult> saving;
+    enum class Job { Transfer, AddLayer, Bake, LoadLayers };
+    Job job{};
+    std::size_t selectedLayer{};
+    std::vector<animation::MotionLayer> layers;
+    bool branch{true};
     std::future<Result> work;
     std::weak_ptr<animation::RigTake> destination;
     Clip startClip;
-    std::string path, sourceName, message, filter, slotFilter;
+    std::string path, message, filter, slotFilter;
     std::vector<std::vector<animation::BoneIndex>> children;
     std::unordered_set<animation::BoneIndex> closed, opened;
     std::vector<Row> rows;

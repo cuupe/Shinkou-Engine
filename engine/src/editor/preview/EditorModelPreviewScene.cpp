@@ -106,6 +106,7 @@ void EditorModelPreviewScene::set_snapshot(
 void EditorModelPreviewScene::clear_animation() noexcept {
     animator_ = {};
     edited_.reset();
+    bakeGeneration_ = 0;
     skinPalette_.clear();
     transformedVertices_.reset();
     transformedNormals_.reset();
@@ -142,10 +143,15 @@ bool EditorModelPreviewScene::select_animation(std::int32_t index) noexcept {
     if (!animation.cpuPlayable || !animation.cpuClip ||
         !animator_.set_clip(animation.cpuClip.get()))
         return false;
+    if (animator_.layers()) {
+        animator_.set_layers({});
+        animator_.evaluate();
+    }
     animator_.set_playback_mode(animation::PlaybackMode::Loop);
     animator_.play();
     animationIndex_ = index;
     edited_.reset();
+    bakeGeneration_ = 0;
     animationRevision_ = animationRevision_ == std::numeric_limits<std::uint64_t>::max()
                              ? 1
                              : animationRevision_ + 1;
@@ -154,12 +160,27 @@ bool EditorModelPreviewScene::select_animation(std::int32_t index) noexcept {
 }
 
 bool EditorModelPreviewScene::preview_take(std::shared_ptr<const animation::AnimationClip> clip,
-                                           float time) {
+                                           float time, unsigned bakeGeneration) {
     if (!snapshot_ || !clip || !animator_.set_clip(clip.get()))
         return false;
     edited_ = std::move(clip);
+    bakeGeneration_ = bakeGeneration;
     animator_.pause();
     seek_animation(time);
+    return true;
+}
+
+bool EditorModelPreviewScene::preview_weight(std::size_t index, float value) {
+    return animator_.set_layer_weight(index, value) && preview_layers(animator_.layers());
+}
+
+bool EditorModelPreviewScene::preview_layers(std::shared_ptr<const animation::AnimationLayers> layers) {
+    if (!animator_.clip() || !animator_.set_layers(std::move(layers)))
+        return false;
+    animator_.evaluate();
+    animationRevision_ = animationRevision_ == std::numeric_limits<std::uint64_t>::max()
+                             ? 1 : animationRevision_ + 1;
+    rebuild_projection();
     return true;
 }
 

@@ -1,4 +1,4 @@
-#include "shinkou/animation/AnimationBlendSpace.h"
+#include "shinkou/animation/AnimationLayers.h"
 #include "shinkou/animation/AnimationRig.h"
 #include "shinkou/animation/AnimationStream.h"
 #include "shinkou/animation/Avatar.h"
@@ -191,6 +191,27 @@ int main(int argc, char **argv) {
         return crowd[i % actors].pose().model.back().m[12];
     };
     measure("full_actor", frames, actors, update);
+    MotionLayer upper;
+    upper.clip = std::make_shared<AnimationClip>(walk);
+    upper.weight = .75f;
+    upper.offset = .2f;
+    upper.playback = PlaybackMode::Loop;
+    upper.mask.weights.resize(bones);
+    if (!upper.mask.paint(rig, 2, 1, true))
+        return 6;
+    auto arm = upper;
+    arm.mode = LayerMode::Additive;
+    arm.firstFrame = true;
+    arm.mask.weights.assign(bones, 0);
+    if (!arm.mask.paint(rig, 5, .5f, true))
+        return 6;
+    auto plan = AnimationLayers::compile(rig, {upper, arm});
+    for (auto &actor : crowd)
+        if (!plan || !actor.set_layers(plan))
+            return 6;
+    measure("two_masked_layers_actor", frames, actors, update);
+    for (auto &actor : crowd)
+        actor.set_layers(nullptr);
     for (std::size_t i = 0; i < actors; ++i)
         system.set_interval(crowd[i], 4, static_cast<std::uint32_t>(i));
     measure("staggered_actor_interval_4", frames, actors, update);

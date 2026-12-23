@@ -108,6 +108,10 @@ bool Animator::set_skeleton(const Skeleton &skeleton) noexcept {
         return false;
     cancel_fade();
     clear_step();
+    // Rebinding also invalidates the compiled joint indices if a rig was edited in place.
+    layers_.reset();
+    layerStates_.clear();
+    unlayered_.clear();
     skeleton_ = &skeleton;
     pose_.reset_to_bind_pose(skeleton);
     cursors_.assign(skeleton.bone_count(), SampleCursor{});
@@ -144,11 +148,11 @@ void Animator::cross_fade_validated(const AnimationClip &clip, float seconds, fl
         clip_ = &clip;
         seek(startTime);
     } else {
-        // On interruption freeze the composed result, not an unbounded stack of previous clips.
+        // Freeze the base transition on interruption. The new frame applies the layers once.
         if (!clip_ || transitioning()) {
             if (dirty_)
                 evaluate();
-            fadeSource_ = pose_.local;
+            fadeSource_ = layers_ && clip_ ? unlayered_ : pose_.local;
             outgoing_ = nullptr;
         } else {
             outgoing_ = clip_;

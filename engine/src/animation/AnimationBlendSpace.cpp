@@ -127,7 +127,8 @@ BlendWeights BlendSpace::weights(math::Vec2 parameter) const noexcept {
     if (points_.empty() || !math::IsFinite(parameter.x) || !math::IsFinite(parameter.y))
         return {};
     if (triangles_.empty()) {
-        const auto upper = std::upper_bound(points_.begin(), points_.end(), parameter.x,
+        const auto upper = std::upper_bound(
+            points_.begin(), points_.end(), parameter.x,
             [](float x, const BlendPoint &point) { return x < point.parameter.x; });
         if (upper == points_.begin())
             return segment(points_.front(), points_.front(), 0);
@@ -156,6 +157,38 @@ BlendWeights BlendSpace::weights(math::Vec2 parameter) const noexcept {
     return nearest_edge(points_, triangles_, parameter);
 }
 
+void detail::dominant_first(BlendWeights &blend) noexcept {
+    // Anchor the quaternion hemisphere on the strongest contributing clip.
+    for (std::size_t i = 1; i < blend.count; ++i)
+        if (blend.samples[i].weight > blend.samples[0].weight)
+            std::swap(blend.samples[0], blend.samples[i]);
+}
+math::Transform detail::sample_mixture(const Skeleton &skeleton, const BlendWeights &blend,
+                                       std::size_t bone, float phase,
+                                       SampleCursor *cursors) noexcept {
+    const auto read = [&](std::size_t i) {
+        return detail::sample_bone(skeleton, *blend.samples[i].clip, bone,
+                                   phase * blend.samples[i].clip->duration(), cursors[i]);
+    };
+    const auto first = read(0);
+    if (blend.count == 1) {
+        return first;
+    }
+    const float w = blend.samples[0].weight;
+    const auto reference = unit_orientation(first.rotation);
+    math::Transform result{first.position * w, reference * w, first.scale * w};
+    for (std::size_t i = 1; i < blend.count; ++i) {
+        const auto next = read(i);
+        const float weight = blend.samples[i].weight;
+        const auto q = unit_orientation(next.rotation);
+        result.position += next.position * weight;
+        result.scale += next.scale * weight;
+        const float signedWeight = math::Dot(reference, q) < 0 ? -weight : weight;
+        result.rotation = result.rotation + q * signedWeight;
+    }
+    result.rotation = unit_orientation(result.rotation);
+    return result;
+}
 bool BlendSpace::sample(math::Vec2 parameter, float normalizedTime, Pose &output,
                         BlendSpaceCursors &cursors) const noexcept {
     const auto count = cursors.size();
@@ -166,43 +199,14 @@ bool BlendSpace::sample(math::Vec2 parameter, float normalizedTime, Pose &output
     auto blend = weights(parameter);
     if (!blend.count)
         return false;
-    // Anchor the quaternion hemisphere on the strongest contributing clip.
-    for (std::size_t i = 1; i < blend.count; ++i)
-        if (blend.samples[i].weight > blend.samples[0].weight)
-            std::swap(blend.samples[0], blend.samples[i]);
+    detail::dominant_first(blend);
     const float phase = math::Clamp01(normalizedTime);
-    float times[3]{};
-    for (std::size_t i = 0; i < blend.count; ++i) {
+    for (std::size_t i = 0; i < blend.count; ++i)
         if (blend.samples[i].clip->track_count() != count)
             return false;
-        times[i] = phase * blend.samples[i].clip->duration();
-    }
-
-    for (std::size_t bone = 0; bone < count; ++bone) {
-        const auto read = [&](std::size_t i) {
-            return detail::sample_bone(*skeleton_, *blend.samples[i].clip, bone, times[i],
-                                       cursors[bone][i]);
-        };
-        const auto first = read(0);
-        if (blend.count == 1) {
-            output.local[bone] = first;
-            continue;
-        }
-        const float w = blend.samples[0].weight;
-        const auto reference = unit_orientation(first.rotation);
-        math::Transform result{first.position * w, reference * w, first.scale * w};
-        for (std::size_t i = 1; i < blend.count; ++i) {
-            const auto next = read(i);
-            const float weight = blend.samples[i].weight;
-            const auto q = unit_orientation(next.rotation);
-            result.position += next.position * weight;
-            result.scale += next.scale * weight;
-            const float signedWeight = math::Dot(reference, q) < 0 ? -weight : weight;
-            result.rotation = result.rotation + q * signedWeight;
-        }
-        result.rotation = unit_orientation(result.rotation);
-        output.local[bone] = result;
-    }
+    for (std::size_t bone = 0; bone < count; ++bone)
+        output.local[bone] =
+            detail::sample_mixture(*skeleton_, blend, bone, phase, cursors[bone].data());
     detail::build_models(*skeleton_, output);
     return true;
 }

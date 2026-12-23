@@ -32,6 +32,7 @@ class BlendSpace {
     std::vector<BlendTriangle> triangles_;
 
   public:
+    const Skeleton *skeleton() const noexcept { return skeleton_; }
     // 1D points are sorted by x at bind time. Duplicate x coordinates are invalid.
     bool bind_1d(const Skeleton &skeleton, std::vector<BlendPoint> points);
     // Supply triangles as indices into points, in either winding. First match wins on overlap.

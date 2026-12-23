@@ -107,10 +107,7 @@ bool decode_profile(Reader &r, const Skeleton &s, AvatarProfile &p) {
         r.get(q);
     return r.valid && p.valid_for(s);
 }
-} // namespace detail::animation_stream
-namespace {
-using namespace detail::animation_stream;
-constexpr std::uint32_t skeletonTag = 0x4c4b5353, avatarTag = 0x50564153;
+
 bool emit(std::ostream &out, std::uint32_t tag, const Writer &body) try {
     Writer prefix;
     prefix.word(tag);
@@ -130,7 +127,9 @@ bool receive(std::istream &in, std::uint32_t tag, Reader &body) try {
 } catch (const std::ios_base::failure &) {
     return false;
 }
-} // namespace
+} // namespace detail::animation_stream
+using namespace detail::animation_stream;
+constexpr std::uint32_t skeletonTag = 0x4c4b5353, avatarTag = 0x50564153;
 bool write_skeleton(std::ostream &out, const Skeleton &s) {
     Writer body;
     return s.bone_count() && s.valid() && encode_rig(body, s) && emit(out, skeletonTag, body);

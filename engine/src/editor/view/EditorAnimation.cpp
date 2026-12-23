@@ -233,6 +233,10 @@ void EditorView::animation_window(Box bounds) {
             r.actor = -1;
             edit = {};
             r.reset(r.model);
+            r.generation = e.modelPreviewScene_.bake_generation();
+            if (auto plan = e.modelPreviewScene_.animator().layers())
+                for (std::size_t i = 0; i < plan->size(); ++i)
+                    r.layers.push_back(plan->layer(i));
             if (auto p = model->avatarProfile) {
                 r.kind = p->kind;
                 r.manual = p->overrides;
@@ -319,7 +323,7 @@ void EditorView::rig_window(Box b) {
         [this](World &) { rig_file(false); }, false, !r.saving.valid());
     button(
         {w - 100, 7, 90, row}, "rig.save",
-        (r.actor < 0 && r.path + ".sanm" == e.assetBrowser_.selection)
+        (r.actor < 0 && r.output_path() + ".sanm" == e.assetBrowser_.selection)
             ? tr("Save")
             : label("Save copy", "保存副本"),
         [this](World &) { rig_file(true); }, true, !r.saving.valid());
@@ -349,7 +353,7 @@ void EditorView::rig_window(Box b) {
     canvas.rect({0, y, w, 1}, c.line);
     rig_tracks({0, y + 1, w, b.height - y - row - 1});
     canvas.rect({0, b.height - row, w, row}, c.raised);
-    text({12, b.height - row, w - 208, row}, r.message.empty() ? r.path + ".sanm" : r.message,
+    text({12, b.height - row, w - 208, row}, r.message.empty() ? r.output_path() + ".sanm" : r.message,
          c.dim, ui::TextAlign::Start, 12);
     text({w - 195, b.height - row, 181, row},
          detail::number(t.time) + " / " + detail::number(t.clip->duration()) + " s", c.fg,

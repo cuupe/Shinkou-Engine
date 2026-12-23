@@ -441,6 +441,10 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         start = mouse;
         dragged = false;
         pressed = focus = id;
+        if (id == "mix.weightbar") {
+            rig_weight(true);
+            return;
+        }
         if (id == "preview.skeleton" && rigView)
             rigView->orbiting = false;
         if (auto it = ranges.find(id); it != ranges.end()) {
@@ -488,6 +492,10 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
             return;
         }
         if (!toolId.empty()) {
+            if (pressed == "mix.weightbar") {
+                rig_weight(false);
+                return;
+            }
             if (pressed == "preview.skeleton" && rigView) {
                 if (std::abs(mouse.x - start.x) + std::abs(mouse.y - start.y) > 3)
                     rigView->orbiting = true;
@@ -534,6 +542,12 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         if (event.control != "mouse:left")
             return;
         scrollDrag.clear();
+        if (pressed == "mix.weightbar" && rigView) {
+            rig_weight(false);
+            rig_set_layers(rigView->layers, rigView->selectedLayer, false);
+            pressed.clear();
+            return;
+        }
         if (activeRange) {
             range_input();
             e.finish_inspector_edit();

@@ -10,6 +10,8 @@ target_sources(shinkou_engine PRIVATE
     engine/src/animation/FootPlant.cpp
     engine/src/animation/RigTake.cpp
     engine/src/animation/AnimationBlendSpace.cpp
+    engine/src/animation/AnimationLayers.cpp
+    engine/src/animation/AnimationMask.cpp
     engine/src/animation/AnimationController.cpp
     engine/src/animation/AnimationPlayback.cpp
     engine/src/animation/AnimationRig.cpp
@@ -51,6 +53,7 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/view/EditorProfiler.cpp
     engine/src/editor/view/EditorAnimation.cpp
     engine/src/editor/view/EditorRig.cpp
+    engine/src/editor/view/EditorRigLayers.cpp
     engine/src/editor/view/EditorRigInspector.cpp
     engine/src/editor/view/EditorRigPreview.cpp
     engine/src/editor/view/EditorViewInput.cpp

@@ -1,9 +1,12 @@
 #include "shinkou/editor/EditorModelPreviewScene.h"
+#include "shinkou/animation/AnimationLayers.h"
 
 #include <cassert>
 #include <iostream>
 #include <memory>
 #include <vector>
+
+#include "../../src/editor/view/RigWorkspace.h"
 
 namespace {
 
@@ -110,6 +113,53 @@ int main() {
     assert(scene.state() && !scene.state()->animationPlaying);
     scene.seek_animation(0.25f);
     assert(scene.state() && scene.state()->animationTime > 0.24f && scene.state()->animationTime < 0.26f);
+    using namespace shinkou::animation;
+    auto clip = std::make_shared<AnimationClip>(1);
+    clip->track(0).positions = {{0, {4, 0, 0}}};
+    MotionLayer layer;
+    layer.clip = clip;
+    auto stack = AnimationLayers::compile(*scene.snapshot()->animationSkeleton, {layer});
+    const auto original = scene.state()->transformedVertices;
+    if (!stack || !scene.preview_layers(stack) || !scene.preview_weight(0, .25f) ||
+        scene.animator().playing() || scene.animator().time() != .25f ||
+        std::abs(scene.state()->transformedVertices->front().x - original->front().x - 1) > .0001f ||
+        !scene.preview_layers({}) || scene.animator().pose().local.front().position.x != 0 ||
+        !scene.preview_layers(stack) || !scene.select_animation(0) || scene.animator().layers())
+        return 2;
+    // The animation window retains independent sources when switching the base asset.
+    shinkou::editor::RigWorkspace workspace;
+    for (int i = 0; i < 9; ++i) {
+        auto take = std::make_shared<RigTake>();
+        take->skeleton = scene.snapshot()->animationSkeleton;
+        take->clip = take->original = std::make_shared<AnimationClip>(1);
+        take->name = std::to_string(i);
+        workspace.reset(take);
+        workspace.pin_source({});
+    }
+    workspace.pin_source({});
+    if (workspace.sources.size() != 8 || workspace.source().clip != workspace.active->clip)
+        return 3;
+    workspace.path = "assets/clip";
+    workspace.generation = 1;
+    if (workspace.output_path() != "assets/clip.baked" || !scene.preview_take(clip, 0, 1) ||
+        scene.bake_generation() != 1 || !scene.select_animation(0) || scene.bake_generation())
+        return 7;
+    workspace.mode = 3;
+    workspace.layers.push_back(layer);
+    workspace.remember();
+    workspace.layers[0].weight = .1f;
+    if (workspace.undo.back().layers[0].weight != layer.weight || workspace.undo.back().generation != 1)
+        return 4;
+    workspace.reset({});
+    workspace.forget_source();
+    if (workspace.output_path() != "assets/clip" || workspace.mode != 3 || !workspace.layers.empty() || !workspace.undo.empty() ||
+        workspace.source().name.back() != '7')
+        return 5;
+    while (!workspace.sources.empty())
+        workspace.forget_source();
+    if (workspace.source().clip)
+        return 6;
+    scene.pause_animation();
     scene.toggle_animation();
     assert(scene.state() && scene.state()->animationPlaying);
     std::cout << "Editor model preview scene passed\n";

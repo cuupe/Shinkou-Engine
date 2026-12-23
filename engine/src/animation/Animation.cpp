@@ -321,23 +321,26 @@ bool Animator::evaluate_tracks(const AnimationClip *page, const AnimationClip *o
                 outgoing_time(), outgoingCursors_[i]) : fadeSource_[i];
             t = math::Blend(from, t, alpha);
         }
-        if (i == root_ && removeRoot_) {
-            const auto rest = bind(*skeleton_, i);
-            if (rootChannels_.x)
-                t.position.x = rest.position.x;
-            if (rootChannels_.y)
-                t.position.y = rest.position.y;
-            if (rootChannels_.z)
-                t.position.z = rest.position.z;
-            if (rootChannels_.rotation == RootRotation::Full)
-                t.rotation = rest.rotation;
-            else if (rootChannels_.rotation == RootRotation::Yaw) {
-                const auto yaw = detail::yaw_component(t.rotation *
-                    math::Conjugate(math::Normalize(rest.rotation)));
-                t.rotation = math::Normalize(math::Conjugate(yaw) * t.rotation);
-            }
-        }
         pose_.local[i] = t;
+    }
+    if (layers_)
+        apply_layers();
+    if (root_ < count && removeRoot_) {
+        auto &t = pose_.local[root_];
+        const auto rest = bind(*skeleton_, root_);
+        if (rootChannels_.x)
+            t.position.x = rest.position.x;
+        if (rootChannels_.y)
+            t.position.y = rest.position.y;
+        if (rootChannels_.z)
+            t.position.z = rest.position.z;
+        if (rootChannels_.rotation == RootRotation::Full)
+            t.rotation = rest.rotation;
+        else if (rootChannels_.rotation == RootRotation::Yaw) {
+            const auto yaw = detail::yaw_component(t.rotation *
+                math::Conjugate(math::Normalize(rest.rotation)));
+            t.rotation = math::Normalize(math::Conjugate(yaw) * t.rotation);
+        }
     }
     build_models(*skeleton_, pose_);
     dirty_ = false;
@@ -391,15 +394,8 @@ bool blend_layers(const Skeleton &skeleton, const Pose &base, math::ConstArrayVi
             if (!w)
                 continue;
             const auto &t = layer.pose->local[i];
-            if (layer.mode == LayerMode::Override) {
-                result = math::Blend(result, t, w);
-            } else {
-                const auto ref = layer.reference ? layer.reference->local[i] : bind(skeleton, i);
-                const auto delta = math::Conjugate(math::Normalize(ref.rotation)) * t.rotation;
-                result.position += (t.position - ref.position) * w;
-                result.rotation = math::Normalize(result.rotation * math::Slerp({}, delta, w));
-                result.scale += (t.scale - ref.scale) * w;
-            }
+            const auto ref = layer.reference ? layer.reference->local[i] : bind(skeleton, i);
+            result = detail::mix_local(result, t, ref, layer.mode, w);
         }
         output.local[i] = result;
     }

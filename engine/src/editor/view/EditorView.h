@@ -61,9 +61,17 @@ class EditorView final {
     void rig_pointer();
     void rig_edit(animation::KeyAction, float destination = 0,
                   const math::Transform *value = nullptr);
-    bool rig_apply(RigWorkspace::Clip, bool remember = true);
+    bool rig_apply(RigWorkspace::Clip, bool remember = true,
+                   std::optional<unsigned> generation = {});
     void rig_file(bool save);
-    void rig_transfer();
+    void rig_transfer(bool addLayer = false);
+    void rig_mix_panel(Box);
+    void rig_add_layer(RigWorkspace::Clip);
+    void rig_mix_bake();
+    bool rig_set_layers(std::vector<animation::MotionLayer>, std::size_t selection, bool remember = true);
+    void rig_pin();
+    void rig_weight(bool first);
+    void rig_mix_file(bool save, bool mask);
     const animation::Pose &rig_pose() const;
     void rig_switch(int);
     void rig_history(bool);

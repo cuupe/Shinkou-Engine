@@ -17,7 +17,26 @@ std::string lower(std::string s) {
     return s;
 }
 } // namespace
+void EditorView::rig_pin() {
+    auto &r = *rigView;
+    auto sampler =
+        r.actor >= 0 ? e.scenePreview_->capture_motion(r.actor) : AvatarTransfer::PoseSampler{};
+    if (r.active->nativeCurves && !sampler) {
+        r.message = label("Cannot capture the native pose", "无法捕获原生动作姿态");
+        return;
+    }
+    r.pin_source(std::move(sampler));
+    r.message = r.mode == 3 ? label("Source pinned · Select the base and add a layer",
+                                    "动作源已保留 · 选择基础动作后添加层")
+                            : label("Select a destination asset · Apply motion",
+                                    "请选择目标模型，然后点击应用动作");
+}
 void EditorView::rig_solve() {
+    if (!rigView->layers.empty()) {
+        rigView->message =
+            label("Bake or remove the layers before IK", "请先烘焙或移除混合层，再求解 IK");
+        return;
+    }
     auto &r = *rigView;
     auto &t = *r.active;
     auto &s = *t.skeleton;
@@ -83,11 +102,24 @@ void EditorView::rig_inspector(Box b) {
             result = r.work.get();
         } catch (...) {
             r.startClip.reset();
-            r.message = label("Motion transfer failed", "动作重定向失败");
+            r.message = label("Animation job failed", "动画处理失败");
             return;
         }
-        if (r.destination.lock() == r.active && r.startClip == t.clip) {
-            if (result.clip && rig_apply(result.clip)) {
+        if (r.destination.lock() == r.active && r.startClip == t.clip &&
+            r.jobRevision == r.layerRevision) {
+            if (r.job == RigWorkspace::Job::LoadLayers) {
+                r.message =
+                    !result.layers.empty() && rig_set_layers(std::move(result.layers), 0)
+                        ? label("Layer stack restored", "已读取混合层")
+                        : label("Missing or incompatible layer file", "分层文件不存在或不兼容");
+            } else if (r.job == RigWorkspace::Job::Bake) {
+                r.message = result.clip && rig_apply(result.clip, true, r.generation + 1)
+                                ? label("Baked · Save to ", "已烘焙 · 将另存到 ") +
+                                      r.output_path() + ".sanm"
+                                : label("Bake failed or over budget", "烘焙失败或超出预算");
+            } else if (r.job == RigWorkspace::Job::AddLayer && result.clip) {
+                rig_add_layer(result.clip);
+            } else if (result.clip && rig_apply(result.clip)) {
                 rangeStart = 0;
                 rangeEnd = 1;
                 rig_seek(0);
@@ -116,18 +148,25 @@ void EditorView::rig_inspector(Box b) {
     canvas.begin_clip(b);
     canvas.rect(b, c.panel);
     canvas.rect({b.x, b.y, 1, b.height}, c.line);
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
         button(
-            {x + i * w / 3, y, w / 3 - 3, row}, "rig.tab." + std::to_string(i),
-            i == 0   ? label("Joint · FK", "关节 · FK")
-            : i == 1 ? label("Constraints · IK", "约束 · IK")
-                     : "Avatar",
+            {x + i * w / 4, y, w / 4 - 3, row}, "rig.tab." + std::to_string(i),
+            i == 0   ? label("Joint FK", "关节 FK")
+            : i == 1 ? label("IK", "约束 IK")
+            : i == 2 ? std::string("Avatar")
+                     : label("Blend", "混合"),
             [this, i](World &) {
                 rigView->mode = i;
                 scroll["rig.slots"].offset = 0;
             },
             r.mode == i);
     y += row + gap;
+    if (r.mode == 3) {
+        rig_mix_panel({x, y, w, std::max(0.f, b.bottom() - y - 4)});
+        canvas.end_clip();
+        clip = old;
+        return;
+    }
     auto info = [&](std::string title, std::string value) {
         text({x, y, w * .32f, row}, title, c.dim, ui::TextAlign::Start, 12);
         text({x + w * .32f, y, w * .68f, row}, value, c.fg, ui::TextAlign::Start, 12);
@@ -236,7 +275,7 @@ void EditorView::rig_inspector(Box b) {
                 m = m == Interpolation::Step ? Interpolation::Linear : Interpolation::Step;
                 rig_apply(next);
             },
-            false, mode != Interpolation::CubicSpline);
+            false, r.layers.empty() && mode != Interpolation::CubicSpline);
         y += row + 2;
         info(label("Keys", "通道键数"),
              std::to_string(r.keyTimes.size()) + "   ·   " +
@@ -423,35 +462,20 @@ void EditorView::rig_inspector(Box b) {
         y += row + 3;
         button(
             {x, y, w * .36f, row}, "avatar.pin", label("Set source", "设为动作源"),
-            [this](World &) {
-                auto &r = *rigView;
-                auto sampler = r.actor >= 0 ? e.scenePreview_->capture_motion(r.actor)
-                                            : AvatarTransfer::PoseSampler{};
-                if (r.active->nativeCurves && !sampler) {
-                    r.message = label("Cannot capture the native pose", "无法捕获原生动作姿态");
-                    return;
-                }
-                r.sampler = std::move(sampler);
-                r.source = r.active->skeleton;
-                r.sourceClip = r.active->clip;
-                r.sourceAvatar = r.avatar;
-                r.sourceName = r.title();
-                r.message = label("Select a destination asset · Apply motion",
-                                  "请选择目标模型，然后点击应用动作");
-            },
-            false, r.avatar.ready());
+            [this](World &) { rig_pin(); }, false, r.layers.empty());
         button(
             {x + w * .37f, y, w * .35f, row}, "avatar.apply", label("Retarget", "应用动作"),
             [this](World &) { rig_transfer(); }, true,
-            r.avatar.ready() && r.sourceClip && !r.work.valid() &&
-                r.sourceAvatar.kind == r.avatar.kind);
+            r.layers.empty() && r.avatar.ready() && r.source().clip && !r.work.valid() &&
+                r.source().avatar.kind == r.avatar.kind);
         button(
             {x + w * .73f, y, w * .27f, row}, "avatar.fix", label("Align", "姿势校正"),
             [this](World &) { rigView->poseCorrection = !rigView->poseCorrection; },
             r.poseCorrection, human);
         y += row + 2;
         text({x, y, w * .71f, row},
-             label("Source  ", "源  ") + (r.sourceClip ? r.sourceName : label("Not set", "未设置")),
+             label("Source  ", "源  ") +
+                 (r.source().clip ? r.source().name : label("Not set", "未设置")),
              c.dim, ui::TextAlign::Start, 12);
         button(
             {x + w * .73f, y, w * .27f, row}, "avatar.feet", label("Foot lock", "脚部锁定"),
@@ -490,9 +514,10 @@ void EditorView::rig_inspector(Box b) {
         canvas.begin_clip(area);
         clip = area;
         auto query = lower(r.slotFilter);
-        const auto &slots = !human && r.sourceAvatar.kind == AvatarKind::Generic && r.sourceClip
-                                ? r.sourceAvatar.joints
-                                : r.avatar.joints;
+        const auto &slots =
+            !human && r.source().avatar.kind == AvatarKind::Generic && r.source().clip
+                ? r.source().avatar.joints
+                : r.avatar.joints;
         for (auto &slot : slots) {
             if (!query.empty() && lower(slot.slot).find(query) == std::string::npos)
                 continue;

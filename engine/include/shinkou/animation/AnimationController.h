@@ -79,6 +79,15 @@ class AnimationController {
     bool bind(const Skeleton &, AnimationStateMachine &&) = delete;
     bool bind(Skeleton &&, const AnimationStateMachine &) = delete;
 
+    bool set_layers(std::shared_ptr<const AnimationLayers> layers) {
+        return animator_.set_layers(std::move(layers));
+    }
+    bool set_layer_weight(std::size_t layer, float weight) noexcept {
+        return animator_.set_layer_weight(layer, weight);
+    }
+    bool set_layer_parameter(std::size_t layer, math::Vec2 value) noexcept {
+        return animator_.set_layer_parameter(layer, value);
+    }
     bool set_float(std::size_t index, float value) noexcept;
     bool set_bool(std::size_t index, bool value) noexcept;
     bool trigger(std::size_t index) noexcept;

@@ -1,4 +1,5 @@
 #include "shinkou/animation/AnimationAsset.h"
+#include "shinkou/animation/AnimationLayers.h"
 #include "shinkou/animation/AnimationEcs.h"
 #include "shinkou/animation/AnimationOptimization.h"
 #include "shinkou/animation/AnimationStream.h"
@@ -332,7 +333,41 @@ void cross_rigs(const std::vector<Snapshot> &files) {
             Pose pose;
             pose.resize(d.bone_count());
             check(transfer.bind(s, a, d, b) && transfer.matched() >= 15, "cross bind");
+            auto overlay = std::make_shared<AnimationClip>();
+            check(transfer.bake(*player.clip(), *overlay, 24), "retarget layer");
+            MotionLayer upper;
+            upper.clip = overlay;
+            check(upper.mask.select(d, b, BodyRegion::Upper) && upper.mask.at(b.bone("spine")) &&
+                      !upper.mask.at(b.bone("hips")) && !upper.mask.at(b.bone("leftFoot")) &&
+                      !upper.mask.at(b.bone("rightFoot")), "upper mask excludes locomotion");
+            auto stack = AnimationLayers::compile(d, {upper});
+            auto &base = *destination->animations->front().cpuClip;
+            Animator mixed(d), lower(d), top(d);
+            check(stack && mixed.set_clip(&base) && mixed.set_layers(stack) && lower.set_clip(&base)
+                      && top.set_clip(overlay.get()), "mixed playback");
             for (unsigned n = 0; n <= 24; ++n) {
+                auto time = base.duration() * n / 24.f;
+                mixed.seek(time);
+                lower.seek(time);
+                top.seek(base.duration() > 0 ? time / base.duration() * overlay->duration() : 0);
+                for (size_t i = 0; i < d.bone_count(); ++i) {
+                    auto expected = lower.pose().local[i];
+                    if (upper.mask.at(BoneIndex(i))) {
+                        auto &channels = overlay->track(i);
+                        auto &value = top.pose().local[i];
+                        if (!channels.positions.empty())
+                            expected.position = value.position;
+                        if (!channels.rotations.empty())
+                            expected.rotation = value.rotation;
+                        if (!channels.scales.empty())
+                            expected.scale = value.scale;
+                    }
+                    auto a = math::TransformMatrix(expected);
+                    auto actual = math::TransformMatrix(mixed.pose().local[i]);
+                    for (size_t j = 0; j < 16; ++j)
+                        check(std::abs(actual.m[j] - a.m[j]) < 1e-5f * (1 + std::abs(a.m[j])),
+                              "masked layer changed wrong joint or channel");
+                }
                 player.seek(player.clip()->duration() * n / 24.f);
                 check(transfer.apply(player.pose(), pose, scratch), "cross apply");
                 for (auto &m : pose.model)
@@ -343,7 +378,7 @@ void cross_rigs(const std::vector<Snapshot> &files) {
         }
     }
     if (count)
-        std::cout << count << " directed rig pairs, 25 poses per pair verified.\n";
+        std::cout << count << " directed rig pairs, 25 poses and upper-body masks per pair verified.\n";
 }
 } // namespace
 int main(int argc, char **argv) try {

@@ -164,6 +164,7 @@ struct RootMotion {
 };
 
 class AnimationResource;
+class AnimationLayers;
 enum class RootRotation : std::uint8_t { Full, Yaw, None };
 struct RootMotionChannels {
     bool x{true}, y{true}, z{true};
@@ -174,6 +175,16 @@ struct RootMotionChannels {
 // source until release or the next bind_resource, including when copied into ECS.
 class Animator {
     friend class AnimationController;
+    friend class AnimationLayers;
+    struct LayerState {
+        std::vector<SampleCursor> cursors;
+        math::Vec2 parameter{};
+        float weight{};
+    };
+    std::shared_ptr<const AnimationLayers> layers_;
+    std::vector<LayerState> layerStates_;
+    std::vector<math::Transform> unlayered_;
+    void apply_layers() noexcept;
     friend class AnimationPage;
     bool evaluate_tracks(const AnimationClip *page, const AnimationClip *outgoingPage) noexcept;
     void cross_fade_validated(const AnimationClip &clip, float seconds, float startTime);
@@ -217,6 +228,12 @@ class Animator {
     // Retain reusable per-instance buffers. A new binding starts playing at zero.
     bool bind_resource(std::shared_ptr<const AnimationResource>);
     void release() noexcept;
+    // Share the immutable plan. Each actor owns the controls and sampling cursors.
+    // Changes are visible on the next evaluation, including update(0) for paused actors.
+    bool set_layers(std::shared_ptr<const AnimationLayers>);
+    const auto &layers() const noexcept { return layers_; }
+    bool set_layer_weight(std::size_t index, float weight) noexcept;
+    bool set_layer_parameter(std::size_t index, math::Vec2 value) noexcept;
     bool set_skeleton(const Skeleton &skeleton) noexcept;
     bool set_clip(const AnimationClip *clip) noexcept;
     bool cross_fade(const AnimationClip &clip, float seconds, float startTime = 0);
