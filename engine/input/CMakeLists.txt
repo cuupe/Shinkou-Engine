@@ -44,6 +44,10 @@ target_include_directories(shinkou_input
 )
 target_compile_features(shinkou_input PRIVATE cxx_std_17)
 target_link_libraries(shinkou_input PRIVATE SDL3::SDL3-static)
+if(WIN32)
+    target_link_libraries(shinkou_input PRIVATE ole32 dxguid)
+    target_compile_definitions(shinkou_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 target_compile_definitions(shinkou_input PRIVATE SHINKOU_INPUT_BUILDING_DLL=1)
 
 if(MSVC)

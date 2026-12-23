@@ -3,6 +3,13 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gamepad.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <objbase.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -113,6 +120,35 @@ struct ShinkouInputHandle {
 };
 
 namespace {
+bool initialize_input_subsystems() {
+    // Initialize the video thread (including COM on Windows) before gamepads.
+    if (!SDL_Init(SDL_INIT_EVENTS | SDL_INIT_VIDEO))
+        return false;
+#if defined(_WIN32)
+    // SDL's Windows joystick driver unregisters device notifications even
+    // when DirectInput failed before registration. Check activation first,
+    // leaving XInput/HID and an explicit host driver choice untouched.
+    bool fallback = false;
+    if (!SDL_WasInit(SDL_INIT_JOYSTICK) && !SDL_GetHint(SDL_HINT_JOYSTICK_DIRECTINPUT)) {
+        IDirectInput8W *device = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_DirectInput8, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_IDirectInput8W, reinterpret_cast<void **>(&device)))) {
+            device->Release();
+        } else {
+            fallback = SDL_SetHint(SDL_HINT_JOYSTICK_DIRECTINPUT, "0");
+        }
+    }
+#endif
+    const bool ready = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+#if defined(_WIN32)
+    if (fallback)
+        SDL_ResetHint(SDL_HINT_JOYSTICK_DIRECTINPUT);
+#endif
+    if (!ready)
+        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS);
+    return ready;
+}
+
 SDL_Window *attach_native_window(void *native) {
     if (!native)
         return nullptr;
@@ -426,7 +462,7 @@ SHINKOU_INPUT_API int SHINKOU_INPUT_CALL shinkou_input_initialize(ShinkouInputHa
         return 0;
     if (input->initialized)
         return 1;
-    if (!SDL_Init(SDL_INIT_EVENTS | SDL_INIT_GAMEPAD | SDL_INIT_VIDEO))
+    if (!initialize_input_subsystems())
         return 0;
     input->window = attach_native_window(input->native_window);
     if (input->window)
