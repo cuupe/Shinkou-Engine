@@ -55,7 +55,11 @@ def pmx_textures(model):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--build", type=Path, default=Path("out/build/editor"))
+    build = Path("out/build/editor")
+    preset = Path("out/build/mingw-debug")
+    if not (build/"shinkou_mmd_live.exe").is_file() and (preset/"shinkou_mmd_live.exe").is_file():
+        build = preset
+    parser.add_argument("--build", type=Path, default=build)
     parser.add_argument("--assets", type=Path, default=Path("D:/Assets"))
     parser.add_argument("--solo", type=Path, default=Path.home()/"Desktop/review")
     parser.add_argument("--sdk", type=Path, default=Path("out/ngx-sdk"))
