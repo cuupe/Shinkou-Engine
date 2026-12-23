@@ -112,7 +112,42 @@ void test_panel_document_and_json() {
 
 } // namespace
 
+void test_typed_controls() {
+    ComponentDocument controls;
+    auto *check = controls.emplace<CheckBox>("flag", "Flag", true);
+    check->click();
+    assert(!check->checked());
+    auto *on = controls.emplace<Switch>("power", "Power");
+    on->click();
+    assert(on->checked());
+    auto *choice = controls.emplace<ComboBox>("choice");
+    assert(choice->set_items({"A", "B", "C"}, 1));
+    assert(!choice->set_items({"x"}, 2));
+    int changes = 0;
+    choice->set_event_callback([&](ComponentEvent &e) {
+        assert(e.text == "C");
+        ++changes;
+    });
+    assert(choice->move_selection(1) && changes == 1);
+    choice->set_enabled(false);
+    assert(!choice->move_selection(-1));
+    controls.emplace<TabBar>("tabs")->set_items({"Scene", "Game"});
+    controls.emplace<RadioGroup>("quality")->set_items({"Low", "High"});
+    controls.emplace<ListBox>("items")->set_items({"alpha", "beta"});
+    controls.emplace<Label>("title", "Settings");
+    auto *numeric = controls.emplace<NumberBox>("n");
+    assert(numeric->set_range(-100, 100) && numeric->set_step(.25f));
+    assert(numeric->nudge(12) && numeric->value() == 3.f);
+    controls.emplace<ProgressBar>("loading", .25f);
+    ComponentDocument restored;
+    auto before = serialize_json(controls, false);
+    assert(deserialize_json(before, restored));
+    assert(serialize_json(restored, false) == before);
+    for (auto &control : controls.components())
+        assert(serialize_json(*control->clone(), false) == serialize_json(*control, false));
+}
 int main() {
+    test_typed_controls();
     test_button_and_state();
     test_slider();
     test_text_and_rich_text();

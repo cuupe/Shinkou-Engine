@@ -1,4 +1,5 @@
 #include "shinkou/editor/EditorWorldViewport.h"
+#include "shinkou/editor/EditorScenePreview.h"
 #include "shinkou/render/Renderer.h"
 #include "shinkou/ui/Performance.h"
 #include <algorithm>
@@ -122,7 +123,8 @@ bool EditorWorldViewport::render(render::Renderer &renderer, const shinkou::Worl
                                  std::uint32_t width, std::uint32_t height,
                                  const std::vector<EditorModelSceneInstance> &instances,
                                  bool showGrid, const render::RenderView *overrideView,
-                                 const EditorViewportSettings *settings) {
+                                 const EditorViewportSettings *settings,
+                                 EditorScenePreview *preview, bool game) {
     ui::UiTimer timer(ui::UiStage::Scene);
     if (!width || !height || width > 16384 || height > 16384)
         return false;
@@ -150,6 +152,13 @@ bool EditorWorldViewport::render(render::Renderer &renderer, const shinkou::Worl
         depth_ = nextDepth;
         colorDesc_ = color;
         depthDesc_ = depth;
+    }
+    if (preview && preview->active() && overrideView) {
+        auto camera = *overrideView;
+        if (!preview->record(renderer, color_, width, height, camera, game))
+            return false;
+        scene_.extract(world, renderer, float(width) / height, &camera);
+        return true;
     }
     scene_.extract(world, renderer, static_cast<float>(width) / height, overrideView);
     forward_.build(renderer, scene_, color_, colorDesc_, depth_, depthDesc_);

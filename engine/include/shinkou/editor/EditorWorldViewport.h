@@ -25,6 +25,7 @@ void navigate_editor_camera(render::CameraComponent &camera, math::Transform &tr
 
 // Each docked view owns its framebuffer and frame uniforms. The world image
 // is sampled by the editor compositor at native pixel density, independently of the swapchain.
+class EditorScenePreview;
 class EditorWorldViewport final {
     render::ResourceHandle color_{}, depth_{};
     render::TextureDesc colorDesc_{}, depthDesc_{};
@@ -40,7 +41,8 @@ class EditorWorldViewport final {
     bool render(render::Renderer &, const shinkou::World &, std::uint32_t width,
                 std::uint32_t height, const std::vector<EditorModelSceneInstance> &,
                 bool showGrid = false, const render::RenderView *overrideView = nullptr,
-                const EditorViewportSettings *settings = nullptr);
+                const EditorViewportSettings *settings = nullptr,
+                EditorScenePreview *preview = nullptr, bool game = false);
     ObjectId pick(const shinkou::World &, const render::Renderer &,
                   const std::vector<EditorModelSceneInstance> &, math::Vec2 localPixels) const;
     void release(render::Renderer &);

@@ -87,6 +87,8 @@ void ControlPanel::rebuild_fonts() {
 
 void ControlPanel::open(render::Renderer &renderer, void *hwnd) {
     IMGUI_CHECKVERSION();
+    if (ImGui::GetCurrentContext() || renderer.imgui_ready())
+        throw std::runtime_error("An ImGui game context is already active");
     ImGui::CreateContext();
     renderer_=&renderer;
     window_=hwnd;
@@ -123,12 +125,12 @@ void ControlPanel::draw(Controls &c, PanelFrame &p, std::ostream *trace) {
     ImGui_ImplWin32_NewFrame();
     NewFrame();
     const auto tr=[&](const char *zh,const char *en) {return chinese_?zh:en;};
-    const auto size=GetIO().DisplaySize;
+    const auto size=p.embedded ? ImVec2(float(p.width),float(p.height)) : GetIO().DisplaySize;
     const float u=scale_;
     const auto aspect=std::clamp(size.x/(760*u),.94f,1.f);
     const float gap=std::min(18*u,size.x*.023f);
     const float width=std::max(1.f,std::min(size.x-2*gap,(c.minimized?148.f:344.f)*u*aspect));
-    SetNextWindowPos({gap,gap});
+    SetNextWindowPos({p.originX+gap,p.originY+gap});
     SetNextWindowSize({width,0});
     SetNextWindowSizeConstraints({width,0},{width,std::max(44*u,size.y-2*gap)});
     const auto flags=ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
@@ -184,7 +186,12 @@ void ControlPanel::draw(Controls &c, PanelFrame &p, std::ostream *trace) {
                 if (pair(tabs[i],i==c.tab,w)) c.tab=i;
             }
             Separator();
-            if (c.tab==0) {
+            if (c.tab==0 && p.embedded) {
+                TextDisabled("%s   %ux%u",tr("输出","Output"),p.width,p.height);
+                slider(tr("泛光","Bloom"),c.bloom,0,1.8f);
+                Checkbox(tr("体积雾","Volumetric fog"),&c.fog);
+                slider(tr("雾强度","Density"),c.fogDensity,0,.06f,"%.3f");
+            } else if (c.tab==0) {
                 const char *names[]={tr("原生","Native"),tr("DLSS 质量","DLSS Quality"),
                     tr("DLSS 平衡","DLSS Balanced"),tr("DLSS 性能","DLSS Performance"),"DLAA"};
                 const D modes[]={D::Off,D::Quality,D::Balanced,D::Performance,D::DLAA};
@@ -284,14 +291,23 @@ void ControlPanel::draw(Controls &c, PanelFrame &p, std::ostream *trace) {
             p.toggleMute=pair(!p.hasAudio?tr("无音轨","No audio"):
                               p.muted?tr("开声音","Unmute"):tr("静音","Mute"),false,w);
             EndDisabled();
-            SameLine();
-            p.switchDance=pair(p.solo?tr("三人舞","Trio"):tr("独舞","Solo"),false,w);
+            if(!p.embedded){
+                SameLine();
+                p.switchDance=pair(p.solo?tr("三人舞","Trio"):tr("独舞","Solo"),false,w);
+            }
             labels+=3;
         }
     }
     End();
     Render();
     auto *data=GetDrawData();
+    if(p.embedded) for (int i=0;i<data->CmdListsCount;++i) {
+        for (auto &cmd : data->CmdLists[i]->CmdBuffer) {
+            auto &clip=cmd.ClipRect;
+            clip.x=std::max(clip.x,p.originX); clip.y=std::max(clip.y,p.originY);
+            clip.z=std::min(clip.z,p.originX+p.width); clip.w=std::min(clip.w,p.originY+p.height);
+        }
+    }
     renderer_->set_imgui_draw_data(data);
     if (trace) {
         int commands=0;

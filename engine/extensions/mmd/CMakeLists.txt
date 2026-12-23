@@ -13,7 +13,7 @@ else()
     target_compile_options(shinkou_mmd PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set_property(SOURCE src/Motion.cpp sample/Main.cpp sample/MmdMesh.cpp sample/Stage.cpp
+    set_property(SOURCE src/Motion.cpp sample/Main.cpp stage/MmdMesh.cpp stage/Stage.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 if(NOT WIN32)
@@ -38,22 +38,28 @@ if(SHINKOU_BUILD_TESTS AND BUILD_TESTING)
     add_test(NAME shinkou_mmd_cloth_tests COMMAND shinkou_mmd_cloth_tests)
 endif()
 
-if(WIN32 AND SHINKOU_BUILD_SAMPLE)
-    add_executable(shinkou_mmd_live WIN32
-        sample/Main.cpp
-        sample/ControlPanel.cpp
-        sample/Stage.cpp
-        sample/MmdMesh.cpp)
-    target_link_libraries(shinkou_mmd_live PRIVATE ShinkouEngine::MMD shinkou_anime_pipeline ole32 windowscodecs winmm avrt)
+if(WIN32 AND (SHINKOU_BUILD_SAMPLE OR SHINKOU_BUILD_EDITOR))
+    add_library(shinkou_stage STATIC stage/ControlPanel.cpp stage/Stage.cpp stage/MmdMesh.cpp)
+    target_link_libraries(shinkou_stage PUBLIC ShinkouEngine::MMD shinkou_anime_pipeline ole32 windowscodecs winmm avrt shell32)
+    target_include_directories(shinkou_stage PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/stage")
+    target_compile_definitions(shinkou_stage PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(shinkou_stage PRIVATE /utf-8)
+    endif()
     if(SHINKOU_WITH_IMGUI)
-        target_include_directories(shinkou_mmd_live PRIVATE "${IMGUI_INCLUDE_DIR}")
-        target_compile_definitions(shinkou_mmd_live PRIVATE SHINKOU_MMD_IMGUI=1)
+        target_include_directories(shinkou_stage PRIVATE "${IMGUI_INCLUDE_DIR}")
+        target_compile_definitions(shinkou_stage PUBLIC SHINKOU_MMD_IMGUI=1)
         if(TARGET shinkou_imgui)
-            target_link_libraries(shinkou_mmd_live PRIVATE shinkou_imgui)
+            target_link_libraries(shinkou_stage PRIVATE shinkou_imgui)
         elseif(IMGUI_LIBRARY)
-            target_link_libraries(shinkou_mmd_live PRIVATE "${IMGUI_LIBRARY}")
+            target_link_libraries(shinkou_stage PRIVATE "${IMGUI_LIBRARY}")
         endif()
     endif()
+endif()
+
+if(WIN32 AND SHINKOU_BUILD_SAMPLE)
+    add_executable(shinkou_mmd_live WIN32 sample/Main.cpp)
+    target_link_libraries(shinkou_mmd_live PRIVATE shinkou_stage)
     enable_language(RC)
     add_executable(shinkou_stage_bundle WIN32 EXCLUDE_FROM_ALL
         sample/Portable.cpp sample/Portable.rc)

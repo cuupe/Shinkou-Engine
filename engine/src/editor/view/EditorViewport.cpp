@@ -1,4 +1,5 @@
 #include "EditorView.h"
+#include "shinkou/components/GameUi.h"
 #include <algorithm>
 #include <cmath>
 namespace shinkou::editor {
@@ -68,27 +69,49 @@ void EditorView::viewport_panel(Box r, bool game, render::Renderer &renderer, Wo
         unsigned(std::max(1.f, std::round(r.height * scale * e.preferences_.viewport.renderScale)));
     auto camera = game ? render::extract_render_view(world, float(width) / height)
                        : e.viewportController_.view(float(width) / height);
+    auto *preview = e.scenePreview_.get();
+    const bool custom = preview && preview->active();
     bool rendered = renderer.capabilities().api != render::BackendApi::Null &&
-                    camera.has_camera() &&
+                    (custom || camera.has_camera()) &&
                     view.render(renderer, world, width, height, e.modelSceneInstances_,
                                 !game && e.preferences_.viewport.gridVisible, &camera,
-                                &e.preferences_.viewport);
-    if (rendered)
+                                &e.preferences_.viewport, preview, game);
+    if (rendered) {
         canvas.image(r, view.texture().id);
-    else {
+        if (custom)
+            previewTarget = view.texture();
+    } else {
         canvas.rect(r, c.window);
-        text(r,
-             camera.has_camera() ? label("Viewport unavailable", "视口不可用")
-                                 : label("No active camera", "没有活动的场景相机"),
-             c.dim, ui::TextAlign::Center);
+        if (custom)
+            text(r, preview->error(), c.warning, ui::TextAlign::Center);
+        else
+            text(r,
+                 camera.has_camera() ? label("Viewport unavailable", "视口不可用")
+                                     : label("No active camera", "没有活动的场景相机"),
+                 c.dim, ui::TextAlign::Center);
     }
     if (game) {
+        canvas.begin_clip(r);
+        const auto hud = components::render_game_ui(world, e.gameUiOwners_, canvas, r);
+        canvas.end_clip();
+        if (rendered && hud.debug) {
+            gameDebugRect = {std::round(r.x * scale), std::round(r.y * scale),
+                             std::round(r.width * scale), std::round(r.height * scale)};
+            debugCollapsed = hud.collapsed;
+        }
         control(r, "game.surface", {});
         return;
     }
     e.modelSceneRenderState_ = view.model_state();
     control(r, "viewport.surface", [this, &renderer, r](World &w) {
         auto &v = views[0];
+        if (!dragged && e.scenePreview_ && e.scenePreview_->active()) {
+            auto ray = make_viewport_ray(v.view().viewProjection, {mouse.x - r.x, mouse.y - r.y},
+                                         {r.width, r.height});
+            if (ray)
+                e.select_object(e.scenePreview_->pick(*ray), w);
+            return;
+        }
         if (!dragged && v.width() && v.height())
             e.select_object(v.pick(w, renderer, e.modelSceneInstances_,
                                    {(mouse.x - r.x) * v.width() / r.width,

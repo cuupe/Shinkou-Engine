@@ -34,6 +34,7 @@ class MmdMesh {
                 bool outline = true);
     bool update(render::Renderer &, const std::vector<render::PbrMeshVertex> &vertices,
                 const anime::AnimeFacePose &face);
+    void set_pose(const math::Transform &, bool visible);
     void release(render::Renderer &);
 };
 } // namespace shinkou::mmd

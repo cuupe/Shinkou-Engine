@@ -46,6 +46,7 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/view/EditorViewInput.cpp
     engine/src/editor/view/EditorWindowInput.cpp
     engine/src/editor/view/EditorPanels.cpp
+    engine/src/editor/view/EditorProperties.cpp
     engine/src/editor/view/EditorViewport.cpp
     engine/src/editor/view/EditorSurface.cpp
     engine/src/editor/preview/AssetPreview.cpp

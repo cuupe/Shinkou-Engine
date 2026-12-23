@@ -21,6 +21,7 @@
 #include "shinkou/editor/EditorPreferences.h"
 #include "shinkou/editor/EditorPresentation.h"
 #include "shinkou/editor/EditorProjectIntegration.h"
+#include "shinkou/editor/EditorScenePreview.h"
 #include "shinkou/editor/EditorTextPreview.h"
 #include "shinkou/editor/EditorToolIntegration.h"
 #include "shinkou/editor/EditorUiModel.h"
@@ -86,6 +87,12 @@ struct EditorPanel {
 class EditorLayer {
     friend class EditorView;
     std::unique_ptr<EditorView> view_;
+    std::unique_ptr<EditorScenePreview> scenePreview_;
+    std::function<void(render::Renderer &, void *, ui::Rect, bool)> gameOverlay_;
+    struct Example {
+        std::string id, name, path, json;
+    };
+    std::vector<Example> examples_;
     bool uiQaEnabled_{false};
     struct AsyncFileScan {
         std::uint64_t generation{0};
@@ -271,7 +278,7 @@ class EditorLayer {
     std::unordered_map<assets::AssetId, AsyncModelSceneAsset> modelSceneAssets_{};
     std::uint64_t modelSceneGeneration_{0};
     std::vector<EditorModelSceneInstance> modelSceneInstances_;
-    std::vector<ObjectId> primitiveOwners_, referenceOwners_;
+    std::vector<ObjectId> primitiveOwners_, referenceOwners_, gameUiOwners_;
     std::uint64_t indexedWorld_{}, indexedComposition_{};
     void index_scene_objects(const World &);
     EditorModelSceneRenderState modelSceneRenderState_{};
@@ -474,6 +481,17 @@ class EditorLayer {
     void finish_inspector_edit(bool cancel = false);
     EditorLayer();
     ~EditorLayer();
+    void set_scene_preview(std::unique_ptr<EditorScenePreview> p) {
+        scenePreview_ = std::move(p);
+    }
+    // Invoked only for a game surface opting into debug UI. An empty rectangle
+    // detaches the provider when the view or the component is hidden.
+    void set_game_overlay(std::function<void(render::Renderer &, void *, ui::Rect, bool)> fn) {
+        gameOverlay_ = std::move(fn);
+    }
+    bool register_example(std::string id, std::string name, std::string path,
+                          const EditorDocument &);
+    bool open_example(std::string_view id, World &);
     void execute_command(EditorCommand command, std::string_view target, World &world) {
         activeWorld_ = &world;
         dispatch_command(command, target, world);
@@ -543,7 +561,7 @@ class EditorLayer {
     void prepare_frame(render::Renderer &renderer, World &world);
     void draw(render::Renderer &renderer, World &world, Seconds dt, FrameIndex frame);
     void shutdown(render::Renderer *renderer = nullptr);
-    void capture_render_stats(const render::Renderer &renderer);
+    void capture_render_stats(render::Renderer &renderer);
     std::size_t ui_command_count() const noexcept;
     void set_ui_qa_enabled(bool enabled);
     bool ui_qa_enabled() const noexcept {

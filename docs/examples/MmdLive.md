@@ -4,6 +4,34 @@ Windows 示例 `shinkou_mmd_live` 直接读取用户提供的 PMX、VMD 和 WAV 
 
 启用 `SHINKOU_BUILD_MMD` 后，使用方链接 `ShinkouEngine::MMD`。扩展提供 PMX、VMD、镜头和衣料适配，示例还需开启 `SHINKOU_BUILD_SAMPLE`。素材由使用方自行提供。请在分发前确认模型、动作、音乐和第三方库的授权范围。
 
+## 在编辑器中打开
+
+Windows 编辑器和独立播放器共享 `engine/extensions/mmd/stage` 的角色加载、动作采样、镜头和舞台渲染代码。只构建编辑器时可以关闭 `SHINKOU_BUILD_SAMPLE`。在仓库根目录执行以下命令，把项目路径换成自己的项目。
+
+```powershell
+cmake --preset mingw-debug -DSHINKOU_BUILD_EDITOR=ON -DSHINKOU_BUILD_MMD=ON -DSHINKOU_ENABLE_IMGUI=ON
+cmake --build --preset mingw-debug --parallel 8 --target shinkou_editor
+& ./out/build/mingw-debug/shinkou_editor.exe dx11 --project "D:/Projects/MyGame" --example everybody
+```
+
+也可以在“示例场景”中选三人舞 Everybody 或独舞 Solo。独舞对应 `--example solo`。默认读取 `D:/Assets` 和桌面上的 `review` 独舞动作目录。可用 `--stage-assets` 指定素材根目录，用 `--solo-motion` 指定包含 `motion.vmd` 和 `camera.vmd` 的独舞目录。模型和动作文件沿用播放器的目录结构，加载路径见 [StageSettings](../../engine/extensions/mmd/stage/StageScene.h)。
+
+首次打开会在当前项目的 `assets/Examples` 下创建相应的 `Everybody.scene` 或 `Solo.scene`。再次打开读取上次保存的内容。场景保存组件参数，引用的原始模型、动作和音频保留在原处。
+
+| 操作 | 入口 |
+| --- | --- |
+| 调整起始时间、静音、角色物理、主光、霓虹、泛光和雾 | 在层级树选择根对象 |
+| 设置位置、旋转、缩放或动作时间偏移 | 在场景里点选角色，或在层级树选择角色 |
+| 调整镜头距离、方位和广角 | 选择 VMD Camera，切换到“游戏”查看结果 |
+| 播放、暂停、拖动定位、跳转镜头关键点 | 按 Ctrl+Shift+A 打开独立动画窗口，空格切换播放状态 |
+| 保存或撤销检查器修改 | Ctrl+S 保存，Ctrl+Z 撤销 |
+
+为方便调整，首次打开时定位到预设姿势并暂停，默认静音、关闭角色物理。场景视图使用自由编辑相机，游戏视图使用舞台镜头。动画窗口显示当前视口的三维画面、相机关键点与各动作的时长范围。时间轴只预览，不写回 VMD。舞台使用专用渲染通道，目前只绘制舞台和绑定的角色，普通网格仍使用常规场景视口。
+
+在游戏视图中展开“舞台控制”可临时调整效果。禁用 Game UI 对象的 `GameUI.ImGui` 组件会隐藏面板。以 `SHINKOU_ENABLE_IMGUI=OFF` 构建仍可编辑场景和播放动画。需要持久化的设置请在检查器修改。独立播放器的分辨率和图形模式切换由播放器管理。
+
+## 独立播放器
+
 用鼠标在左上角控制台操作，收起后点“舞台控制”可恢复。
 
 - **画面** 可设输出分辨率、原生抗锯齿、DLSS 质量 / 平衡 / 性能、DLAA、DXR、反射、高光和间接光强度。面板上方显示实际模式、内部尺寸和输出尺寸。改变抗锯齿会重新载入场景，保留播放位置与暂停状态。

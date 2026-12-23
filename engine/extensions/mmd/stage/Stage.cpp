@@ -325,6 +325,7 @@ bool Stage::create(Renderer &r, StandardRenderPipeline &pipeline, World &world,
         const auto e = ecs.create();
         ecs.emplace<TransformComponent>(e,TransformComponent{});
         ecs.emplace<MeshRendererComponent>(e,item);
+        surfaces_.push_back(e);
     }
     key_ = lamp(world,{1,.85f,.77f},1.48f,LightType::Directional,true);
     const auto fill = lamp(world,{.21f,.31f,1},.68f,LightType::Directional);
@@ -401,6 +402,14 @@ void Stage::light(World &world, float t, Vec3 focus, float keyStrength, float ne
             (upper ? -5.4f : -.5f)+(upper ? 4.1f : 5.2f)*std::cos(phase),
             -1.6f+1.3f*std::sin(.71f*phase)};
         aim(beams_[i],target,(upper ? 1180.f : 740.f)*(.86f+.14f*std::cos(3.1f*t+sign)));
+    }
+}
+
+void Stage::set_pose(World &world, const math::Transform &pose, bool visible) {
+    for (auto id : surfaces_) {
+        auto &item = world.ecs().get<render::TransformComponent>(id);
+        item.local = pose;
+        item.visible = visible;
     }
 }
 

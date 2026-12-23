@@ -316,15 +316,22 @@ void EditorUiModel::build_default_menus() {
              item("create-sphere", "Sphere", EditorCommand::Create3DObject, {}, "Sphere"),
              item("create-plane", "Plane", EditorCommand::Create3DObject, {}, "Plane"),
              item("create-camera", "Camera", EditorCommand::CreateCamera),
-             item("create-2d", "2D Object (factory unavailable)", EditorCommand::None),
-             item("create-ui", "UI Object (factory unavailable)", EditorCommand::None),
+             separator(),
+             item("create-ui", "GameUI.Text", EditorCommand::CreateUiObject, {}, "GameUI.Text"),
+             item("create-meter", "GameUI.Meter", EditorCommand::CreateUiObject, {},
+                  "GameUI.Meter"),
+#if defined(SHINKOU_WITH_IMGUI)
+             item("create-debug-ui", "GameUI.ImGui", EditorCommand::CreateUiObject, {},
+                  "GameUI.ImGui"),
+#endif
          }},
         {"component",
          "Component",
          {
              item("add-component", "Add Component...", EditorCommand::AddComponent),
          }},
-        {"simulation", "Simulation",
+        {"simulation",
+         "Simulation",
          {item("run", "Play / Stop", EditorCommand::Play),
           item("pause", "Pause / Resume", EditorCommand::Pause),
           item("advance", "Advance Simulation", EditorCommand::Step)}},
@@ -392,6 +399,11 @@ void EditorUiModel::sync(World &world) {
         treeDirty_ = true;
     if (worldChanged || syncedComponentTypesRevision_ != world.component_types_revision()) {
         componentTypes_ = world.component_types();
+#if !defined(SHINKOU_WITH_IMGUI)
+        // Retain serialized debug components without offering an unavailable renderer.
+        componentTypes_.erase(std::remove(componentTypes_.begin(), componentTypes_.end(),
+                                          "GameUI.ImGui"), componentTypes_.end());
+#endif
         syncedComponentTypesRevision_ = world.component_types_revision();
     }
     std::vector<EditorInspectorField> fields;
@@ -435,6 +447,13 @@ void EditorUiModel::sync(World &world) {
                 field.minimum = p.minimum;
                 field.maximum = p.maximum;
                 field.step = p.step;
+                if (component.registered_type_name() == "PrimitiveMesh" && p.name == "shape") {
+                    static const auto shapes =
+                        std::make_shared<const std::vector<EditorInspectorChoice>>(
+                            std::vector<EditorInspectorChoice>{
+                                {"Cube", "Cube"}, {"Sphere", "Sphere"}, {"Plane", "Plane"}});
+                    field.choices = shapes;
+                }
                 if (audioSource && p.name == "clipPath")
                     field.choices = audioAssetChoices_;
                 if (audioSource && p.name == "bus")

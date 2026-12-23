@@ -1,0 +1,34 @@
+# Requires SHINKOU_ENABLE_IMGUI. The scene tab must remain free of the debug overlay.
+wait 600
+click "color:PrimitiveMesh:color"
+wait 300
+capture palette
+click "choice.option:1"
+typed "PrimitiveMesh:color" "0.2 0.78 0.62"
+menu "undo"
+typed "PrimitiveMesh:color" "0.32 0.56 0.82"
+menu "create-ui"
+wait 350
+typed "GameUI.Text:text" "HUD"
+capture text
+menu "create-meter"
+typed "GameUI.Meter:value" "0.65"
+click-at "slider:GameUI.Meter:value" 0.34 0.5
+capture meter
+menu "create-debug-ui"
+wait 450
+capture collapsed
+click-at "game.surface" 0.885 0.068
+wait 550
+capture expanded
+click "tab:viewport"
+capture clean
+menu "add-component"
+wait 250
+text "GameUI.Text"
+wait 250
+capture picker
+click "add:GameUI.Text"
+typed "GameUI.Text:text" "HUD"
+menu "undo"
+typed "GameUI.ImGui:startCollapsed" "true"

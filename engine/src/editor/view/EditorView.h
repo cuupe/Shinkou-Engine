@@ -51,7 +51,14 @@ class EditorView final {
     void animation_window(Box);
     void timeline_pointer();
     float toolElapsed{1};
-    Box timeline{};
+    Box timeline{}, gameDebugRect{};
+    bool debugCollapsed{};
+    render::ResourceHandle previewTarget{};
+    std::shared_ptr<const ui::UiImageSnapshot> animationImage;
+    float previewElapsed{1}, lastPreviewTime{-1};
+    std::uint64_t imageRevision{};
+    void scene_animation(Box, EditorScenePreview &);
+    void capture_animation(render::Renderer &);
     std::string settingsPage = "general";
     std::string settingsSearch;
     std::string savedMessage;
@@ -95,6 +102,25 @@ class EditorView final {
     std::string bindingCapture, bindingError;
 
     std::uint64_t menuRevision{};
+    size_t exampleCount{};
+    struct RangeEdit {
+        Box rect;
+        std::string id;
+        double low{}, high{}, step{};
+        ObjectId owner{};
+    };
+    std::unordered_map<std::string, RangeEdit> ranges;
+    std::optional<RangeEdit> activeRange;
+    std::string componentFilter;
+    std::string choiceField;
+    std::size_t choiceIndex{};
+    std::shared_ptr<const std::vector<EditorInspectorChoice>> choiceList;
+    void range_input();
+    void inspector_number(Box, const EditorInspectorField &);
+    void inspector_choices(Box, const EditorInspectorField &);
+    void choices_popup(Box);
+    void choose(std::size_t);
+    bool choiceKey(EditorKey);
     void shortcuts(Box r);
     void capture_binding(EditorKey);
     void set_binding(EditorKeyBinding);
@@ -145,6 +171,7 @@ class EditorView final {
     void tree(Box);
     void assets(Box);
     void inspector(Box);
+    void component_picker(Box);
     void preview(Box);
     void tools(Box, const std::string &, render::Renderer &);
     void commands(float, float);
@@ -162,6 +189,7 @@ class EditorView final {
     void change_axis(float);
 
   public:
+    void open_component_picker();
     explicit EditorView(EditorLayer &owner) : e(owner), language(owner.layout_.language) {
         update_menu();
         windowInput.attach(e.nativeWindow_);
@@ -171,7 +199,7 @@ class EditorView final {
     }
     void activate_tool(std::string_view);
     void write_tool_regions(std::ostream &) const;
-    void capture_render_stats(const render::Renderer &);
+    void capture_render_stats(render::Renderer &);
     void process_input(const input::InputSystem &, World &);
     void draw(render::Renderer &, World &, Seconds, FrameIndex);
     bool menu_command(std::uint32_t, World &);

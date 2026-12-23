@@ -23,7 +23,10 @@ void EditorView::write_tool_regions(std::ostream &out) const {
                 << ' ' << b.y * k << ' ' << b.width * k << ' ' << b.height * k << '\n';
     }
 }
-void EditorView::capture_render_stats(const render::Renderer &renderer) {
+void EditorView::capture_render_stats(render::Renderer &renderer) {
+    if (e.scenePreview_ && e.scenePreview_->active())
+        e.scenePreview_->complete(renderer.last_error().empty());
+    capture_animation(renderer);
     const auto &passes = renderer.graph().pass_timings();
     if (e.panel_visible("render-graph") && sampleElapsed >= .2f) {
         timings = passes;
@@ -83,6 +86,7 @@ void EditorView::draw_tools(Seconds dt) {
         const float h = host.handle ? host.height / factor : 600.f;
         if (w <= 0 || h <= 0)
             continue;
+        view->previewElapsed += std::max(0.f, float(dt));
         view->toolElapsed += std::max(0.f, float(dt));
         const auto interval = i == 2 ? 1.f / 30 : .2f;
         if (host.dirty || view->toolElapsed >= interval || factor != view->lastDpi ||
@@ -126,6 +130,12 @@ void EditorView::timeline_pointer() {
     if (pressed == "profiler.timeline" && profiler && profiler->count)
         profiler->select_displayed(x);
     if (pressed == "animation.timeline") {
+        if (e.scenePreview_ && e.scenePreview_->active()) {
+            auto &p = *e.scenePreview_;
+            p.play(false);
+            p.seek(x * p.playback().duration);
+            return;
+        }
         previewRange = false;
         e.modelPreviewScene_.pause_animation();
         e.seek_model_animation(x);

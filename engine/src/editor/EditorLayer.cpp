@@ -1,8 +1,9 @@
 #include "shinkou/editor/EditorLayer.h"
-#include "view/EditorView.h"
+#include "shinkou/components/GameUi.h"
 #include "shinkou/editor/EditorGltfPreview.h"
 #include "shinkou/editor/EditorLocalization.h"
 #include "shinkou/editor/EditorPrimitiveMesh.h"
+#include "view/EditorView.h"
 
 #include "shinkou/GameObject.h"
 #include "shinkou/World.h"
@@ -1545,8 +1546,23 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         push_console(lastStatus_);
         break;
     }
+    case EditorCommand::CreateUiObject: {
+        const auto type = target.empty() ? std::string_view("GameUI.Text") : target;
+        if (type != "GameUI.Text" && type != "GameUI.Meter" && type != "GameUI.ImGui")
+            break;
+        if (!checkpoint(world))
+            break;
+        auto &object = world.create_object(std::string(type));
+        object.add_component(type);
+        layout_.selectedObject = object.id();
+        uiModel_.select_object(object.id());
+        uiModel_.invalidate_inspector();
+        document_changed();
+        set_panel_visible("game", true);
+        lastStatus_ = "Created " + std::string(type);
+        break;
+    }
     case EditorCommand::Create2DObject:
-    case EditorCommand::CreateUiObject:
         lastStatus_ = "This object factory is not registered";
         break;
     case EditorCommand::CreateEmpty: {
@@ -1953,6 +1969,8 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         }
         if (target.empty()) {
             set_panel_visible("inspector", true);
+            if (view_)
+                view_->open_component_picker();
             lastStatus_ = "Choose a component in Inspector";
             break;
         }
@@ -3760,13 +3778,52 @@ void EditorLayer::poll_model_scene_assets() {
     }
 }
 
+bool EditorLayer::register_example(std::string id, std::string name, std::string path,
+                                   const EditorDocument &doc) {
+    std::string json, error;
+    if (id.empty() || path.empty() || !doc.to_json(json, error))
+        return false;
+    for (const auto &item : examples_)
+        if (item.id == id || item.path == path)
+            return false;
+    examples_.push_back({std::move(id), std::move(name), std::move(path), std::move(json)});
+    return true;
+}
+bool EditorLayer::open_example(std::string_view id, World &world) {
+    for (const auto &item : examples_) {
+        if (item.id != id)
+            continue;
+        std::string error;
+        if (!fileSystem_.exists(item.path)) {
+            expect_editor_file_change(item.path);
+            if (!fileSystem_.write_text_atomic(item.path, item.json, &error)) {
+                lastStatus_ = error;
+                push_console(error);
+                return false;
+            }
+            // Discard scans predating the new example. Otherwise they consume
+            // its expected changes before the new file appears in the index.
+            ++fileScanGeneration_;
+            assetsDirty_ = true;
+        }
+        execute_command(EditorCommand::OpenScene, item.path, world);
+        return scenePath_ == item.path && sceneNamed_;
+    }
+    return false;
+}
+
 void EditorLayer::index_scene_objects(const World &world) {
     if (indexedWorld_ == world.instance_id() && indexedComposition_ == world.composition_revision())
         return;
     ui::UiTimer timer(ui::UiStage::Index);
     primitiveOwners_.clear();
     referenceOwners_.clear();
+    gameUiOwners_.clear();
     world.each_game_object([this](const GameObject &object) {
+        if (object.has_component<components::GameUiText>() ||
+            object.has_component<components::GameUiMeter>() ||
+            object.has_component<components::ImGuiDebugComponent>())
+            gameUiOwners_.push_back(object.id());
         if (object.has_component<components::PrimitiveMeshComponent>())
             primitiveOwners_.push_back(object.id());
         if (object.has_component<AssetReferenceComponent>())
@@ -5632,6 +5689,8 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
     clear_audio_asset_bindings();
     save_layout();
     save_preferences();
+    gameOverlay_ = {};
+    scenePreview_.reset();
     if (view_) {
         view_->shutdown(renderer);
         view_.reset();
@@ -5655,8 +5714,9 @@ std::size_t EditorLayer::model_scene_loaded_asset_count() const noexcept {
     return count;
 }
 
-void EditorLayer::capture_render_stats(const render::Renderer &renderer) {
-    if (view_ && (panel_visible("render-graph") || panel_visible("profiler")))
+void EditorLayer::capture_render_stats(render::Renderer &renderer) {
+    if (view_ && (scenePreview_ || panel_visible("animation") || panel_visible("render-graph") ||
+                  panel_visible("profiler")))
         view_->capture_render_stats(renderer);
 }
 

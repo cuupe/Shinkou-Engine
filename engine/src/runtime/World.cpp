@@ -1,6 +1,7 @@
 #include "shinkou/World.h"
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/components/PrimitiveMeshComponent.h"
+#include "shinkou/components/GameUi.h"
 #include "shinkou/jobs/JobSystem.h"
 #include <algorithm>
 #include <atomic>
@@ -39,6 +40,7 @@ World::World() {
     register_component_type<components::AudioSourceComponent>("AudioSource");
     register_component_type<components::PrimitiveMeshComponent>("PrimitiveMesh");
     register_component_type<components::CameraComponent>("Camera");
+    components::register_game_ui(*this);
 }
 
 void EcsSystem::attach(World &world) noexcept {

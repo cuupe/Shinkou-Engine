@@ -152,7 +152,24 @@ void write_component_body(std::ostream &output, const Component &component, bool
     write_field(output, pretty, depth + 1, first, "state",
                 [&] { write_state(output, component.state(), pretty, depth + 1); });
 
-    if (const auto *button = dynamic_cast<const Button *>(&component)) {
+    if (const auto *choice = dynamic_cast<const SelectionControl *>(&component)) {
+        write_field(output, pretty, depth + 1, first, "selected",
+                    [&] { output << choice->selected_index(); });
+        write_field(output, pretty, depth + 1, first, "items", [&] {
+            output << '[';
+            bool comma = false;
+            for (auto &item : choice->items()) {
+                if (comma)
+                    output << ',';
+                comma = true;
+                output << json_escape(item);
+            }
+            output << ']';
+        });
+    } else if (const auto *label = dynamic_cast<const Label *>(&component)) {
+        write_field(output, pretty, depth + 1, first, "text",
+                    [&] { output << json_escape(label->text()); });
+    } else if (const auto *button = dynamic_cast<const Button *>(&component)) {
         write_field(output, pretty, depth + 1, first, "label",
                     [&] { output << json_escape(button->label()); });
         write_bool_field(output, pretty, depth + 1, first, "toggleable", button->toggleable());
@@ -314,6 +331,33 @@ bool parse_component_value(const JsonValue &value, std::unique_ptr<Component> &o
     }
     std::unique_ptr<Component> component;
     switch (type) {
+    case ComponentType::CheckBox:
+        component = std::make_unique<CheckBox>();
+        break;
+    case ComponentType::Switch:
+        component = std::make_unique<Switch>();
+        break;
+    case ComponentType::ComboBox:
+        component = std::make_unique<ComboBox>();
+        break;
+    case ComponentType::RadioGroup:
+        component = std::make_unique<RadioGroup>();
+        break;
+    case ComponentType::ListBox:
+        component = std::make_unique<ListBox>();
+        break;
+    case ComponentType::TabBar:
+        component = std::make_unique<TabBar>();
+        break;
+    case ComponentType::NumberBox:
+        component = std::make_unique<NumberBox>();
+        break;
+    case ComponentType::ProgressBar:
+        component = std::make_unique<ProgressBar>();
+        break;
+    case ComponentType::Label:
+        component = std::make_unique<Label>();
+        break;
     case ComponentType::Button:
         component = std::make_unique<Button>();
         break;
@@ -334,7 +378,34 @@ bool parse_component_value(const JsonValue &value, std::unique_ptr<Component> &o
         return false;
     bool boolean = false;
     std::string text;
-    if (auto *button = dynamic_cast<Button *>(component.get())) {
+    if (auto *choice = dynamic_cast<SelectionControl *>(component.get())) {
+        std::vector<std::string> items;
+        std::size_t selected = 0;
+        auto *values = member(value, "items");
+        if (!values || values->kind() != JsonValue::Kind::Array ||
+            values->array_items().size() > 65536 ||
+            (member(value, "selected") && !size_value(member(value, "selected"), selected))) {
+            error = "Invalid choice list";
+            return false;
+        }
+        for (const auto &item : values->array_items()) {
+            if (!string_value(&item, text)) {
+                error = "Invalid choice label";
+                return false;
+            }
+            items.push_back(text);
+        }
+        if (!choice->set_items(std::move(items), selected)) {
+            error = "Invalid choice selection";
+            return false;
+        }
+    } else if (auto *label = dynamic_cast<Label *>(component.get())) {
+        if (!string_value(member(value, "text"), text)) {
+            error = "Invalid label";
+            return false;
+        }
+        label->set_text(std::move(text));
+    } else if (auto *button = dynamic_cast<Button *>(component.get())) {
         if (const auto *field = member(value, "label")) {
             if (!string_value(field, text)) {
                 error = "button label is invalid";
@@ -345,6 +416,10 @@ bool parse_component_value(const JsonValue &value, std::unique_ptr<Component> &o
         if (const auto *field = member(value, "toggleable")) {
             if (!bool_value(field, boolean)) {
                 error = "button toggleable state is invalid";
+                return false;
+            }
+            if (!boolean && type != ComponentType::Button) {
+                error = "A toggle must be toggleable";
                 return false;
             }
             button->set_toggleable(boolean);
@@ -577,6 +652,24 @@ bool read_document_root(const JsonValue &root, const JsonValue *&components, std
 
 const char *component_type_name(ComponentType type) noexcept {
     switch (type) {
+    case ComponentType::CheckBox:
+        return "checkBox";
+    case ComponentType::Switch:
+        return "switch";
+    case ComponentType::ComboBox:
+        return "comboBox";
+    case ComponentType::RadioGroup:
+        return "radioGroup";
+    case ComponentType::ListBox:
+        return "listBox";
+    case ComponentType::TabBar:
+        return "tabBar";
+    case ComponentType::NumberBox:
+        return "numberBox";
+    case ComponentType::ProgressBar:
+        return "progressBar";
+    case ComponentType::Label:
+        return "label";
     case ComponentType::Button:
         return "button";
     case ComponentType::Slider:
@@ -592,6 +685,42 @@ const char *component_type_name(ComponentType type) noexcept {
 }
 
 bool parse_component_type(std::string_view name, ComponentType &type) noexcept {
+    if (name == "checkBox") {
+        type = ComponentType::CheckBox;
+        return true;
+    }
+    if (name == "switch") {
+        type = ComponentType::Switch;
+        return true;
+    }
+    if (name == "comboBox") {
+        type = ComponentType::ComboBox;
+        return true;
+    }
+    if (name == "radioGroup") {
+        type = ComponentType::RadioGroup;
+        return true;
+    }
+    if (name == "listBox") {
+        type = ComponentType::ListBox;
+        return true;
+    }
+    if (name == "tabBar") {
+        type = ComponentType::TabBar;
+        return true;
+    }
+    if (name == "numberBox") {
+        type = ComponentType::NumberBox;
+        return true;
+    }
+    if (name == "progressBar") {
+        type = ComponentType::ProgressBar;
+        return true;
+    }
+    if (name == "label") {
+        type = ComponentType::Label;
+        return true;
+    }
     if (name == "button")
         type = ComponentType::Button;
     else if (name == "slider")
@@ -693,8 +822,37 @@ bool Component::emit(ComponentEventType type, float value, std::string text) {
     return dispatch(event);
 }
 
+bool SelectionControl::set_items(std::vector<std::string> items, std::size_t selected) {
+    if (items.size() > 65536 || (items.empty() ? selected != 0 : selected >= items.size()))
+        return false;
+    for (const auto &s : items)
+        if (s.size() > 16384)
+            return false;
+    items_ = std::move(items);
+    selected_ = selected;
+    return true;
+}
+bool SelectionControl::select(std::size_t index, bool notify) {
+    if (index >= items_.size())
+        return false;
+    if (selected_ == index)
+        return true;
+    selected_ = index;
+    if (notify)
+        emit(ComponentEventType::ValueChanged, float(index), items_[index]);
+    return true;
+}
+bool SelectionControl::move_selection(int delta) {
+    if (!visible() || !enabled() || items_.empty())
+        return false;
+    return select(std::size_t(std::clamp<std::int64_t>(std::int64_t(selected_) + delta, 0,
+                                                       std::int64_t(items_.size() - 1))));
+}
 Button::Button(std::string id, std::string label)
-    : Component(ComponentType::Button, std::move(id)), label_(std::move(label)) {
+    : Button(ComponentType::Button, std::move(id), std::move(label)) {
+}
+Button::Button(ComponentType type, std::string id, std::string label)
+    : Component(type, std::move(id)), label_(std::move(label)) {
 }
 
 void Button::set_checked(bool checked) noexcept {
@@ -732,8 +890,9 @@ std::unique_ptr<Component> Button::clone() const {
     return result;
 }
 
-Slider::Slider(std::string id, float value)
-    : Component(ComponentType::Slider, std::move(id)), value_(value) {
+Slider::Slider(std::string id, float value) : Slider(ComponentType::Slider, std::move(id), value) {
+}
+Slider::Slider(ComponentType type, std::string id, float value) : Component(type, std::move(id)) {
     set_value(value, false);
 }
 
@@ -757,9 +916,7 @@ bool Slider::set_step(float step) noexcept {
 bool Slider::set_value(float value, bool notify) {
     if (!finite(value))
         return false;
-    const float clamped = std::clamp(value, minimum_, maximum_);
-    const float stepped =
-        std::clamp(minimum_ + std::round((clamped - minimum_) / step_) * step_, minimum_, maximum_);
+    const float stepped = float(quantize(value, minimum_, maximum_, step_));
     if (value_ == stepped)
         return true;
     value_ = stepped;
@@ -768,6 +925,15 @@ bool Slider::set_value(float value, bool notify) {
     return true;
 }
 
+double Slider::quantize(double value, double minimum, double maximum, double step) noexcept {
+    if (!(maximum > minimum) || !(step > 0) || !std::isfinite(value))
+        return minimum;
+    if (value >= maximum)
+        return maximum;
+    if (value <= minimum)
+        return minimum;
+    return std::clamp(minimum + std::round((value - minimum) / step) * step, minimum, maximum);
+}
 float Slider::normalized_value() const noexcept {
     return maximum_ == minimum_ ? 0.0f : (value_ - minimum_) / (maximum_ - minimum_);
 }
@@ -786,7 +952,14 @@ bool Slider::valid(std::string *error) const {
 }
 
 std::unique_ptr<Component> Slider::clone() const {
-    auto result = std::make_unique<Slider>(std::string(id()), value_);
+    std::unique_ptr<Slider> result;
+    if (type() == ComponentType::NumberBox)
+        result = std::make_unique<NumberBox>(std::string(id()));
+    else if (type() == ComponentType::ProgressBar)
+        result = std::make_unique<ProgressBar>(std::string(id()));
+    else
+        result = std::make_unique<Slider>(std::string(id()));
+    result->value_ = value_;
     result->minimum_ = minimum_;
     result->maximum_ = maximum_;
     result->step_ = step_;

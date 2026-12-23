@@ -13,6 +13,8 @@ struct Controls {
 };
 struct PanelFrame {
     int fps{};
+    float originX{}, originY{};
+    bool embedded{};
     double time{}, duration{};
     unsigned width{}, height{}, sourceWidth{}, sourceHeight{}, samples{};
     bool solo{}, paused{}, hasAudio{}, muted{}, physics{}, dxr{}, gi{}, ngx{}, available{};

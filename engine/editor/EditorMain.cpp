@@ -2,6 +2,12 @@
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/components/PrimitiveMeshComponent.h"
 #include "shinkou/editor/EditorPreferences.h"
+#ifdef SHINKOU_EDITOR_STAGE
+#include "StageEditor.h"
+#endif
+#ifdef SHINKOU_GAME_DEBUG_COMPONENT
+#include "shinkou/debug/GameDebugOverlay.h"
+#endif
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -40,7 +46,8 @@ void seed_scene(Engine &engine) {
 }
 int run_editor(const std::vector<std::string> &arguments) {
     std::filesystem::path project = SHINKOU_EDITOR_DEFAULT_PROJECT;
-    std::string backend, theme;
+    std::string backend, theme, example;
+    std::filesystem::path stageAssets, soloMotion;
     std::uint64_t frames = 0;
     bool validation = false;
     for (std::size_t i = 1; i < arguments.size(); ++i) {
@@ -49,6 +56,14 @@ int run_editor(const std::vector<std::string> &arguments) {
             project = std::filesystem::u8path(arguments[++i]);
         else if (argument == "--theme" && i + 1 < arguments.size())
             theme = arguments[++i];
+#ifdef SHINKOU_EDITOR_STAGE
+        else if (argument == "--example" && i + 1 < arguments.size())
+            example = arguments[++i];
+        else if (argument == "--stage-assets" && i + 1 < arguments.size())
+            stageAssets = std::filesystem::u8path(arguments[++i]);
+        else if (argument == "--solo-motion" && i + 1 < arguments.size())
+            soloMotion = std::filesystem::u8path(arguments[++i]);
+#endif
         else if (argument == "--render-validation")
             validation = true;
         else if (argument == "--frames" && i + 1 < arguments.size()) {
@@ -83,9 +98,28 @@ int run_editor(const std::vector<std::string> &arguments) {
     Engine engine(config);
     if (!engine.initialize())
         return 1;
+#ifdef SHINKOU_EDITOR_STAGE
+    if (!mmd::install_stage_editor(engine.world(), engine.editor(), stageAssets, soloMotion)) {
+        engine.shutdown();
+        return 2;
+    }
+#endif
+#ifdef SHINKOU_GAME_DEBUG_COMPONENT
+    engine.editor().set_game_overlay(
+        [panel = std::make_shared<debug::GameDebugOverlay>()](render::Renderer &r, void *window,
+                                                              ui::Rect bounds, bool collapsed) {
+            panel->draw_stats(r, window, bounds, collapsed);
+        });
+#endif
     seed_scene(engine);
-    if (!engine.editor().layout().lastSceneFile.empty() &&
-        files.exists(engine.editor().layout().lastSceneFile))
+    if (!example.empty()) {
+        if (!engine.editor().open_example(example, engine.world())) {
+            files.write_text_atomic("Saved/Editor/Logs/LastRun.txt", engine.editor().last_status());
+            engine.shutdown();
+            return 2;
+        }
+    } else if (!engine.editor().layout().lastSceneFile.empty() &&
+               files.exists(engine.editor().layout().lastSceneFile))
         engine.editor().execute_command(editor::EditorCommand::OpenScene,
                                         engine.editor().layout().lastSceneFile, engine.world());
     if (!theme.empty())

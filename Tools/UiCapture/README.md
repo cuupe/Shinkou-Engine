@@ -33,3 +33,14 @@
 ```
 
 检查临时项目 `Saved/Editor/Logs/LastRun.txt` 中的有效 DPI 是否符合目标值。对照同后端、同分辨率的 `interactive.bmp.timings.csv`，分别查看 `hover` 和 `scroll` 的栅格化、上传耗时、全量与局部上传字节数。脚本末尾包含窗口调整，分析稳定负载时将其分开。完整交互脚本也覆盖性能曲线冻结、工作区保存、强调色与缩放。高对比度主题自动跳过自定义颜色步骤。
+
+## 舞台与游戏界面
+
+```powershell
+& ./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario game-ui -Backend dx11
+& ./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario stage -Backend dx11
+```
+
+[游戏界面](EditorGameUI.txt) 验证颜色预设与撤销、文本、进度条和 ImGui 调试面板，使用开启 ImGui 的构建。比较 `expanded.bmp` 和 `clean.bmp`，检查调试面板只出现在游戏标签。
+
+[舞台](EditorStage.txt) 还需要启用 MMD，并准备[原始素材](../../docs/examples/MmdLive.md#在编辑器中打开)。可指定 `-StageAssets` 和 `-SoloMotion`。步骤会修改主光和角色位置，保存后切换场景并重读校验。检查 `trio.bmp`、`solo.bmp`、`hud.bmp` 及动画窗口 `moving.bmp`、`soloNext.bmp`。测试生成的场景副本仅位于本次临时项目中。

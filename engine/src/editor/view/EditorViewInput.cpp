@@ -167,9 +167,15 @@ void EditorView::key(EditorKey k, World &world) {
         capture_binding(k);
         return;
     }
-    if ((activeScrub || axis) && k != EditorKey::Escape)
+    if (choiceKey(k))
+        return;
+    if ((activeScrub || axis || activeRange) && k != EditorKey::Escape)
         return;
     if (k == EditorKey::Escape) {
+        if (activeRange) {
+            activeRange.reset();
+            e.finish_inspector_edit(true);
+        }
         if (activeScrub) {
             activeScrub.reset();
             e.finish_inspector_edit(true);
@@ -186,6 +192,10 @@ void EditorView::key(EditorKey k, World &world) {
         cameraButton.clear();
         confirmDelete.clear();
         renamePath.clear();
+        if (!showCommands && showComponents) {
+            showComponents = false;
+            scroll["inspector"].offset = 0;
+        }
         showCommands = false;
         return;
     }
@@ -359,6 +369,11 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
     if (event.type != Type::MouseWheel || event.position.x || event.position.y)
         mouse = {event.position.x / scale, event.position.y / scale};
     if (event.type == Type::MouseWheel) {
+        if (!choiceField.empty()) {
+            auto &s = scroll["choice"];
+            s.offset = std::clamp(s.offset - event.delta.y * row * 3, 0.f, s.limit);
+            return;
+        }
         const float amount = event.delta.y ? event.delta.y : event.value;
         if (keys.modifiers == ControlModifier && !showCommands && !axis && !activeScrub &&
             !splitter) {
@@ -408,6 +423,13 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         start = mouse;
         dragged = false;
         pressed = focus = id;
+        if (auto it = ranges.find(id); it != ranges.end()) {
+            if (e.begin_inspector_edit(it->second.id)) {
+                activeRange = it->second;
+                range_input();
+            }
+            return;
+        }
         if (!toolId.empty()) {
             timeline_pointer();
             return;
@@ -432,6 +454,10 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         return;
     }
     if (event.type == Type::MouseMove) {
+        if (activeRange) {
+            range_input();
+            return;
+        }
         if (!scrollDrag.empty()) {
             auto &s = scroll[scrollDrag];
             const float distance = s.rect.height - s.thumb.height;
@@ -479,6 +505,13 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         if (event.control != "mouse:left")
             return;
         scrollDrag.clear();
+        if (activeRange) {
+            range_input();
+            e.finish_inspector_edit();
+            activeRange.reset();
+            pressed.clear();
+            return;
+        }
         if (activeScrub) {
             e.finish_inspector_edit();
             activeScrub.reset();
@@ -518,8 +551,10 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
     if (lastDpi && lastDpi != nextScale) {
         // A gesture started in the old coordinate system. Never commit the
         // monitor transition as a property edit or splitter movement.
-        if (activeScrub || axis)
+        if (activeScrub || axis || activeRange)
             e.finish_inspector_edit(true);
+        activeRange.reset();
+        choiceField.clear();
         activeScrub.reset();
         axis.reset();
         splitter.reset();
@@ -567,6 +602,11 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
             break;
         }
         case Type::FocusLost:
+            if (activeRange) {
+                activeRange.reset();
+                e.finish_inspector_edit(true);
+            }
+            choiceField.clear();
             if (!toolId.empty())
                 finish(false);
             bindingCapture.clear();

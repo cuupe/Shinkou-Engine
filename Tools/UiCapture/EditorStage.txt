@@ -1,0 +1,66 @@
+# Requires the original stage assets. All edits are made to a temporary project.
+wait 1200
+click "choice:PrimitiveMesh:shape"
+wait 300
+capture options
+click "choice.option:1"
+typed "PrimitiveMesh:shape" "Sphere"
+menu "undo"
+typed "PrimitiveMesh:shape" "Cube"
+menu "example.everybody"
+wait 4500
+typed "Stage.Lighting:Key light" "1"
+capture trio
+remember-property "Stage.Lighting:Key light"
+click-at "slider:Stage.Lighting:Key light" 0.27 0.5
+property-changed "Stage.Lighting:Key light"
+capture dim
+menu "undo"
+property-unchanged "Stage.Lighting:Key light"
+click "value:Stage.Lighting:Key light"
+text "1.35"
+key 13
+typed "Stage.Lighting:Key light" "1.35"
+click "hierarchy-name:Center"
+remember-property "Transform:position"
+axis-drag "transform:position:X" 60 0
+property-changed "Transform:position"
+capture actor
+menu "save-scene"
+click "tab:game"
+wait 500
+capture game
+click-at "game.surface" 0.11 0.085
+wait 500
+capture hud
+menu "animation"
+wait 600
+capture-window "animation.timeline" animation
+click "animation.play"
+wait 850
+capture-window "animation.timeline" moving
+click-at "animation.timeline" 0.56 0.5
+capture-window "animation.timeline" seek
+close-panel "animation.play"
+click "tab:viewport"
+menu "example.solo"
+wait 4000
+capture solo
+click "tab:game"
+wait 500
+capture soloGame
+menu "animation"
+wait 650
+capture-window "animation.timeline" soloAnimation
+click "animation.next"
+wait 500
+capture-window "animation.timeline" soloNext
+close-panel "animation.play"
+click "tab:viewport"
+menu "example.everybody"
+wait 4500
+click "hierarchy-name:Center"
+property-changed "Transform:position"
+click "hierarchy-name:Everybody"
+typed "Stage.Lighting:Key light" "1.35"
+capture reloaded

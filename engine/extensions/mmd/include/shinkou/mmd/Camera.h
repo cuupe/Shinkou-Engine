@@ -28,6 +28,7 @@ class VmdCamera {
     bool load(const std::filesystem::path &path, std::string &error);
     CameraPose sample(float seconds) const;
     std::size_t key_count() const noexcept { return keys_.size(); }
+    float key_time(std::size_t index) const { return keys_.at(index).frame / 30.f; }
     float duration() const noexcept { return keys_.empty() ? 0.f : keys_.back().frame / 30.f; }
 };
 

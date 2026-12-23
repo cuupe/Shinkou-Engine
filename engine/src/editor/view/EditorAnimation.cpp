@@ -1,9 +1,156 @@
 #include "EditorFormat.h"
 #include "EditorView.h"
 #include <cmath>
+#include <cstring>
 
 namespace shinkou::editor {
+namespace {
+void draw_preview(ui::UiRenderList &canvas, ui::Rect bounds,
+                  const std::shared_ptr<const ui::UiImageSnapshot> &image) {
+    auto k = std::min(bounds.width / image->width, bounds.height / image->height);
+    const auto w = k * image->width, h = k * image->height;
+    canvas.image({bounds.x + (bounds.width - w) / 2, bounds.y + (bounds.height - h) / 2, w, h},
+                 image);
+}
+} // namespace
+void EditorView::capture_animation(render::Renderer &renderer) {
+    auto &window = toolViews[2];
+    if (!window || window->toolWindow.minimized || !window->toolWindow.handle ||
+        window->previewElapsed < 1.f / 15 || !renderer.last_error().empty())
+        return;
+    const auto &model = e.assetPreviewState_.modelPreviewScene;
+    const auto *stage =
+        e.scenePreview_ && e.scenePreview_->active() ? &e.scenePreview_->playback() : nullptr;
+    const float time = stage ? stage->time : model ? model->animationTime : 0.f;
+    const bool playing = stage ? stage->playing : model && model->animationPlaying;
+    // A paused scene may still change (camera, lighting, materials). Throttle
+    // its readbacks, but refresh immediately on a seek or when resuming.
+    if (!playing && window->animationImage && window->lastPreviewTime == time &&
+        window->previewElapsed < .25f)
+        return;
+    auto source = previewTarget;
+    if (!stage && !source && e.assetPreviewState_.modelGpuPreviewReady)
+        source = e.modelPreviewRenderer_.offscreen_color();
+    if (!source) {
+        window->animationImage.reset();
+        return;
+    }
+    window->lastPreviewTime = time;
+    window->previewElapsed = 0;
+    render::TextureReadback frame;
+    auto *desc = renderer.resource_description(source);
+    const auto *texture = desc ? std::get_if<render::TextureDesc>(desc) : nullptr;
+    if (!texture || texture->format != "bgra8" ||
+        std::uint64_t(texture->width) * texture->height > 16777216 ||
+        !renderer.read_texture({source}, frame) || !frame.valid()) {
+        window->animationImage.reset();
+        return;
+    }
+    auto img = std::make_shared<ui::UiImageSnapshot>();
+    img->revision = ++window->imageRevision;
+    // Store at most a 1280-pixel preview. The source viewport remains native resolution.
+    auto stride = std::max(1u, (std::max(frame.width, frame.height) + 1279) / 1280);
+    img->width = std::max(1u, frame.width / stride);
+    img->height = std::max(1u, frame.height / stride);
+    img->bgraPremultiplied.resize(size_t(img->width) * img->height * 4);
+    for (unsigned y = 0; y < img->height; ++y) {
+        auto *src = frame.data.data() + size_t(y) * stride * frame.rowPitch;
+        auto *dst = img->bgraPremultiplied.data() + size_t(y) * img->width * 4;
+        for (unsigned x = 0; x < img->width; ++x) {
+            std::memcpy(dst + x * 4, src + size_t(x) * stride * 4, 4);
+            dst[x * 4 + 3] = 255;
+        }
+    }
+    window->animationImage = std::move(img);
+    window->toolWindow.dirty = true;
+}
+
+void EditorView::scene_animation(Box b, EditorScenePreview &scene) {
+    const auto &s = scene.playback();
+    const auto w = b.width, h = b.height, bar = row + 16;
+    timeline = {};
+    if (s.duration <= 0) {
+        text(b,
+             scene.error().empty() ? label("Waiting for viewport", "等待视口渲染")
+                                   : std::string(scene.error()),
+             c.dim, ui::TextAlign::Center);
+        return;
+    }
+    canvas.rect({0, 0, w, bar}, c.raised);
+    button(
+        {14, 8, 86, row}, "animation.play", s.playing ? tr("Pause") : tr("Play"),
+        [this](World &) {
+            auto &p = *e.scenePreview_;
+            p.play(!p.playback().playing);
+        },
+        s.playing);
+    text({114, 0, w - 314, bar}, s.title, c.fg);
+    for (int j = 0; j < 2; ++j) {
+        button(
+            {w - 196 + j * 92, 8, 86, row}, j ? "animation.next" : "animation.previous",
+            j ? label("Next key", "下一关键点") : label("Prev key", "上一关键点"),
+            [this, j](World &) {
+                auto &p = *e.scenePreview_;
+                const auto &s = p.playback();
+                if (s.tracks.empty())
+                    return;
+                const auto &keys = s.tracks[0].times;
+                auto pos =
+                    std::lower_bound(keys.begin(), keys.end(), s.time + (j ? .002f : -.002f));
+                p.play(false);
+                p.seek(j ? (pos == keys.end() ? s.duration : *pos)
+                         : (pos == keys.begin() ? 0 : *std::prev(pos)));
+            },
+            false, !s.tracks.empty() && !s.tracks[0].times.empty());
+    }
+    const float y =
+        std::clamp(h * .61f, bar + 96, std::max(bar + 96, h - (s.tracks.size() + 1) * row - 8));
+    Box view{0, bar, w, y - bar};
+    canvas.rect(view, c.window);
+    if (animationImage)
+        draw_preview(canvas, view, animationImage);
+    else
+        text(view, label("Preparing 3D preview", "准备 3D 预览"), c.dim, ui::TextAlign::Center);
+    const float x = std::min(w * .28f, 170.f), span = w - x - 30, top = y + row + 7;
+    text({14, y, x - 16, row + 7}, label("Seconds", "时间（秒）"), c.dim);
+    text({x, y, span, row + 7},
+         detail::number(s.time) + "  /  " + detail::number(s.duration) + " s", c.fg);
+    text({x + 150, y, span - 150, row + 7},
+         label("Space to play · Drag to seek", "空格播放或暂停   拖动时间轴定位"), c.dim,
+         ui::TextAlign::End, 12);
+    canvas.rect({0, top, w, row}, c.raised);
+    text({14, top, x - 18, row}, label("Tracks", "轨道"), c.fg);
+    timeline = {x, top, span, h - top};
+    control(timeline, "animation.timeline", {});
+    int interval = int(std::ceil(s.duration / (std::max(2, int(span / 72)) * 5))) * 5;
+    for (int t = 0; t <= s.duration; t += std::max(1, interval)) {
+        float at = x + t * span / s.duration;
+        canvas.rect({at, top + row - 4, 1 / scale, h - top - row + 4}, c.line);
+        text({at - 24, top, 48, row}, std::to_string(t), c.dim, ui::TextAlign::Center, 11);
+    }
+    float bottom = top + row;
+    for (auto &track : s.tracks) {
+        text({14, bottom, x - 20, row}, track.name, c.fg);
+        canvas.rect({x, bottom + row * .35f, span, row * .3f}, c.selected, 2);
+        float prev = -5;
+        for (float t : track.times) {
+            auto k = x + std::clamp(t / s.duration, 0.f, 1.f) * span;
+            if (k - prev < 3)
+                continue;
+            prev = k;
+            canvas.rect({k - 2, bottom + row * .5f - 4, 4, 8}, c.accent);
+        }
+        bottom += row;
+    }
+    const float pos = x + span * std::clamp(s.time / s.duration, 0.f, 1.f);
+    canvas.rect({pos, top, 1.5f, h - top}, c.fg);
+    canvas.rect({pos - 4, top, 9, 5}, c.fg);
+}
 void EditorView::animation_window(Box bounds) {
+    if (e.scenePreview_ && e.scenePreview_->active()) {
+        scene_animation(bounds, *e.scenePreview_);
+        return;
+    }
     const auto &scene = e.modelPreviewScene_;
     const auto &source = scene.snapshot();
     const auto &state = e.assetPreviewState_.modelPreviewScene;
@@ -84,7 +231,9 @@ void EditorView::animation_window(Box bounds) {
     Box preview{0, bar, width, previewH};
     canvas.rect(preview, c.window);
     const float extent = std::min(width, previewH) - 22;
-    if (state->wireSegments) {
+    if (animationImage)
+        draw_preview(canvas, preview, animationImage);
+    else if (state->wireSegments) {
         const auto &segments = *state->wireSegments;
         const auto stride = 2 * std::max(size_t(1), (segments.size() + 4095) / 4096);
         auto point = [&](ui::Vec2 p) {

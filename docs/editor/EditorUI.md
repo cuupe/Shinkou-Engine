@@ -18,6 +18,7 @@
 | 原生事件队列 | [EditorWindowInput.cpp](../../engine/src/editor/view/EditorWindowInput.cpp) |
 | 焦点、文本编辑、手势与快捷键 | [EditorViewInput.cpp](../../engine/src/editor/view/EditorViewInput.cpp) |
 | 层级、检查器、资源、媒体和渲染图 | [EditorPanels.cpp](../../engine/src/editor/view/EditorPanels.cpp) |
+| 滑条、精确输入、颜色与下拉选择 | [EditorProperties.cpp](../../engine/src/editor/view/EditorProperties.cpp) |
 | 世界视口、拾取和变换 | [EditorViewport.cpp](../../engine/src/editor/view/EditorViewport.cpp) |
 | 绘制列表栅格化、缓存与 GPU 合成 | [EditorSurface.cpp](../../engine/src/editor/view/EditorSurface.cpp) |
 
@@ -32,6 +33,12 @@
 | 分类、搜索与偏好保存 | [EditorSettingsWindow.cpp](../../engine/src/editor/view/EditorSettingsWindow.cpp) |
 | 历史记录、通道与 CPU 阶段 | [EditorProfiler.cpp](../../engine/src/editor/view/EditorProfiler.cpp) |
 | 模型片段与区间预览 | [EditorAnimation.cpp](../../engine/src/editor/view/EditorAnimation.cpp) |
+
+## 三维预览扩展
+
+在应用层通过 [EditorScenePreview](../../engine/include/shinkou/editor/EditorScenePreview.h) 接入场景，使用 `register_example` 注册可以编辑的示例文档。[舞台适配器](../../engine/extensions/mmd/editor/StageEditor.cpp) 在可选扩展中注册组件，维护播放、拾取和渲染状态。场景与游戏标签共用该实例，每帧只向当前视口录制一次。提交后调用 `complete` 推进渲染管线历史。
+
+主视口直接采样 GPU 纹理。独立动画窗口仅在打开且未最小化时回读当前舞台或模型的图像，播放时最高每秒 15 次，暂停且时间未变时最高每秒 4 次，预览帧最长边不超过 1280 像素。时间轴与图像分别更新。模型预览没有可用 GPU 画面时保留原有的几何预览。
 
 ## 自定义面板
 

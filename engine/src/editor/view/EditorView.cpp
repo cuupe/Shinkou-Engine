@@ -12,7 +12,8 @@ void EditorView::update_menu() {
 #ifdef SHINKOU_PLATFORM_WINDOWS
     auto hwnd = static_cast<HWND>(e.nativeWindow_);
     if (!hwnd || (menuLanguage == language.language() && menuRevision == e.preferencesRevision_ &&
-                  menuPlaying == e.uiModel_.playing() && menuPaused == e.uiModel_.paused()))
+                  exampleCount == e.examples_.size() && menuPlaying == e.uiModel_.playing() &&
+                  menuPaused == e.uiModel_.paused()))
         return;
     auto menu = CreateMenu();
     if (!menu)
@@ -49,12 +50,23 @@ void EditorView::update_menu() {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(popup),
                     wide(tr(group.label)).c_str());
     }
+    if (!e.examples_.empty()) {
+        auto popup = CreatePopupMenu();
+        for (const auto &example : e.examples_) {
+            AppendMenuW(popup, MF_STRING, menuBase + menuItems.size(), wide(example.name).c_str());
+            menuItems.push_back(
+                {"example." + example.id, example.name, {}, example.id, EditorCommand::None});
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(popup),
+                    wide(label("Examples", "示例场景")).c_str());
+    }
     auto old = GetMenu(hwnd);
     if (SetMenu(hwnd, menu)) {
         if (old)
             DestroyMenu(old);
         menuLanguage = language.language();
         menuRevision = e.preferencesRevision_;
+        exampleCount = e.examples_.size();
         DrawMenuBar(hwnd);
     } else
         DestroyMenu(menu);
@@ -66,6 +78,8 @@ bool EditorView::menu_command(std::uint32_t id, World &world) {
     const auto item = menuItems[id - menuBase];
     bindingCapture.clear();
     finish(false);
+    if (item.id.rfind("example.", 0) == 0)
+        return e.open_example(item.target, world);
     if (item.enabled)
         e.execute_command(item.command, item.target, world);
     return true;
@@ -429,6 +443,7 @@ void EditorView::begin_canvas(float dpi) {
     scene = {};
     handles.clear();
     scrubs.clear();
+    ranges.clear();
     for (auto &s : scroll)
         s.second.rect = {};
 }
@@ -448,6 +463,12 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
     if (w < 1 || h < 1)
         return;
     begin_canvas(scale);
+    if (e.scenePreview_) {
+        e.scenePreview_->update(world, e.viewportController_, dt, e.uiModel_.playing(),
+                                e.uiModel_.paused());
+    }
+    previewTarget = {};
+    gameDebugRect = {};
     update_menu();
     const float top = e.layout_.showToolbar ? 42 : 0, bottom = e.layout_.showStatusBar ? 24 : 0;
     area = {0, top, w, std::max(0.f, h - top - bottom)};
@@ -535,12 +556,21 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
                 return item.id == "settings.binding:" + bindingCapture;
             }))
             bindingCapture.clear();
+        if (!choiceField.empty())
+            choices_popup({0, 0, w, h});
         if (e.commandSearchRequested_ || showCommands) {
             commands(w, h);
             scrollbars(true);
         }
         stats.qaRegions = qa.size();
     }
+    const bool custom = e.scenePreview_ && e.scenePreview_->active();
+    const bool debug = gameDebugRect.width > 0 && !showCommands && choiceField.empty();
+    if (e.gameOverlay_)
+        e.gameOverlay_(renderer, e.nativeWindow_, debug && !custom ? gameDebugRect : Box{},
+                       debugCollapsed);
+    if (custom)
+        e.scenePreview_->game_ui(renderer, e.nativeWindow_, gameDebugRect, debug, debugCollapsed);
     if (!surface.submit(renderer, canvas, unsigned(e.displayWidth_), unsigned(e.displayHeight_)) &&
         !e.uiPresentationWarningEmitted_) {
         e.uiPresentationWarningEmitted_ = true;

@@ -18,7 +18,22 @@ namespace shinkou::ui {
 inline constexpr std::uint32_t kComponentSchemaVersion = 1;
 inline constexpr std::string_view kComponentSchema = "shinkou.ui-components";
 
-enum class ComponentType : std::uint8_t { Button, Slider, TextBox, RichTextBox, Panel };
+enum class ComponentType : std::uint8_t {
+    Button,
+    Slider,
+    TextBox,
+    RichTextBox,
+    Panel,
+    CheckBox,
+    Switch,
+    ComboBox,
+    RadioGroup,
+    ListBox,
+    TabBar,
+    NumberBox,
+    ProgressBar,
+    Label
+};
 
 const char* component_type_name(ComponentType type) noexcept;
 bool parse_component_type(std::string_view name, ComponentType& type) noexcept;
@@ -135,14 +150,19 @@ private:
     ComponentEventCallback callback_{};
 };
 
-class Button final : public Component {
-public:
+class Button : public Component {
+  protected:
+    Button(ComponentType type, std::string id, std::string label);
+
+  public:
     explicit Button(std::string id = {}, std::string label = {});
 
     std::string_view label() const noexcept { return label_; }
     void set_label(std::string label) { label_ = std::move(label); }
     bool toggleable() const noexcept { return toggleable_; }
-    void set_toggleable(bool toggleable) noexcept { toggleable_ = toggleable; }
+    void set_toggleable(bool toggleable) noexcept {
+        toggleable_ = type() != ComponentType::Button || toggleable;
+    }
     bool checked() const noexcept { return checked_; }
     void set_checked(bool checked) noexcept;
     bool click();
@@ -156,10 +176,93 @@ private:
     bool checked_{false};
 };
 
+template <ComponentType Type> class ToggleControl final : public Button {
+    static_assert(Type == ComponentType::CheckBox || Type == ComponentType::Switch);
+
+  public:
+    explicit ToggleControl(std::string id = {}, std::string label = {}, bool value = false)
+        : Button(Type, std::move(id), std::move(label)) {
+        set_toggleable(true);
+        set_checked(value);
+    }
+    std::unique_ptr<Component> clone() const override {
+        auto copy =
+            std::make_unique<ToggleControl>(std::string(id()), std::string(label()), checked());
+        copy_common_to(*copy);
+        return copy;
+    }
+};
+using CheckBox = ToggleControl<ComponentType::CheckBox>;
+using Switch = ToggleControl<ComponentType::Switch>;
+
+// A single-selection model shared by choice controls. Empty lists have no selection.
+class SelectionControl : public Component {
+    std::vector<std::string> items_;
+    std::size_t selected_{};
+
+  protected:
+    SelectionControl(ComponentType type, std::string id) : Component(type, std::move(id)) {
+    }
+
+  public:
+    const auto &items() const noexcept {
+        return items_;
+    }
+    std::size_t selected_index() const noexcept {
+        return selected_;
+    }
+    std::string_view selected_text() const noexcept {
+        return items_.empty() ? std::string_view{} : items_[selected_];
+    }
+    bool set_items(std::vector<std::string> items, std::size_t selected = 0);
+    bool select(std::size_t index, bool notify = true);
+    bool move_selection(int delta);
+};
+template <ComponentType Type> class ChoiceControl final : public SelectionControl {
+    static_assert(Type == ComponentType::RadioGroup || Type == ComponentType::ComboBox ||
+                  Type == ComponentType::ListBox || Type == ComponentType::TabBar);
+
+  public:
+    explicit ChoiceControl(std::string id = {}) : SelectionControl(Type, std::move(id)) {
+    }
+    std::unique_ptr<Component> clone() const override {
+        auto copy = std::make_unique<ChoiceControl>(std::string(id()));
+        copy->set_items(items(), selected_index());
+        copy_common_to(*copy);
+        return copy;
+    }
+};
+using ComboBox = ChoiceControl<ComponentType::ComboBox>;
+using ListBox = ChoiceControl<ComponentType::ListBox>;
+using RadioGroup = ChoiceControl<ComponentType::RadioGroup>;
+using TabBar = ChoiceControl<ComponentType::TabBar>;
+
+class Label final : public Component {
+    std::string text_;
+
+  public:
+    explicit Label(std::string id = {}, std::string text = {})
+        : Component(ComponentType::Label, std::move(id)), text_(std::move(text)) {
+    }
+    const auto &text() const noexcept {
+        return text_;
+    }
+    void set_text(std::string text) {
+        text_ = std::move(text);
+    }
+    std::unique_ptr<Component> clone() const override {
+        auto copy = std::make_unique<Label>(std::string(id()), text_);
+        copy_common_to(*copy);
+        return copy;
+    }
+};
 enum class SliderOrientation : std::uint8_t { Horizontal, Vertical };
 
-class Slider final : public Component {
-public:
+class Slider : public Component {
+  protected:
+    Slider(ComponentType, std::string id, float value);
+
+  public:
     explicit Slider(std::string id = {}, float value = 0.0f);
 
     float value() const noexcept { return value_; }
@@ -169,6 +272,7 @@ public:
     bool set_range(float minimum, float maximum);
     bool set_step(float step) noexcept;
     bool set_value(float value, bool notify = true);
+    static double quantize(double value, double minimum, double maximum, double step) noexcept;
     float normalized_value() const noexcept;
     SliderOrientation orientation() const noexcept { return orientation_; }
     void set_orientation(SliderOrientation orientation) noexcept { orientation_ = orientation; }
@@ -184,6 +288,21 @@ private:
     SliderOrientation orientation_{SliderOrientation::Horizontal};
 };
 
+class NumberBox final : public Slider {
+  public:
+    explicit NumberBox(std::string id = {}, float value = 0)
+        : Slider(ComponentType::NumberBox, std::move(id), value) {
+    }
+    bool nudge(int steps) {
+        return enabled() && visible() && set_value(value() + step() * steps);
+    }
+};
+class ProgressBar final : public Slider {
+  public:
+    explicit ProgressBar(std::string id = {}, float value = 0)
+        : Slider(ComponentType::ProgressBar, std::move(id), value) {
+    }
+};
 class TextBox final : public Component {
 public:
     explicit TextBox(std::string id = {}, std::string text = {});

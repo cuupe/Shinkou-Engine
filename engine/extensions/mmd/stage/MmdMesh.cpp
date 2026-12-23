@@ -547,6 +547,14 @@ bool MmdMesh::update(Renderer &renderer, const std::vector<PbrMeshVertex> &verti
     return true;
 }
 
+void MmdMesh::set_pose(const math::Transform &pose, bool visible) {
+    for (auto id : draws_) {
+        auto &item = world_->ecs().get<render::TransformComponent>(id);
+        item.local = pose;
+        item.visible = visible;
+    }
+}
+
 void MmdMesh::release(Renderer &renderer) {
     if (!world_)
         return;

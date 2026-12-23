@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/ui/Ui.h"
 namespace shinkou::render {
 class Renderer;
 }
@@ -9,7 +10,8 @@ namespace shinkou::debug {
 class GameDebugOverlay final {
     render::Renderer *renderer_{};
     void *context_{};
-    bool open_{};
+    bool open_{}, collapsed_{};
+    float dpiScale_{1};
 
   public:
     GameDebugOverlay() = default;
@@ -18,6 +20,7 @@ class GameDebugOverlay final {
     GameDebugOverlay &operator=(const GameDebugOverlay &) = delete;
     bool initialize(render::Renderer &, void *window);
     bool begin_frame();
+    void draw_stats(render::Renderer &, void *window, ui::Rect pixels, bool startCollapsed);
     void end_frame();
     bool captures_mouse() const noexcept;
     bool captures_keyboard() const noexcept;

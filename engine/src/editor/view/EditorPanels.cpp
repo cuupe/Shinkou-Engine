@@ -239,15 +239,21 @@ void EditorView::inspector(Box r) {
     auto &state = scroll["inspector"];
     if (inspected != owner) {
         inspected = owner;
+        choiceField.clear();
+        componentFilter.clear();
         state.offset = 0;
         collapsed.clear();
         showComponents = false;
+    }
+    if (showComponents) {
+        component_picker(r);
+        return;
     }
     state.rect = r;
     float y = r.y + 6 - state.offset;
     ComponentId group{};
     const float left = r.x + 10, width = r.width - 20;
-    const float nameWidth = std::min(100.f, width * .32f), valueX = left + nameWidth;
+    const float nameWidth = std::min(122.f, width * .36f), valueX = left + nameWidth;
     for (const auto &f : fields) {
         if (group != f.componentId) {
             group = f.componentId;
@@ -287,15 +293,9 @@ void EditorView::inspector(Box r) {
                     },
                     checked);
             } else if (f.choices && !f.choices->empty()) {
-                button(value, id, f.value,
-                       [this, fieldId = f.id, choices = f.choices, current = f.value](World &) {
-                           auto it =
-                               std::find_if(choices->begin(), choices->end(),
-                                            [&](const auto &v) { return v.value == current; });
-                           if (it == choices->end() || ++it == choices->end())
-                               it = choices->begin();
-                           e.edit_field(fieldId, it->value);
-                       });
+                inspector_choices(value, f);
+            } else if (f.type == PropertyType::Number && std::holds_alternative<double>(f.data)) {
+                inspector_number(value, f);
             } else {
                 auto axes = [&](auto data, int count) {
                     const bool color = count == 3 && f.label == "color";
@@ -306,6 +306,25 @@ void EditorView::inspector(Box r) {
                                         {std::clamp(data.x, 0.f, 1.f), std::clamp(data.y, 0.f, 1.f),
                                          std::clamp(data.z, 0.f, 1.f)});
                             canvas.border(swatch, c.dim, 1 / scale);
+                            control(swatch, id, [this, fieldId = f.id](World &) {
+                                static auto palette =
+                                    std::make_shared<const std::vector<EditorInspectorChoice>>(
+                                        std::vector<EditorInspectorChoice>{
+                                            {"0.32 0.56 0.82", "#528FD1"},
+                                            {"0.2 0.78 0.62", "#33C79E"},
+                                            {"0.97 0.58 0.24", "#F7943D"},
+                                            {"0.67 0.48 0.95", "#AB7AF2"},
+                                            {"0.94 0.32 0.39", "#F05263"},
+                                            {"1 1 1", "#FFFFFF"},
+                                            {"0.5 0.5 0.5", "#808080"},
+                                            {"0 0 0", "#000000"}});
+                                choiceField = fieldId;
+                                choiceList = palette;
+                                choiceIndex = 0;
+                                scroll["choice"].offset = 0;
+                            });
+                            if (qaEnabled)
+                                qa["color:" + f.componentName + ":" + f.label] = swatch;
                         }
                     }
                     float stride = value.width / count;
@@ -372,14 +391,81 @@ void EditorView::inspector(Box r) {
         y += row + 5;
     }
     button({left, y, width, row}, "component.add", label("+ Add component", "添加组件"),
-           [this](World &) { showComponents = !showComponents; });
-    y += row + 4;
-    if (showComponents)
-        for (auto &name : e.uiModel_.component_types()) {
-            command({left, y, width, row}, "add:" + name, name, EditorCommand::AddComponent, name);
-            y += row;
+           [this](World &) { open_component_picker(); });
+    scrolling("inspector", r, y + row + state.offset - r.y + 12);
+}
+void EditorView::open_component_picker() {
+    finish(false);
+    if (!edit.id.empty())
+        return;
+    showComponents = true;
+    componentFilter.clear();
+    choiceField.clear();
+    scroll["inspector"].offset = 0;
+    edit = {"component.filter", "", "",
+            [this](std::string value) {
+                componentFilter = std::move(value);
+                scroll["inspector"].offset = 0;
+                return true;
+            },
+            true};
+}
+void EditorView::component_picker(Box r) {
+    const auto x = r.x + 10, y = r.y + 6, width = r.width - 20;
+    text({x, y, width - 65, row}, label("Add component", "添加组件"), c.fg);
+    button({x + width - 62, y, 62, row}, "component.back", label("Back", "返回"), [this](World &) {
+        showComponents = false;
+        scroll["inspector"].offset = 0;
+    });
+    field(
+        {x, y + row + 4, width, row}, "component.filter", componentFilter,
+        [this](std::string value) {
+            componentFilter = std::move(value);
+            scroll["inspector"].offset = 0;
+            return true;
+        },
+        true, label("Find component", "查找组件"));
+    auto fold = [](std::string s) {
+        for (char &ch : s)
+            if (ch >= 'A' && ch <= 'Z')
+                ch += 32;
+        return s;
+    };
+    const auto &fields = e.uiModel_.inspector_fields();
+    const auto filter = fold(componentFilter);
+    const auto top = y + 2 * row + 12;
+    Box list{r.x, top, r.width, std::max(0.f, r.bottom() - top)};
+    const auto old = clip;
+    clip = list;
+    canvas.begin_clip(list);
+    const auto offset = scroll["inspector"].offset;
+    float cursor = top - offset;
+    for (const auto &name : e.uiModel_.component_types()) {
+        auto display = tr(name);
+        if (!filter.empty() && fold(name + " " + display).find(filter) == std::string::npos)
+            continue;
+        if (cursor + row >= top && cursor < list.bottom()) {
+            const bool present = std::any_of(fields.begin(), fields.end(), [&](const auto &f) {
+                return f.componentName == name;
+            });
+            button(
+                {x, cursor, width, row}, "add:" + name, present ? display + "  ✓" : display,
+                [this, name, owner = inspected](World &w) {
+                    if (owner == e.layout_.selectedObject)
+                        e.execute_command(EditorCommand::AddComponent, name, w);
+                    showComponents = false;
+                    scroll["inspector"].offset = 0;
+                },
+                false, !present);
         }
-    scrolling("inspector", r, y + state.offset - r.y + 8);
+        cursor += row + 2;
+    }
+    if (cursor == top - offset)
+        text({x, top + row, width, row}, label("No matching components", "没有匹配的组件"), c.dim,
+             ui::TextAlign::Center);
+    canvas.end_clip();
+    clip = old;
+    scrolling("inspector", list, cursor + offset - top);
 }
 void EditorView::commands(float w, float h) {
     if (e.commandSearchRequested_) {

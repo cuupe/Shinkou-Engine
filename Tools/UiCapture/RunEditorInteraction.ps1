@@ -2,7 +2,10 @@ param(
     [string]$BuildDirectory = 'out/build/mingw-debug',
     [string]$OutputDirectory = ('out/qa/editor-' + (Get-Date -Format 'yyyyMMdd-HHmmss')),
     [ValidateSet('dark','light','high-contrast')][string]$Theme = 'dark',
-    [ValidateSet('interaction','workload','animation')][string]$Scenario = 'interaction',
+    [ValidateSet('interaction','workload','animation','stage','game-ui')][string]$Scenario = 'interaction',
+    [ValidateSet("dx11","dx12","vulkan")][string]$Backend = "dx11",
+    [string]$StageAssets,
+    [string]$SoloMotion,
     [ValidateSet(100,125)][int]$ScalePercent = 100,
     [ValidateRange(50,500)][int]$MonitorPercent = 100
 )
@@ -16,7 +19,13 @@ $project = Join-Path $output 'project'
 New-Item -ItemType Directory -Path (Join-Path $project 'assets') -Force | Out-Null
 $size = '1440x900'
 $scriptPath = Join-Path $PSScriptRoot 'EditorInteraction.txt'
-if ($Scenario -eq 'workload') {
+$extra = @()
+if ($Scenario -eq 'stage' -or $Scenario -eq 'game-ui') {
+    $size = '1800x1080'
+    $scriptPath = Join-Path $PSScriptRoot $(if ($Scenario -eq 'stage') { 'EditorStage.txt' } else { 'EditorGameUI.txt' })
+    if ($StageAssets) { $extra += @('--stage-assets', $StageAssets) }
+    if ($SoloMotion) { $extra += @('--solo-motion', $SoloMotion) }
+} elseif ($Scenario -eq 'workload') {
     if ($ScalePercent / $MonitorPercent -lt 0.5) { throw 'Requested scale is below the editor minimum on this monitor' }
     if ($ScalePercent -eq 100) { $size = '1280x720' } else { $size = '1600x900' }
     for ($i = 0; $i -lt 100; $i++) {
@@ -75,7 +84,7 @@ if ($Scenario -eq 'workload') {
         $steps | Set-Content -LiteralPath $scriptPath -Encoding utf8
     }
 }
-& (Join-Path $build 'shinkou_ui_capture.exe') (Join-Path $build 'shinkou_editor.exe') (Join-Path $output 'interactive.bmp') 5000 --client-size $size --require-gpu --queued-keyboard --script $scriptPath --editor dx11 --project $project --theme $Theme *> (Join-Path $output 'run.log')
+& (Join-Path $build 'shinkou_ui_capture.exe') (Join-Path $build 'shinkou_editor.exe') (Join-Path $output 'interactive.bmp') 5000 --client-size $size --require-gpu --queued-keyboard --script $scriptPath --editor $Backend --project $project --theme $Theme @extra *> (Join-Path $output 'run.log')
 $result = $LASTEXITCODE
 Get-Content -LiteralPath (Join-Path $output 'run.log') -Tail 12
 Write-Output ('Evidence: ' + $output)
