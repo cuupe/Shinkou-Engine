@@ -21,8 +21,30 @@ int main() {
     assert(report.lifetimes[0].firstPass == 0);
     assert(report.lifetimes[0].lastPass == 0);
     assert(report.lifetimes[0].estimatedBytes == 64u * 64u * 4u);
-    assert(report.barriers.size() == 2);
+    // Both writes use the same physical texture in the same state.
+    assert(report.barriers.size() == 1);
+    assert(report.barriers.front().resource.id == first.id);
+    assert(report.barriers.front().before == ResourceUsage::Unknown);
+    assert(report.barriers.front().after == ResourceUsage::ColorAttachment);
     assert(report.aliases.size() == 1);
+    assert(report.aliases.front().logical.id == second.id);
+    assert(report.aliases.front().physical.id == first.id);
+    assert(report.aliases.front().firstPass == 1);
+    assert(report.aliases.front().lastPass == 1);
+
+    RenderGraph repeated;
+    const auto used = repeated.create_texture(TextureDesc{64, 64, 1, 1, "rgba8", true});
+    repeated.create_texture(TextureDesc{16, 16, 1, 1, "rgba8", true});
+    repeated.add_pass("write", {{used, ResourceUsage::ColorAttachment}},
+                      [](IRenderBackend&, const RenderPassContext&) {});
+    repeated.add_pass("read", {{used, ResourceUsage::ShaderRead}},
+                      [](IRenderBackend&, const RenderPassContext&) {});
+    assert(repeated.compile());
+    const auto usage = build_render_graph_report(repeated);
+    assert(usage.lifetimes.size() == 2);
+    assert(usage.lifetimes[0].firstPass == 0 && usage.lifetimes[0].lastPass == 1);
+    assert(usage.lifetimes[1].firstPass == kInvalidRenderPassIndex);
+    assert(usage.lifetimes[1].lastPass == kInvalidRenderPassIndex);
 
     std::size_t emitted = 0;
     RenderDiagnosticsHooks hooks;

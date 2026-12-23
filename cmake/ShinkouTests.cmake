@@ -99,6 +99,7 @@ if(SHINKOU_TEST_DLSS)
     set_tests_properties(shinkou_dlss_vulkan_tests PROPERTIES FAIL_REGULAR_EXPRESSION "Vulkan error:")
 endif()
 
+shinkou_test(shinkou_render_diagnostics_tests render/RenderDiagnosticsTests.cpp shinkou_engine)
 shinkou_test(shinkou_renderer_diagnostics_service_tests render/RendererDiagnosticsServiceTests.cpp shinkou_engine)
 shinkou_test(shinkou_render_graph_scheduler_tests render/RenderGraphSchedulerTests.cpp shinkou_engine)
 shinkou_test(shinkou_queue_sync_tests render/QueueSyncTests.cpp shinkou_engine)
