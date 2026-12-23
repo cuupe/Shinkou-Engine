@@ -6,7 +6,9 @@ shinkou_fetch_dependency(pugixml pugixml_SOURCE_DIR)
 shinkou_fetch_dependency(miniz miniz_SOURCE_DIR)
 set(SHINKOU_MINIZ_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/shinkou_dependency_include")
 file(MAKE_DIRECTORY "${SHINKOU_MINIZ_INCLUDE_DIR}")
-file(WRITE "${SHINKOU_MINIZ_INCLUDE_DIR}/miniz_export.h" "#pragma once\n#define MINIZ_EXPORT\n")
+# Keep the timestamp stable when reconfiguring an unchanged build.
+file(CONFIGURE OUTPUT "${SHINKOU_MINIZ_INCLUDE_DIR}/miniz_export.h"
+    CONTENT "#pragma once\n#define MINIZ_EXPORT\n")
 add_library(shinkou_asset_readers STATIC
     "${ufbx_SOURCE_DIR}/ufbx.c"
     "${pugixml_SOURCE_DIR}/src/pugixml.cpp"
