@@ -47,7 +47,7 @@ AssetPreviewKind AssetPreviewCatalog::classify(const std::filesystem::path &path
     if (is_one_of(extension, {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"})) {
         return AssetPreviewKind::Video;
     }
-    if (is_one_of(extension, {".obj", ".gltf", ".glb", ".fbx", ".dae", ".ply", ".stl", ".3ds", ".mesh"}) ||
+    if (is_one_of(extension, {".obj", ".gltf", ".glb", ".fbx", ".sanm", ".skel", ".dae", ".ply", ".stl", ".3ds", ".mesh"}) ||
         gltf_preview_profile(extension).binaryContainer) {
         return AssetPreviewKind::Model;
     }

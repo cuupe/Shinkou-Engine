@@ -284,6 +284,10 @@ class AnimationEcsSystem final : public EcsSystem {
     }
 
     // Binding and unbinding are structural operations outside chunk iteration.
+    bool bind_resource(Entity entity, std::shared_ptr<const AnimationResource> asset) {
+        Animator player;
+        return player.bind_resource(std::move(asset)) && bind(entity, std::move(player));
+    }
     bool bind(Entity entity, Animator animator) {
         return bind_driver(entity, std::move(animator));
     }

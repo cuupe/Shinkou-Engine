@@ -26,6 +26,10 @@ struct RigWorkspace {
     animation::Avatar sourceAvatar, avatar;
     animation::AvatarHints manual;
     animation::AvatarKind kind{};
+    struct SaveResult {
+        std::string saved, error;
+    };
+    std::future<SaveResult> saving;
     std::future<Result> work;
     std::weak_ptr<animation::RigTake> destination;
     Clip startClip;

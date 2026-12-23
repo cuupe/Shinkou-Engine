@@ -1,5 +1,6 @@
 #include "EditorFormat.h"
 #include "EditorView.h"
+#include "shinkou/animation/AnimationAsset.h"
 #include "shinkou/animation/AnimationStream.h"
 #include "shinkou/animation/FootPlant.h"
 #include <chrono>
@@ -30,7 +31,10 @@ const std::string &RigWorkspace::name(BoneIndex i) const {
     return i < names.size() && !names[i].empty() ? names[i] : empty;
 }
 void RigWorkspace::map() {
+    auto previous = std::move(avatar.reference);
     avatar = Avatar::detect(*active->skeleton, active->hints, manual, kind);
+    if (avatar.kind == AvatarKind::Humanoid)
+        avatar.reference = std::move(previous);
     rebuild = true;
 }
 void RigWorkspace::select(BoneIndex bone, int ch) {
@@ -62,6 +66,7 @@ void RigWorkspace::reset(Take take) {
     message.clear();
     slotFilter.clear();
     manual.clear();
+    avatar = {};
     limits.clear();
     limitIndex = 0;
     showLimits = false;
@@ -243,35 +248,58 @@ void EditorView::rig_file(bool save) {
     const auto relative = std::filesystem::u8path(r.path + ".sanm");
     const auto profile = std::filesystem::u8path(r.path + ".avatar");
     std::string error;
+    if (r.saving.valid())
+        return;
     if (save) {
-        std::ostringstream bytes(std::ios::binary);
-        std::ostringstream slots;
-        slots << int(r.kind) << '\n';
-        for (auto &[slot, id] : r.manual)
-            slots << std::quoted(slot) << " " << id << '\n';
-        slots << "#limits\n" << std::setprecision(9);
-        for (auto &[bone, limit] : r.limits) {
-            slots << bone;
-            for (int k = 0; k < 3; ++k)
-                slots << ' ' << limit.minimum[k] << ' ' << limit.maximum[k];
-            slots << '\n';
+        AvatarProfile settings{r.kind, t.hints, r.manual, {}, r.avatar.reference};
+        for (auto &[bone, limit] : r.limits)
+            settings.limits.push_back(limit);
+        std::sort(settings.limits.begin(), settings.limits.end(),
+                  [](auto &a, auto &b) { return a.bone < b.bone; });
+        auto sampler =
+            r.actor >= 0 ? e.scenePreview_->capture_motion(r.actor) : AvatarTransfer::PoseSampler{};
+        if (t.nativeCurves && !sampler) {
+            r.message = label("Unable to capture motion", "无法捕获求解姿态");
+            return;
         }
-        if (bake_animation(bytes, *t.skeleton, *t.clip, std::max(1.f, t.clip->duration())) &&
-            e.fileSystem_.ensure_directory(relative.parent_path(), &error)) {
-            e.expect_editor_file_change(relative.generic_u8string());
-            e.expect_editor_file_change(profile.generic_u8string());
-            if (e.fileSystem_.write_text_atomic(relative, bytes.str(), &error) &&
-                e.fileSystem_.write_text_atomic(profile, slots.str(), &error)) {
-                ++e.fileScanGeneration_;
-                e.assetsDirty_ = true;
-                r.message = tr("Saved") + "  " + r.path + ".sanm";
-                return;
-            }
-        }
+        auto solved = std::filesystem::u8path(r.path + ".solved.sanm");
+        e.expect_editor_file_change(relative.generic_u8string());
+        if (sampler)
+            e.expect_editor_file_change(solved.generic_u8string());
+        r.message = label("Saving motion…", "正在保存动作…");
+        r.saving = std::async(
+            std::launch::async,
+            [relative, solved, files = e.fileSystem_,
+             source = AnimationSource{t.skeleton, t.clip, std::move(settings), std::move(sampler)},
+             failure = label("Invalid animation or export budget exceeded",
+                             "动画无效或超出导出预算")]() mutable {
+                RigWorkspace::SaveResult result;
+                auto saveTake = [&](const auto &path, const AnimationClip &take) {
+                    std::ostringstream bytes(std::ios::binary);
+                    if (!write_animation(bytes, *source.skeleton, take, source.profile) ||
+                        bytes.tellp() > (256u << 20) ||
+                        !files.ensure_directory(path.parent_path(), &result.error) ||
+                        !files.write_text_atomic(path, bytes.str(), &result.error)) {
+                        if (result.error.empty())
+                            result.error = failure;
+                        return false;
+                    }
+                    result.saved = path.generic_u8string();
+                    return true;
+                };
+                if (saveTake(relative, *source.clip) && source.sample) {
+                    AnimationAsset evaluated;
+                    if (!source.import(evaluated) || !saveTake(solved, evaluated.clip))
+                        result.error = result.saved + "  ·  " +
+                                       (result.error.empty() ? failure : result.error);
+                }
+                return result;
+            });
+        return;
     } else {
         std::string bytes;
         bool truncated = false;
-        if (e.fileSystem_.read_text_limited(relative, 70u << 20, bytes, &truncated, &error) &&
+        if (e.fileSystem_.read_text_limited(relative, 256u << 20, bytes, &truncated, &error) &&
             !truncated) {
             std::istringstream input(bytes, std::ios::binary);
             AnimationStream reader;
@@ -279,8 +307,17 @@ void EditorView::rig_file(bool save) {
             if (reader.open(input, *t.skeleton) && reader.read_take(input, *next) &&
                 rig_apply(next)) {
                 std::string data;
-                if (e.fileSystem_.read_text_limited(profile, 1 << 20, data, &truncated) &&
-                    !truncated) {
+                if (auto settings = reader.profile()) {
+                    r.kind = settings->kind;
+                    r.manual = settings->overrides;
+                    r.avatar.reference = settings->reference;
+                    t.hints = settings->declarations;
+                    r.limits.clear();
+                    for (auto &l : settings->limits)
+                        r.limits.emplace(l.bone, l);
+                    r.map();
+                } else if (e.fileSystem_.read_text_limited(profile, 1 << 20, data, &truncated) &&
+                           !truncated) {
                     std::istringstream slots(data);
                     int kind;
                     if (slots >> kind && kind >= 0 && kind <= 2) {
@@ -323,6 +360,9 @@ void EditorView::rig_transfer() {
     auto &r = *rigView;
     r.destination = r.active;
     r.startClip = r.active->clip;
+    r.avatar.limits.clear();
+    for (auto &[bone, limit] : r.limits)
+        r.avatar.limits.push_back(limit);
     r.message = label("Retargeting…", "正在重定向…");
     r.work = std::async(std::launch::async,
                         [src = r.source, dst = r.active->skeleton, from = r.sourceAvatar,

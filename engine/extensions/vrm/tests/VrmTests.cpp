@@ -6,6 +6,8 @@
 #include "shinkou/editor/EditorModelPreview.h"
 #include "shinkou/vrm/Humanoid.h"
 #include <iostream>
+#include <fstream>
+#include "shinkou/animation/AnimationAsset.h"
 #include <stdexcept>
 using namespace shinkou;
 using namespace shinkou::animation;
@@ -92,7 +94,8 @@ void real(int argc, char **argv) {
         return;
     editor::FileSystemService files(std::filesystem::u8path(argv[1]));
     std::shared_ptr<const editor::EditorModelPreviewSnapshot> src;
-    for (int i = 2; i < argc; ++i) {
+    const bool exporting = argc > 3 && std::string_view(argv[2]) == "--export";
+    for (int i = exporting ? 3 : 2; i < argc; ++i) {
         auto r = editor::load_editor_model_preview(files, argv[i], 1, i);
         check(r.snapshot && r.snapshot->animationSkeleton, "missing preview rig");
         auto &s = *r.snapshot;
@@ -124,6 +127,19 @@ void real(int argc, char **argv) {
                            return solver.apply(in, result, time, state);
                        }),
               "contact bake");
+        if (exporting) {
+            AvatarProfile settings;
+            settings.declarations = s.humanoidBones;
+            std::ofstream file(std::filesystem::u8path(argv[1]) /
+                                   ("motion-" + std::to_string(i) + ".sanm"),
+                               std::ios::binary);
+            AnimationSource source{s.animationSkeleton, std::make_shared<AnimationClip>(out),
+                                   std::move(settings), {}};
+            AnimationAsset asset;
+            check(source.import(asset) &&
+                      write_animation(file, asset.skeleton, asset.clip, asset.profile),
+                  "export motion");
+        }
         AnimationClip back;
         check(map.bind(*s.animationSkeleton, profile, *src->animationSkeleton,
                        Avatar::detect(*src->animationSkeleton)) &&

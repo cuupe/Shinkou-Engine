@@ -27,8 +27,18 @@ class AnimationPageCache final : public std::enable_shared_from_this<AnimationPa
         return result;
     }
 
+    static std::shared_ptr<AnimationPageCache> open(std::unique_ptr<std::istream> source) {
+        if (!source)
+            return {};
+        auto result = std::shared_ptr<AnimationPageCache>(new AnimationPageCache);
+        if (!result->stream_.open(*source))
+            return {};
+        result->source_ = std::move(source);
+        return result;
+    }
+
     const AnimationStream &stream() const noexcept { return stream_; }
-    const Skeleton &skeleton() const noexcept { return *rig_; }
+    const Skeleton &skeleton() const noexcept { return *stream_.skeleton(); }
 
     std::shared_ptr<const AnimationPage> acquire(float time) const {
         const std::lock_guard<std::mutex> lock(mutex_);

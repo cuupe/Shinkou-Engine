@@ -1,9 +1,14 @@
 #include "shinkou/animation/Avatar.h"
+#include "AnimationInternal.h"
+#include "PoseMatrix.h"
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 namespace shinkou::animation {
+namespace detail {
+AvatarHints infer_humanoid(const Skeleton &, const Avatar &);
+}
 namespace {
 using namespace math;
 std::string key(std::string_view name) {
@@ -312,6 +317,21 @@ Avatar Avatar::detect(const Skeleton &s, const AvatarHints &metadata, const Avat
         ++a.mapped;
         --a.missingRequired;
     }
+    // Only use the complete body pattern on rigs where naming has largely failed.
+    // Preserve partial named rigs, ambiguous aliases and deliberately invalid declarations.
+    if (kind != AvatarKind::Generic && a.missingRequired >= 8) {
+        auto candidates = detail::infer_humanoid(s, a);
+        for (auto &[name, id] : candidates)
+            for (auto &j : a.joints)
+                if (j.slot == name && j.evidence == BoneEvidence::Missing &&
+                    used.insert(id).second) {
+                    j.bone = id;
+                    j.evidence = BoneEvidence::Geometry;
+                    ++a.mapped;
+                    if (j.required)
+                        --a.missingRequired;
+                }
+    }
     if (kind == AvatarKind::Humanoid ||
         (kind == AvatarKind::Automatic && (!metadata.empty() || a.missingRequired <= 8))) {
         a.kind = AvatarKind::Humanoid;
@@ -375,6 +395,18 @@ bool AvatarTransfer::bind(const Skeleton &src, const Avatar &from, const Skeleto
         }
     if (!next.count_)
         return false;
+    next.limits_ = to.limits;
+    std::sort(next.limits_.begin(), next.limits_.end(),
+              [](auto &x, auto &y) { return x.bone < y.bone; });
+    BoneIndex last = InvalidBone;
+    for (auto &l : next.limits_) {
+        if (l.bone >= dst.bone_count() || last == l.bone)
+            return false;
+        last = l.bone;
+        for (int i = 0; i < 3; ++i)
+            if (!(l.minimum[i] >= -Pi && l.maximum[i] <= Pi && l.minimum[i] <= l.maximum[i]))
+                return false;
+    }
     if (from.kind == AvatarKind::Generic) {
         if (!next.generic_.bind(src, dst, {map.data(), map.size()}))
             return false;
@@ -388,6 +420,22 @@ bool AvatarTransfer::bind(const Skeleton &src, const Avatar &from, const Skeleto
     Pose x, y;
     x.reset_to_bind_pose(src);
     y.reset_to_bind_pose(dst);
+    auto calibrate = [](const Skeleton &s, Pose &pose, const Avatar &a) {
+        if (a.reference.empty())
+            return true;
+        if (a.reference.size() != s.bone_count())
+            return false;
+        for (size_t i = 0; i < a.reference.size(); ++i) {
+            auto q = a.reference[i];
+            if (!(std::abs(LengthSquared(q) - 1) < 1.e-3f))
+                return false;
+            pose.local[i].rotation = Normalize(q);
+        }
+        return update_model_matrices(s, pose);
+    };
+    if (!calibrate(src, x, from) || !calibrate(dst, y, to))
+        return false;
+    next.reference_ = to.reference;
     AvatarScratch temp;
     temp.resize(src, dst);
     next.sourceMirror_ = mirrors(src);
@@ -442,14 +490,53 @@ bool AvatarTransfer::bind(const Skeleton &src, const Avatar &from, const Skeleto
             next.links_[i] = {map[i], Conjugate(temp.sourceRotations[map[i]]) *
                                           Conjugate(next.basis_) * adjust[i] *
                                           temp.targetRotations[i]};
+    // Project axial rotation onto collinear intermediate helpers. Reconstruct the
+    // following mapped joint in model space so its orientation remains unchanged.
+    for (std::string side : {"left", "right"})
+        for (auto segment : {std::pair{"UpperArm", "LowerArm"}, std::pair{"LowerArm", "Hand"},
+                             std::pair{"UpperLeg", "LowerLeg"}, std::pair{"LowerLeg", "Foot"}}) {
+            auto root = to.bone(side + segment.first), end = to.bone(side + segment.second);
+            if (!below(dst, end, root))
+                continue;
+            auto axis = point(y, end) - point(y, root);
+            float span = Length(axis);
+            if (!(span > h2 * 1.e-6f))
+                continue;
+            axis = axis * (1.f / span);
+            unsigned remaining = 1;
+            for (auto i = dst.parents[end]; i != root; i = dst.parents[i]) {
+                auto d = point(y, i) - point(y, root);
+                auto along = Dot(d, axis);
+                if (map[i] != InvalidBone || next.targetMirror_[i] || along < 0 || along > span ||
+                    Length(d - axis * along) > span * .001f)
+                    break;
+                if (next.twists_.empty())
+                    next.twists_.resize(map.size());
+                auto &twist = next.twists_[i];
+                twist.end = end;
+                twist.endToHelper = Conjugate(temp.targetRotations[end]) * temp.targetRotations[i];
+                twist.axis = Rotate(Conjugate(temp.targetRotations[i]), axis);
+                twist.share = 1.f / float(++remaining);
+            }
+        }
     *this = std::move(next);
     return true;
 }
 bool AvatarTransfer::apply(const Pose &in, Pose &out, AvatarScratch &work) const noexcept {
     if (!source_ || &in == &out || !in.compatible(*source_) || !out.compatible(*target_))
         return false;
-    if (hips_ == InvalidBone)
-        return generic_.apply(in, *target_, out);
+    if (hips_ == InvalidBone) {
+        if (!generic_.apply(in, *target_, out))
+            return false;
+        for (auto &l : limits_) {
+            auto rest = target_->bindPose.empty() ? Quat{} : target_->bindPose[l.bone].rotation;
+            auto &q = out.local[l.bone].rotation;
+            q = detail::clamp_rotation(rest, q, l);
+        }
+        if (!limits_.empty())
+            detail::build_models(*target_, out);
+        return true;
+    }
     if (work.sourceRotations.size() != in.local.size() ||
         work.targetRotations.size() != out.local.size())
         return false;
@@ -458,11 +545,15 @@ bool AvatarTransfer::apply(const Pose &in, Pose &out, AvatarScratch &work) const
             !IsFinite(LengthSquared(t.position)) || !IsFinite(LengthSquared(t.scale)))
             return false;
     rotations(*source_, in, work.sourceRotations, sourceMirror_);
+    size_t limit = 0;
     for (size_t i = 0; i < links_.size(); ++i) {
         auto p = target_->parents[i];
         const auto parent = p == InvalidBone ? Quat{} : work.targetRotations[p];
         auto &t = out.local[i];
         t = target_->bindPose.empty() ? Transform{} : target_->bindPose[i];
+        const auto rest = t.rotation;
+        if (!reference_.empty())
+            t.rotation = reference_[i];
         const auto &link = links_[i];
         if (link.source != InvalidBone) {
             t.rotation = Normalize(Conjugate(parent) * basis_ * work.sourceRotations[link.source] *
@@ -482,11 +573,26 @@ bool AvatarTransfer::apply(const Pose &in, Pose &out, AvatarScratch &work) const
                     return false;
             }
         }
+        if (!twists_.empty() && twists_[i].end != InvalidBone) {
+            auto &twist = twists_[i];
+            auto &end = links_[twist.end];
+            auto desired = basis_ * work.sourceRotations[end.source] * end.post * twist.endToHelper;
+            auto current =
+                parent * reflect(t.rotation, p != InvalidBone && targetMirror_[p]) * flip(t.scale);
+            auto delta = Conjugate(current) * desired;
+            auto v = twist.axis * Dot(twist.axis, Vec3{delta.x, delta.y, delta.z});
+            Quat axial{v.x, v.y, v.z, delta.w};
+            if (LengthSquared(axial) > Epsilon * Epsilon) {
+                auto q = Conjugate(parent) * current * Slerp({}, Normalize(axial), twist.share);
+                t.rotation =
+                    reflect(q * Conjugate(flip(t.scale)), p != InvalidBone && targetMirror_[p]);
+            }
+        }
+        if (limit < limits_.size() && limits_[limit].bone == i)
+            t.rotation = detail::clamp_rotation(rest, t.rotation, limits_[limit++]);
         work.targetRotations[i] = Normalize(
             parent * reflect(t.rotation, p != InvalidBone && targetMirror_[p]) * flip(t.scale));
-        out.model[i] = TransformMatrix(t);
-        if (p != InvalidBone)
-            out.model[i] = out.model[p] * out.model[i];
+        out.model[i] = detail::pose_matrix(t, p == InvalidBone ? nullptr : &out.model[p]);
     }
     return true;
 }
@@ -497,8 +603,14 @@ bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsi
                           const PoseFilter &filter, const PoseSampler &sampler) const {
     if (!source_ || !rate || rate > 240 || !clip.valid_for(*source_) || clip.duration() > 3600)
         return false;
-    size_t n = size_t(std::ceil(double(clip.duration()) * rate));
-    if ((n + 1) * count_ > 3000000)
+    size_t n = detail::sample_intervals(clip.duration(), rate);
+    std::size_t channels = count_;
+    if (links_.empty() || !reference_.empty() || !limits_.empty())
+        channels = target_->bone_count();
+    else
+        for (const auto &twist : twists_)
+            channels += twist.end != InvalidBone;
+    if (channels > 3000000 / (n + 1))
         return false;
     Animator player;
     if (!sampler && (!player.set_skeleton(*source_) || !player.set_clip(&clip)))
@@ -514,7 +626,7 @@ bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsi
     baked.events = clip.events;
     baked.curves = clip.curves;
     for (size_t k = 0; k <= n; ++k) {
-        const float time = n ? float(double(k) * clip.duration() / double(n)) : 0;
+        const float time = k == n ? clip.duration() : float(double(k) / rate);
         const Pose *raw = nullptr;
         if (sampler)
             raw = sampler(time);
@@ -528,10 +640,9 @@ bool AvatarTransfer::bake(const AnimationClip &clip, AnimationClip &output, unsi
               result.model.size() != result.local.size())))
             return false;
         for (size_t i = 0; i < result.local.size(); ++i) {
-            if (!links_.empty() && links_[i].source == InvalidBone)
+            if (!links_.empty() && links_[i].source == InvalidBone && reference_.empty() &&
+                limits_.empty() && (twists_.empty() || twists_[i].end == InvalidBone))
                 continue;
-            if (links_.empty() && result.local.size() * (n + 1) > 3000000)
-                return false;
             auto &track = baked.track(i);
             auto q = result.local[i].rotation;
             if (!track.rotations.empty() && Dot(track.rotations.back().value, q) < 0)

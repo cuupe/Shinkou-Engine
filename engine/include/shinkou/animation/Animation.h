@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -162,12 +163,21 @@ struct RootMotion {
     math::Quat rotation{};
 };
 
-// Assets are borrowed, immutable and must outlive all active playbacks (including fades).
+class AnimationResource;
+enum class RootRotation : std::uint8_t { Full, Yaw, None };
+struct RootMotionChannels {
+    bool x{true}, y{true}, z{true};
+    RootRotation rotation{RootRotation::Full};
+};
+
+// Raw bindings borrow immutable assets through all fades. bind_resource retains its
+// source until release or the next bind_resource, including when copied into ECS.
 class Animator {
     friend class AnimationController;
     friend class AnimationPage;
     bool evaluate_tracks(const AnimationClip *page, const AnimationClip *outgoingPage) noexcept;
     void cross_fade_validated(const AnimationClip &clip, float seconds, float startTime);
+    std::shared_ptr<const AnimationResource> resource_;
     const Skeleton *skeleton_{nullptr};
     const AnimationClip *clip_{nullptr};
     Pose pose_{};
@@ -188,6 +198,7 @@ class Animator {
     float outgoingSpeed_{1};
     BoneIndex root_{InvalidBone};
     bool removeRoot_{true};
+    RootMotionChannels rootChannels_{};
     RootMotion motion_{};
     std::array<AnimationEvent, 32> fired_{};
     std::size_t firedCount_{};
@@ -203,6 +214,9 @@ class Animator {
         set_skeleton(skeleton);
     }
 
+    // Retain reusable per-instance buffers. A new binding starts playing at zero.
+    bool bind_resource(std::shared_ptr<const AnimationResource>);
+    void release() noexcept;
     bool set_skeleton(const Skeleton &skeleton) noexcept;
     bool set_clip(const AnimationClip *clip) noexcept;
     bool cross_fade(const AnimationClip &clip, float seconds, float startTime = 0);
@@ -212,6 +226,8 @@ class Animator {
     float outgoing_time() const noexcept { return static_cast<float>(outgoingTime_); }
     // Only a hierarchy root can be extracted. InvalidBone disables extraction.
     bool set_root_motion(BoneIndex root, bool removeFromPose = true) noexcept;
+    bool set_root_motion(BoneIndex root, RootMotionChannels channels,
+                         bool removeFromPose = true) noexcept;
     const RootMotion &root_motion() const noexcept { return motion_; }
     math::ConstArrayView<AnimationEvent> events() const noexcept {
         return {fired_.data(), firedCount_};

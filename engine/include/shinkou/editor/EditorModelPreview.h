@@ -16,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+namespace shinkou::animation { struct AvatarProfile; }
 namespace shinkou::editor {
 
 struct EditorModelImagePreview {
@@ -129,6 +130,7 @@ struct EditorModelPreviewSnapshot {
     std::shared_ptr<const animation::Skeleton> animationSkeleton{};
     // Semantic slot and topologically sorted bone index (never a raw glTF node id).
     std::vector<std::pair<std::string, animation::BoneIndex>> humanoidBones;
+    std::shared_ptr<const animation::AvatarProfile> avatarProfile;
     bool skeletonOnly{};
     bool neutralMaterial{};
     // One entry per flattened vertex. InvalidBone means that the source

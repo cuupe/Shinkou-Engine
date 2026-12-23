@@ -1,5 +1,6 @@
-#include "shinkou/animation/AnimationRig.h"
 #include "AnimationInternal.h"
+#include "PoseMatrix.h"
+#include "shinkou/animation/Kinematics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -328,12 +329,20 @@ bool aim_at(const Skeleton &skeleton, Pose &pose, BoneIndex bone, Vec3 localAxis
     detail::build_models(skeleton, pose);
     return true;
 }
-bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, Vec3 goal,
-                    math::ConstArrayView<JointLimit> limits, IkResult &result, unsigned iterations,
-                    float tolerance) noexcept {
-    if (!s.valid() || !p.compatible(s) || tip >= s.bone_count() || root >= tip ||
-        !finite_vector(goal) || !iterations || iterations > 128 || !math::IsFinite(tolerance) ||
-        tolerance <= 0 || limits.size() > 128 || (limits.size() && !limits.data()))
+Quat detail::clamp_rotation(Quat bind, Quat q, const JointLimit &limit) noexcept {
+    bind = math::Normalize(bind);
+    auto angles = math::ToEulerXYZ(math::Conjugate(bind) * q);
+    for (int i = 0; i < 3; ++i)
+        angles[i] = std::clamp(angles[i], limit.minimum[i], limit.maximum[i]);
+    return bind * math::FromEulerXYZ(angles);
+}
+namespace {
+bool valid_goal(const Skeleton &s, const Pose &p, BoneIndex root, BoneIndex tip, Vec3 goal,
+                math::ConstArrayView<JointLimit> limits, unsigned iterations,
+                float tolerance) noexcept {
+    if (!p.compatible(s) || tip >= s.bone_count() || root >= tip || !finite_vector(goal) ||
+        !iterations || iterations > 128 || !math::IsFinite(tolerance) || tolerance <= 0 ||
+        limits.size() > 128 || (limits.size() && !limits.data()))
         return false;
     for (size_t i = 0; i < limits.size(); ++i) {
         const auto &l = limits[i];
@@ -343,6 +352,21 @@ bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, V
             if (l.minimum[j] > l.maximum[j])
                 return false;
     }
+    return true;
+}
+Quat constrain_joint(const Skeleton &s, BoneIndex i, Quat q,
+                     math::ConstArrayView<JointLimit> limits) noexcept {
+    for (size_t k = 0; k < limits.size(); ++k)
+        if (limits[k].bone == i)
+            return detail::clamp_rotation(rest(s, i).rotation, q, limits[k]);
+    return q;
+}
+} // namespace
+bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, Vec3 goal,
+                    math::ConstArrayView<JointLimit> limits, IkResult &result, unsigned iterations,
+                    float tolerance) noexcept {
+    if (!valid_goal(s, p, root, tip, goal, limits, iterations, tolerance))
+        return false;
     unsigned depth = 0;
     float length = 0;
     for (auto i = tip; i != root; i = s.parents[i]) {
@@ -357,21 +381,10 @@ bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, V
     }
     if (!usable_length(length))
         return false;
-    auto constrain = [&](BoneIndex i, Quat q) {
-        for (size_t k = 0; k < limits.size(); ++k)
-            if (limits[k].bone == i) {
-                auto bind = math::Normalize(rest(s, i).rotation);
-                auto v = math::ToEulerXYZ(math::Conjugate(bind) * q);
-                for (int j = 0; j < 3; ++j)
-                    v[j] = std::clamp(v[j], limits[k].minimum[j], limits[k].maximum[j]);
-                q = bind * math::FromEulerXYZ(v);
-            }
-        return q;
-    };
     // An initially satisfied goal can still violate a newly enabled joint limit.
     if (limits.size()) {
         for (auto i = s.parents[tip];; i = s.parents[i]) {
-            p.local[i].rotation = constrain(i, p.local[i].rotation);
+            p.local[i].rotation = constrain_joint(s, i, p.local[i].rotation, limits);
             if (i == root)
                 break;
         }
@@ -397,7 +410,7 @@ bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, V
             if (usable_length(math::Length(from)) && usable_length(math::Length(to))) {
                 auto q = math::Normalize(swing(unit_or(from, {}), unit_or(to, {})) *
                                          p.local[i].rotation);
-                p.local[i].rotation = constrain(i, q);
+                p.local[i].rotation = constrain_joint(s, i, q, limits);
                 detail::build_models(s, p);
             }
             if (i == root)
@@ -421,6 +434,169 @@ bool solve_chain_ik(const Skeleton &s, Pose &p, BoneIndex root, BoneIndex tip, V
             break;
     }
     result.reached = result.error <= length * tolerance;
+    return true;
+}
+
+bool solve_fabrik_ik(const Skeleton &s, Pose &pose, BoneIndex root, BoneIndex tip, Vec3 target,
+                     math::ConstArrayView<JointLimit> limits, IkResult &result, unsigned iterations,
+                     float tolerance) noexcept {
+    if (!valid_goal(s, pose, root, tip, target, limits, iterations, tolerance))
+        return false;
+    BoneIndex ids[129];
+    Vec3 points[129];
+    float lengths[128];
+    Quat initial[128], previous[128];
+    unsigned n = 0;
+    for (auto id = tip; id != root; id = s.parents[id]) {
+        if (id == InvalidBone || n == 128)
+            return false;
+        ids[n++] = id;
+    }
+    ids[n] = root;
+    std::reverse(ids, ids + n + 1);
+    auto location = [&](unsigned i) { return origin(pose.model[ids[i]]); };
+    float reach = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        auto id = ids[i];
+        initial[i] = pose.local[id].rotation;
+        lengths[i] = math::Length(location(i + 1) - location(i));
+        math::Mat4 inverse;
+        if (!valid_joint_rotation(initial[i]) || !usable_length(lengths[i]) ||
+            !parent_inverse(pose, s.parents[id], inverse))
+            return false;
+        reach += lengths[i];
+    }
+    if (!usable_length(reach) || !math::IsFinite(reach * tolerance))
+        return false;
+    auto restore = [&](const Quat *saved) {
+        for (unsigned i = 0; i < n; ++i)
+            pose.local[ids[i]].rotation = saved[i];
+        detail::build_models(s, pose);
+    };
+    auto invalid = [&]() {
+        restore(initial);
+        return false;
+    };
+    if (limits.size()) {
+        for (unsigned i = 0; i < n; ++i)
+            pose.local[ids[i]].rotation = constrain_joint(s, ids[i], initial[i], limits);
+        detail::build_models(s, pose);
+    }
+    auto error = [&]() { return math::Length(location(n) - target); };
+    IkResult next{error(), 0, false};
+    if (!math::IsFinite(next.error))
+        return invalid();
+    auto anchor = location(0);
+    auto axis = unit_or(target - anchor, {1, 0, 0});
+    float distance = math::Length(target - anchor);
+    while (next.error > reach * tolerance && next.iterations < iterations) {
+        for (unsigned i = 0; i <= n; ++i)
+            points[i] = location(i);
+        // A compressed, exactly straight chain has no unique bend plane.
+        // Seed an interior joint in a reproducible perpendicular direction.
+        if (!next.iterations && n > 1 && distance < reach) {
+            float bend = 0;
+            for (unsigned i = 1; i < n; ++i)
+                bend = std::max(bend, math::Length(math::Cross(axis, points[i] - anchor)));
+            if (bend < reach * math::Epsilon)
+                points[n / 2] += perpendicular(axis) * (.1f * reach);
+        }
+        points[n] = target;
+        for (unsigned i = n; i > 0; --i)
+            points[i - 1] = points[i] + unit_or(points[i - 1] - points[i], -axis) * lengths[i - 1];
+        points[0] = anchor;
+        for (unsigned i = 0; i < n; ++i) {
+            auto id = ids[i], parent = s.parents[id];
+            previous[i] = pose.local[id].rotation;
+            auto direction = distance >= reach ? axis : unit_or(points[i + 1] - points[i], axis);
+            points[i + 1] = points[i] + direction * lengths[i];
+            math::Mat4 inv;
+            if (!parent_inverse(pose, parent, inv))
+                return invalid();
+            auto &t = pose.local[id];
+            auto local = unit_or(t.scale * pose.local[ids[i + 1]].position, {});
+            auto desired = unit_or(math::TransformVector(inv, direction), {});
+            if (math::LengthSquared(local) < .5f || math::LengthSquared(desired) < .5f)
+                return invalid();
+            auto q = math::Normalize(t.rotation);
+            q = math::Normalize(swing(math::Rotate(q, local), desired) * q);
+            t.rotation = constrain_joint(s, id, q, limits);
+            // Update only the active branch inside an iteration.
+            pose.model[id] =
+                detail::pose_matrix(t, parent == InvalidBone ? nullptr : &pose.model[parent]);
+        }
+        pose.model[tip] = detail::pose_matrix(pose.local[tip], &pose.model[ids[n - 1]]);
+        ++next.iterations;
+        auto after = error();
+        if (!math::IsFinite(after))
+            return invalid();
+        if (after > next.error) {
+            restore(previous);
+            break;
+        }
+        auto improvement = next.error - after;
+        next.error = after;
+        if (improvement <= math::Epsilon * reach || distance >= reach)
+            break;
+    }
+    detail::build_models(s, pose);
+    next.error = error();
+    next.reached = next.error <= reach * tolerance;
+    result = next;
+    return true;
+}
+bool solve_ik_goals(const Skeleton &s, Pose &pose, Pose &scratch,
+                    math::ConstArrayView<IkGoal> goals, math::ConstArrayView<JointLimit> limits,
+                    math::ArrayView<IkResult> results, unsigned passes, float tolerance) noexcept {
+    if (!goals.size() || goals.size() > 32 || !goals.data() || results.size() != goals.size() ||
+        !results.data() || &pose == &scratch || !pose.compatible(s) || !scratch.compatible(s) ||
+        !passes || passes > 16 || !math::IsFinite(tolerance) || tolerance <= 0)
+        return false;
+    Vec3 targets[32];
+    float spans[32]{};
+    IkResult final[32]{};
+    for (size_t i = 0; i < goals.size(); ++i) {
+        const auto &g = goals[i];
+        if (g.tip >= s.bone_count() || g.root >= g.tip || !(g.weight >= 0 && g.weight <= 1) ||
+            !finite_vector(g.target))
+            return false;
+        targets[i] = math::Lerp(origin(pose.model[g.tip]), g.target, g.weight);
+        unsigned depth = 0;
+        for (auto id = g.tip; id != g.root; id = s.parents[id]) {
+            auto parent = s.parents[id];
+            if (parent == InvalidBone || ++depth > 128)
+                return false;
+            spans[i] += math::Length(origin(pose.model[id]) - origin(pose.model[parent]));
+        }
+    }
+    std::copy(pose.local.begin(), pose.local.end(), scratch.local.begin());
+    std::copy(pose.model.begin(), pose.model.end(), scratch.model.begin());
+    for (unsigned pass = 0; pass < passes; ++pass) {
+        for (size_t j = 0; j < goals.size(); ++j) {
+            auto i = pass % 2 ? goals.size() - 1 - j : j;
+            auto &g = goals[i];
+            if (!g.weight)
+                continue;
+            IkResult step;
+            if (!solve_fabrik_ik(s, scratch, g.root, g.tip, targets[i], limits, step, 16,
+                                 tolerance))
+                return false;
+            final[i].iterations += step.iterations;
+        }
+        bool done = true;
+        for (size_t i = 0; i < goals.size(); ++i) {
+            final[i].error = math::Length(origin(scratch.model[goals[i].tip]) - targets[i]);
+            if (!math::IsFinite(final[i].error))
+                return false;
+            final[i].reached = final[i].error <= tolerance * spans[i];
+            done = done && (!goals[i].weight || final[i].reached);
+        }
+        if (done)
+            break;
+    }
+    std::copy_n(final, goals.size(), results.data());
+    std::copy(scratch.local.begin(), scratch.local.end(), pose.local.begin());
+    std::copy(scratch.model.begin(), scratch.model.end(), pose.model.begin());
     return true;
 }
 } // namespace shinkou::animation

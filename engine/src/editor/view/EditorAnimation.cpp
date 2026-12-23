@@ -1,5 +1,6 @@
 #include "EditorFormat.h"
 #include "EditorView.h"
+#include "shinkou/animation/AnimationAsset.h"
 #include <cmath>
 #include <cstring>
 
@@ -160,6 +161,20 @@ void EditorView::animation_window(Box bounds) {
     if (!rigView)
         rigView = std::make_unique<RigWorkspace>();
     auto &r = *rigView;
+    // Complete publication even if the user has already switched away from the take.
+    if (r.saving.valid() &&
+        r.saving.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        try {
+            auto result = r.saving.get();
+            if (!result.saved.empty()) {
+                ++e.fileScanGeneration_;
+                e.assetsDirty_ = true;
+            }
+            r.message = result.error.empty() ? tr("Saved") + "  " + result.saved : result.error;
+        } catch (...) {
+            r.message = label("Motion export failed", "动作导出失败");
+        }
+    }
     auto *stage = e.scenePreview_ && e.scenePreview_->active() ? e.scenePreview_.get() : nullptr;
     const auto &model = e.modelPreviewScene_.snapshot();
     timeline = {};
@@ -218,6 +233,14 @@ void EditorView::animation_window(Box bounds) {
             r.actor = -1;
             edit = {};
             r.reset(r.model);
+            if (auto p = model->avatarProfile) {
+                r.kind = p->kind;
+                r.manual = p->overrides;
+                r.avatar.reference = p->reference;
+                for (auto &limit : p->limits)
+                    r.limits.emplace(limit.bone, limit);
+                r.map();
+            }
             auto asset = std::filesystem::u8path(e.assetBrowser_.selection).lexically_normal();
             r.asset = asset.filename().u8string();
             auto relative = asset.lexically_relative("assets");
@@ -225,6 +248,10 @@ void EditorView::animation_window(Box bounds) {
                 relative = asset.filename();
             r.path = "assets/Animations/" + relative.generic_u8string() + "-" +
                      std::to_string(std::max(0, index));
+            if (model->sourceFormat == "sanm") {
+                asset.replace_extension();
+                r.path = asset.generic_u8string();
+            }
             if (model->skeletonOnly)
                 r.view = 1;
             scroll["rig.rows"].offset = 0;
@@ -287,11 +314,15 @@ void EditorView::rig_window(Box b) {
     button(
         {w - 267, 7, 76, row}, "rig.redo", tr("Redo"), [this](World &) { rig_history(true); },
         false, !r.redo.empty());
-    button({w - 187, 7, 83, row}, "rig.load", label("Load", "读取副本"),
-           [this](World &) { rig_file(false); });
     button(
-        {w - 100, 7, 90, row}, "rig.save", label("Save copy", "保存副本"),
-        [this](World &) { rig_file(true); }, true);
+        {w - 187, 7, 83, row}, "rig.load", label("Load", "读取副本"),
+        [this](World &) { rig_file(false); }, false, !r.saving.valid());
+    button(
+        {w - 100, 7, 90, row}, "rig.save",
+        (r.actor < 0 && r.path + ".sanm" == e.assetBrowser_.selection)
+            ? tr("Save")
+            : label("Save copy", "保存副本"),
+        [this](World &) { rig_file(true); }, true, !r.saving.valid());
     const float inspector = std::clamp(w * .345f, 324.f, 438.f);
     float y = std::min(b.height - 6 * row - 61, std::max(bar + 9 * row + 22, b.height * .54f));
     Box preview{0, bar, w - inspector - 1, y - bar};

@@ -1,4 +1,5 @@
 #include "SkeletonPreview.h"
+#include "shinkou/animation/AnimationAsset.h"
 #include "PreviewRevision.h"
 #include "shinkou/editor/EditorModelPreview.h"
 #include "shinkou/editor/EditorGltfPreview.h"
@@ -246,12 +247,54 @@ EditorModelPreviewResult load_editor_model_preview(const FileSystemService &file
                                                    std::uint64_t sourceStamp,
                                                    const std::atomic_bool *cancel) {
     const std::string path(relativePath);
-    auto extension = std::filesystem::path(path).extension().string();
+    auto extension = std::filesystem::u8path(path).extension().u8string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
     if (extension == ".gltf" || extension == ".glb" ||
         gltf_preview_profile(extension).binaryContainer)
         return load_editor_gltf_preview(files, relativePath, generation, sourceStamp, cancel);
+    if (extension == ".sanm" || extension == ".skel") {
+        auto absolute = files.resolve_existing(std::filesystem::u8path(path));
+        std::ifstream input(absolute, std::ios::binary);
+        auto next = std::make_shared<EditorModelPreviewSnapshot>();
+        auto asset = std::make_shared<animation::AnimationAsset>();
+        if (cancelled(cancel) || !input ||
+            (extension == ".skel" ? !animation::read_skeleton(input, asset->skeleton)
+                                  : !animation::read_animation(input, *asset)))
+            return failed(path, generation, sourceStamp,
+                          "Invalid animation asset or legacy clip requiring its original rig");
+        next->animationSkeleton = {asset, &asset->skeleton};
+        next->sourceFormat = extension.substr(1);
+        if (extension == ".sanm") {
+            next->avatarProfile = {asset, &asset->profile};
+            next->humanoidBones = asset->profile.declarations;
+            auto entries = std::make_shared<std::vector<EditorModelAnimationPreview>>(1);
+            auto &entry = entries->front();
+            entry.name = asset->clip.name().empty() ? std::filesystem::u8path(path).stem().u8string()
+                                                    : std::string(asset->clip.name());
+            entry.cpuClip = {asset, &asset->clip};
+            entry.duration = asset->clip.duration();
+            entry.cpuPlayable = true;
+            for (std::size_t i = 0; i < asset->clip.track_count(); ++i) {
+                auto &track = asset->clip.track(i);
+                entry.channelCount += !track.positions.empty() + !track.rotations.empty() +
+                                      !track.scales.empty();
+            }
+            entry.channelCount += asset->clip.curves.size();
+            entry.playableChannelCount = entry.samplerCount = entry.channelCount;
+            next->animations = entries;
+            next->animationCount = 1;
+        }
+        if (cancelled(cancel) || !build_skeleton_preview(*next))
+            return failed(path, generation, sourceStamp, "No previewable skeleton");
+        next->revision = revision(path, sourceStamp, next->vertexCount, next->triangleCount);
+        EditorModelPreviewResult result;
+        result.path = path;
+        result.generation = generation;
+        result.sourceStamp = sourceStamp;
+        result.snapshot = std::move(next);
+        return result;
+    }
     if (extension == ".fbx")
         return load_editor_fbx_preview(files, relativePath, generation, sourceStamp, cancel);
     if (extension != ".obj")
@@ -344,8 +387,18 @@ bool build_skeleton_preview(EditorModelPreviewSnapshot &snapshot) {
         for (auto p : {a, b})
             wire->push_back({(p.x - next->minX) / extent, 1 - (p.y - next->minY) / extent});
     }
-    if (indices->empty())
-        return false;
+    if (indices->empty()) {
+        if (!rig.bone_count())
+            return false;
+        // A root-only take still has a position and orientation to preview.
+        vertices->insert(vertices->end(), {{-.05f, 0, 0}, {.05f, 0, 0}, {0, .1f, 0}});
+        owners->assign(3, 0);
+        indices->insert(indices->end(), {0, 1, 2, 2, 1, 0});
+        wire->insert(wire->end(), {{0, 1}, {.5f, 0}, {.5f, 0}, {1, 1}, {1, 1}, {0, 1}});
+        next->minX -= .05f;
+        next->maxX += .05f;
+        next->maxY += .1f;
+    }
     next->vertexBones = owners;
     next->normals.reset();
     next->textureCoordinates.reset();

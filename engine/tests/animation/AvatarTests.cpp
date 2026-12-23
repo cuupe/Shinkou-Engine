@@ -1,5 +1,6 @@
 #include "shinkou/animation/AnimationStream.h"
 #include "shinkou/animation/FootPlant.h"
+#include "shinkou/animation/Kinematics.h"
 #include "shinkou/animation/RigTake.h"
 #include <cmath>
 #include <iostream>
@@ -106,6 +107,56 @@ void test_transfer() {
     g.names[1] = "tail.02";
     check(Avatar::detect(g).mapped == 1, "ambiguous generic");
 }
+void geometry_and_twist() {
+    for (float units : {.001f, 1.f, 1000.f}) {
+        auto s = humanoid(units);
+        for (size_t i = 0; i < s.names.size(); ++i)
+            s.names[i] = "Bone" + std::to_string(100 + i);
+        auto detected = Avatar::detect(s);
+        check(detected.kind == AvatarKind::Humanoid && detected.ready() &&
+                  detected.bone("hips") == 1 && detected.bone("leftUpperArm") == 4 &&
+                  detected.bone("leftLowerArm") == 6 && detected.bone("rightFoot") == 17 &&
+                  detected.joint(6)->evidence == BoneEvidence::Geometry &&
+                  detected.joint(6)->confidence() == 60,
+              "anonymous hierarchy");
+        s.names.clear();
+        auto declared = Avatar::detect(s, {{"leftUpperLeg", 15}});
+        check(declared.ready() && declared.bone("leftHand") == 14, "explicit side wins");
+        s.bindPose[5].position.x = -.8f * units;
+        s.bindPose[6].position.x = -.4f * units;
+        s.bindPose[7].position.x = -.8f * units;
+        check(!Avatar::detect(s, {}, {}, AvatarKind::Humanoid).ready(), "two elbow candidates");
+    }
+    auto s = humanoid(1);
+    auto a = Avatar::detect(s);
+    AvatarTransfer transfer;
+    AvatarScratch work;
+    work.resize(s, s);
+    Pose p, q;
+    p.reset_to_bind_pose(s);
+    q.resize(s.bone_count());
+    p.local[6].rotation = math::FromAxisAngle({1, 0, 0}, 1);
+    check(update_model_matrices(s, p) && transfer.bind(s, a, s, a) && transfer.apply(p, q, work) &&
+              std::abs(q.local[5].rotation.x - std::sin(.25f)) < 1.e-5f &&
+              std::abs(q.model[7].m[5] - p.model[7].m[5]) < 1.e-5f,
+          "twist distribution");
+    AnimationClip clip(s.bone_count()), out;
+    clip.set_duration(1);
+    clip.track(6).rotations = {{0, {}}, {1, p.local[6].rotation}};
+    check(transfer.bake(clip, out) && out.track(5).rotations.size() > 1, "baked twist");
+    auto target = a;
+    target.limits = {{6, {0, 0, 0}, {.1f, 0, 0}}};
+    check(transfer.bind(s, a, s, target) && transfer.apply(p, q, work) &&
+              std::abs(q.local[6].rotation.x - std::sin(.05f)) < 1.e-5f,
+          "retarget limit");
+    a.reference.resize(s.bone_count());
+    a.reference[6] = p.local[6].rotation;
+    check(transfer.bind(s, a, s, target) && transfer.apply(p, q, work) &&
+              std::abs(q.local[6].rotation.x) < 1.e-5f,
+          "reference calibration");
+    a.reference.pop_back();
+    check(!transfer.bind(s, a, s, target), "invalid calibration");
+}
 void test_plant() {
     using namespace math;
     for (float scale : {.001f, 1.f, 1000.f}) {
@@ -201,6 +252,54 @@ void test_plant() {
               "abort bake");
     }
 }
+void test_fabrik() {
+    using namespace math;
+    for (float scale : {.001f, 1.f, 1000.f}) {
+        auto s = humanoid(scale);
+        Pose p, scratch;
+        p.reset_to_bind_pose(s);
+        scratch.resize(s.bone_count());
+        IkResult r;
+        auto point = [&](BoneIndex id) { return TransformPoint(p.model[id], {}); };
+        auto anchor = point(4);
+        check(solve_fabrik_ik(s, p, 4, 7, anchor + Vec3{-scale, 0, 0}, {}, r, 64) && r.reached,
+              "fold a straight chain");
+        check(Length(point(4) - anchor) < scale * .0001f &&
+                  std::abs(Length(point(7) - point(6)) - scale) < scale * 1.e-4f,
+              "preserve segment");
+        p.reset_to_bind_pose(s);
+        auto far = anchor + Vec3{0, 5 * scale, 0};
+        check(solve_fabrik_ik(s, p, 4, 7, far, {}, r) && !r.reached &&
+                  std::abs(r.error - 3 * scale) < scale * .0001f,
+              "unreachable projection");
+        p.reset_to_bind_pose(s);
+        JointLimit lock{4, {}, {}};
+        check(solve_fabrik_ik(s, p, 4, 7, far, {&lock, 1}, r) &&
+                  std::abs(p.local[4].rotation.w - 1) < 1.e-5f,
+              "fabrik limit");
+        p.reset_to_bind_pose(s);
+        auto left = point(4) + Vec3{-scale, .7f * scale, 0},
+             right = point(11) + Vec3{scale, .7f * scale, 0};
+        IkGoal goals[] = {{4, 7, left, 1}, {11, 14, right, .5f}};
+        auto weighted = Lerp(point(14), right, .5f);
+        IkResult results[2];
+        check(solve_ik_goals(s, p, scratch, {goals, 2}, {}, {results, 2}) && results[0].reached &&
+                  results[1].reached && Length(point(7) - left) < scale * .0003f &&
+                  Length(point(14) - weighted) < scale * .0003f,
+              "multi goal");
+        auto before = point(7);
+        goals[1].target.y = NAN;
+        check(!solve_ik_goals(s, p, scratch, {goals, 2}, {}, {results, 2}) &&
+                  Length(point(7) - before) == 0,
+              "atomic reject");
+        check(!solve_fabrik_ik(s, p, 4, 10, left, {}, r) &&
+                  !solve_fabrik_ik(s, p, 4, 7, {0, NAN, 0}, {}, r),
+              "invalid chain");
+        s.bindPose[5].position = {};
+        p.reset_to_bind_pose(s);
+        check(!solve_fabrik_ik(s, p, 4, 7, left, {}, r), "collapsed link");
+    }
+}
 void test_ik() {
     auto s = humanoid(1);
     Pose p;
@@ -257,8 +356,10 @@ void test_keys() {
 int main() {
     try {
         test_transfer();
+        geometry_and_twist();
         test_keys();
         test_ik();
+        test_fabrik();
         test_plant();
     } catch (const std::exception &e) {
         std::cerr << e.what() << std::endl;

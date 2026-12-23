@@ -1,5 +1,6 @@
 #include "EditorFormat.h"
 #include "EditorView.h"
+#include "shinkou/animation/Kinematics.h"
 #include <cmath>
 #include <cstdlib>
 
@@ -49,7 +50,10 @@ void EditorView::rig_solve() {
     }
     bool analytic = !limits.size() && r.depth == 2 &&
                     solve_two_bone_ik(s, pose, root, s.parents[tip], tip, r.goal, r.pole);
-    if (!analytic && !solve_chain_ik(s, pose, root, tip, r.goal, limits, result, iterations)) {
+    const bool fabrik = !analytic && r.depth > 2 && t.chains.empty() &&
+                        solve_fabrik_ik(s, pose, root, tip, r.goal, limits, result, iterations);
+    if (!analytic && !fabrik &&
+        !solve_chain_ik(s, pose, root, tip, r.goal, limits, result, iterations)) {
         r.message = label("Degenerate IK chain", "IK 链退化或变换不可逆");
         return;
     }
@@ -63,17 +67,25 @@ void EditorView::rig_solve() {
     }
     const auto error = math::Length(r.goal - point(pose, tip));
     if (rig_apply(next))
-        r.message =
-            (analytic ? label("Two-bone IK", "双骨 IK")
-                      : label("CCD iterations ", "CCD 迭代 ") + std::to_string(result.iterations)) +
-            label("    Residual  ", "    末端误差  ") + detail::number(error) +
-            label("    Rotation keys written", "    已写入旋转键");
+        r.message = (analytic ? label("Two-bone IK", "双骨 IK")
+                              : (fabrik ? label("FABRIK iterations ", "FABRIK 迭代 ")
+                                        : label("CCD iterations ", "CCD 迭代 ")) +
+                                    std::to_string(result.iterations)) +
+                    label("    Residual  ", "    末端误差  ") + detail::number(error) +
+                    label("    Rotation keys written", "    已写入旋转键");
 }
 void EditorView::rig_inspector(Box b) {
     auto &r = *rigView;
     auto &t = *r.active;
     if (r.work.valid() && r.work.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        auto result = r.work.get();
+        RigWorkspace::Result result;
+        try {
+            result = r.work.get();
+        } catch (...) {
+            r.startClip.reset();
+            r.message = label("Motion transfer failed", "动作重定向失败");
+            return;
+        }
         if (r.destination.lock() == r.active && r.startClip == t.clip) {
             if (result.clip && rig_apply(result.clip)) {
                 rangeStart = 0;
@@ -446,6 +458,23 @@ void EditorView::rig_inspector(Box b) {
             [this](World &) { rigView->plantFeet = !rigView->plantFeet; }, human && r.plantFeet,
             human);
         y += row + 2;
+        if (human) {
+            button(
+                {x, y, w * .66f, row}, "avatar.reference",
+                label("Use current pose as reference", "将当前姿态设为参考姿态"),
+                [this](World &) {
+                    auto &reference = rigView->avatar.reference;
+                    reference.clear();
+                    for (auto &t : rig_pose().local)
+                        reference.push_back(math::Normalize(t.rotation));
+                },
+                !r.avatar.reference.empty());
+            button(
+                {x + w * .68f, y, w * .32f, row}, "avatar.bind",
+                label("Use bind pose", "使用绑定姿态"),
+                [this](World &) { rigView->avatar.reference.clear(); }, r.avatar.reference.empty());
+            y += row + 2;
+        }
         field(
             {x, y, w, row}, "avatar.search", r.slotFilter,
             [this](std::string text) {
@@ -487,10 +516,11 @@ void EditorView::rig_inspector(Box b) {
                         scroll["rig.rows"].offset = 0;
                         auto *j = r.avatar.joint(id);
                         if (j) {
-                            const char *explain[] = {"Missing",   "Metadata", "Alias", "Hierarchy",
-                                                     "Ambiguous", "Invalid",  "Manual"};
+                            const char *explain[] = {"Missing",   "Metadata", "Alias",  "Hierarchy",
+                                                     "Ambiguous", "Invalid",  "Manual", "Geometry"};
                             r.message = j->slot + "   →   " + r.name(id) + "    /    " +
-                                        explain[int(j->evidence)];
+                                        explain[int(j->evidence)] + "  " +
+                                        std::to_string(j->confidence()) + "/100";
                         }
                     },
                     id == selected, valid);
@@ -514,6 +544,7 @@ void EditorView::rig_inspector(Box b) {
                                return;
                            }
                            r.manual = std::move(edits);
+                           candidate.reference = std::move(r.avatar.reference);
                            r.avatar = std::move(candidate);
                            r.rebuild = true;
                            r.message = slot + "   →   " + r.name(r.selected);

@@ -1,7 +1,8 @@
-#include "shinkou/mmd/Pmx.h"
-#include "shinkou/mmd/Motion.h"
-#include "shinkou/animation/RigTake.h"
+#include "shinkou/animation/AnimationAsset.h"
 #include "shinkou/animation/FootPlant.h"
+#include "shinkou/animation/RigTake.h"
+#include "shinkou/mmd/Motion.h"
+#include "shinkou/mmd/Pmx.h"
 #include "shinkou/render/PbrRenderPipeline.h"
 #include <chrono>
 #include <fstream>
@@ -96,7 +97,7 @@ bool seated_drape(const fs::path &vmd) {
 }
 }
 // Optional local, headless comparison with a real character and its motion.
-int verify_native(const fs::path &pmx, const fs::path &vmd) {
+int verify_native(const fs::path &pmx, const fs::path &vmd, const fs::path &output) {
     using namespace shinkou;
     std::function<const animation::Pose *(float)> sample;
     std::shared_ptr<animation::RigTake> take;
@@ -154,13 +155,44 @@ int verify_native(const fs::path &pmx, const fs::path &vmd) {
     };
     if (!transfer.bake(interval, baked, 60, correct, sample) || !baked.valid_for(s))
         return 29;
+    if (!output.empty()) {
+        animation::AvatarProfile settings;
+        settings.declarations = take->hints;
+        std::ofstream file(output, std::ios::binary);
+        animation::AnimationSource source{
+            take->skeleton, std::make_shared<animation::AnimationClip>(interval), settings, sample};
+        animation::AnimationAsset asset;
+        if (!source.import(asset) ||
+            !animation::write_animation(file, asset.skeleton, asset.clip, asset.profile, .25f))
+            return 30;
+        animation::Animator player(s);
+        if (!player.set_clip(&asset.clip))
+            return 31;
+        for (int k = 0; k <= 48; ++k) {
+            float t = k / 60.f;
+            player.seek(t);
+            auto *reference = sample(t);
+            if (!reference)
+                return 32;
+            for (size_t j = 0; j < s.bone_count(); ++j)
+                for (int i = 0; i < 16; ++i)
+                    if (!(std::abs(reference->model[j].m[i] - player.pose().model[j].m[i]) <
+                          .002f)) {
+                        std::cerr << "capture mismatch at sample " << k << ", joint " << j
+                                  << ", matrix " << i << ": " << reference->model[j].m[i] << " vs "
+                                  << player.pose().model[j].m[i] << std::endl;
+                        return 33;
+                    }
+        }
+    }
     std::cout << "Live vs captured " << pose->model.size()
               << " joints, 49 samples, max matrix error " << largest << std::endl;
     return largest < 1e-4f ? 0 : 26;
 }
 int main(int argc, char **argv) {
-    if (argc == 3)
-        return verify_native(fs::u8path(argv[1]), fs::u8path(argv[2]));
+    if (argc == 3 || argc == 4)
+        return verify_native(fs::u8path(argv[1]), fs::u8path(argv[2]),
+                             argc == 4 ? fs::u8path(argv[3]) : fs::path{});
     Scratch tmp;
     auto pmx=tmp.root/"test.pmx", vmd=tmp.root/"test.vmd";
     fixture(pmx,0);

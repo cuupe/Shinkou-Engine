@@ -5,9 +5,11 @@
 #include "shinkou/animation/FootPlant.h"
 #include "shinkou/animation/Skinning.h"
 
+#include "shinkou/animation/AnimationOptimization.h"
+#include "shinkou/animation/Kinematics.h"
 #include <chrono>
-#include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string_view>
@@ -54,6 +56,15 @@ int main(int argc, char **argv) {
     std::cout << "frames=" << frames << " actors=" << actors << " bones=" << bones
               << " vertices=" << vertices << " removed_keys=" << walk.compact_constant_keys() << '\n';
     std::cout << "workload, items_per_second, checksum\n";
+    AnimationClip reduced;
+    KeyReduction report;
+    if (!reduce_keys(rig, walk, {.0001f, .001f, .0001f, 0}, reduced, report))
+        return 4;
+    std::stringstream packed;
+    if (!bake_animation(packed, rig, reduced, .25f))
+        return 5;
+    std::cout << "reduced_bytes=" << packed.tellp() << " removed_keys=" << report.removed
+              << " max_radians=" << report.rotationError << '\n';
     Skeleton person;
     person.parents = {InvalidBone, 0, 1, 1, 3, 4, 1, 6, 7, 0, 9, 10, 0, 12, 13};
     person.names = {"hips",          "spine",         "head",          "leftUpperArm",
@@ -89,6 +100,18 @@ int main(int argc, char **argv) {
                 !transfer.apply(sourcePose, avatarPose, scratch))
                 std::abort();
             sum += avatarPose.model[11].m[12];
+        }
+        return sum;
+    });
+    measure("fabrik_chain", frames, actors, [&](int frame) {
+        double sum = 0;
+        for (std::size_t j = 0; j < actors; ++j) {
+            IkResult result;
+            avatarPose.reset_to_bind_pose(person);
+            if (!solve_fabrik_ik(person, avatarPose, 1, 5,
+                                 {-.6f, .8f, .1f * std::sin((frame + j) * .05f)}, {}, result))
+                std::abort();
+            sum += avatarPose.model[5].m[12] + result.error;
         }
         return sum;
     });

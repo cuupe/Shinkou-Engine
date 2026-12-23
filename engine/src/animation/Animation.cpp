@@ -1,4 +1,5 @@
 #include "AnimationInternal.h"
+#include "PoseMatrix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -170,18 +171,8 @@ math::Transform sample_bone(const Skeleton &skeleton, const AnimationClip &clip,
 // remains a matrix operation so rotated children of non-uniformly scaled parents retain shear.
 void build_models(const Skeleton &skeleton, Pose &pose) noexcept {
     for (std::size_t i = 0; i < pose.local.size(); ++i) {
-        const auto &t = pose.local[i];
-        auto matrix = math::Rotation(t.rotation);
-        for (int row = 0; row != 3; ++row) {
-            matrix.m[row] *= t.scale.x;
-            matrix.m[4 + row] *= t.scale.y;
-            matrix.m[8 + row] *= t.scale.z;
-        }
-        matrix.m[12] = t.position.x;
-        matrix.m[13] = t.position.y;
-        matrix.m[14] = t.position.z;
         const auto parent = skeleton.parents[i];
-        pose.model[i] = parent < i ? pose.model[parent] * matrix : matrix;
+        pose.model[i] = pose_matrix(pose.local[i], parent < i ? &pose.model[parent] : nullptr);
     }
 }
 
@@ -332,8 +323,19 @@ bool Animator::evaluate_tracks(const AnimationClip *page, const AnimationClip *o
         }
         if (i == root_ && removeRoot_) {
             const auto rest = bind(*skeleton_, i);
-            t.position = rest.position;
-            t.rotation = rest.rotation;
+            if (rootChannels_.x)
+                t.position.x = rest.position.x;
+            if (rootChannels_.y)
+                t.position.y = rest.position.y;
+            if (rootChannels_.z)
+                t.position.z = rest.position.z;
+            if (rootChannels_.rotation == RootRotation::Full)
+                t.rotation = rest.rotation;
+            else if (rootChannels_.rotation == RootRotation::Yaw) {
+                const auto yaw = detail::yaw_component(t.rotation *
+                    math::Conjugate(math::Normalize(rest.rotation)));
+                t.rotation = math::Normalize(math::Conjugate(yaw) * t.rotation);
+            }
         }
         pose_.local[i] = t;
     }

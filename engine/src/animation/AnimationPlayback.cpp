@@ -55,14 +55,22 @@ RootMotion inverse(RootMotion v) noexcept {
 }
 
 RootMotion root_delta(const Skeleton &skeleton, const AnimationClip &clip, BoneIndex root,
-                      double from, double to, double loops) noexcept {
+                      double from, double to, double loops, RootMotionChannels channels) noexcept {
     if ((from == to && loops == 0) || root >= clip.track_count() || root >= skeleton.bone_count() ||
         (!skeleton.bindPose.empty() && root >= skeleton.bindPose.size()))
         return {};
     const auto sample = [&](double time) {
         SampleCursor cursor;
         const auto t = detail::sample_bone(skeleton, clip, root, static_cast<float>(time), cursor);
-        return RootMotion{t.position, math::Normalize(t.rotation)};
+        const auto bind = skeleton.bindPose.empty() ? math::Transform{} : skeleton.bindPose[root];
+        auto q = math::Normalize(t.rotation);
+        if (channels.rotation == RootRotation::Yaw)
+            q = detail::yaw_component(q * math::Conjugate(math::Normalize(bind.rotation)));
+        else if (channels.rotation == RootRotation::None)
+            q = {};
+        return RootMotion{{channels.x ? t.position.x : 0.f, channels.y ? t.position.y : 0.f,
+                           channels.z ? t.position.z : 0.f},
+                          q};
     };
     RootMotion result = inverse(sample(from));
     if (loops != 0) {
@@ -161,9 +169,17 @@ void Animator::cross_fade_validated(const AnimationClip &clip, float seconds, fl
 }
 
 bool Animator::set_root_motion(BoneIndex root, bool removeFromPose) noexcept {
+    return set_root_motion(root, RootMotionChannels{}, removeFromPose);
+}
+
+bool Animator::set_root_motion(BoneIndex root, RootMotionChannels channels,
+                               bool removeFromPose) noexcept {
+    if (channels.rotation > RootRotation::None)
+        return false;
     if (root != InvalidBone && (!skeleton_ || root >= skeleton_->bone_count() ||
                                 skeleton_->parents[root] != InvalidBone))
         return false;
+    rootChannels_ = channels;
     root_ = root;
     removeRoot_ = removeFromPose;
     motion_ = {};
@@ -258,7 +274,7 @@ void Animator::advance(float deltaSeconds) noexcept {
     collect_events(from, forward_, delta);
     const auto loops = step(time_, forward_, mode_, duration, delta);
     if (root_ != InvalidBone && !transitioning())
-        motion_ = root_delta(*skeleton_, *clip_, root_, from, time_, loops);
+        motion_ = root_delta(*skeleton_, *clip_, root_, from, time_, loops, rootChannels_);
     dirty_ = dirty_ || from != time_;
     if (transitioning()) {
         const double elapsed = std::abs(static_cast<double>(deltaSeconds));
@@ -269,7 +285,8 @@ void Animator::advance(float deltaSeconds) noexcept {
             outgoing_->duration(), signedActive * outgoingSpeed_) : 0;
         if (root_ != InvalidBone) {
             const auto previous = outgoing_ ? root_delta(*skeleton_, *outgoing_, root_, before,
-                                                          outgoingTime_, wraps) : RootMotion{};
+                                                         outgoingTime_, wraps, rootChannels_)
+                                            : RootMotion{};
             // Split exactly at fade completion. The outgoing clip has no influence
             // on the tail, which must be composed in the blended root's frame.
             double boundary = time_, activeLoops = loops;
@@ -278,13 +295,14 @@ void Animator::advance(float deltaSeconds) noexcept {
                 bool direction = wasForward;
                 activeLoops = step(boundary, direction, mode_, duration, signedActive * speed_);
             }
-            const auto incoming = root_delta(*skeleton_, *clip_, root_, from, boundary, activeLoops);
+            const auto incoming =
+                root_delta(*skeleton_, *clip_, root_, from, boundary, activeLoops, rootChannels_);
             const auto weight = static_cast<float>((fadeElapsed_ + active * 0.5) / fadeDuration_);
             motion_ = {math::Lerp(previous.translation, incoming.translation, weight),
                        math::Slerp(previous.rotation, incoming.rotation, weight)};
             if (active < elapsed)
                 motion_ = compose(motion_, root_delta(*skeleton_, *clip_, root_, boundary, time_,
-                                                      loops - activeLoops));
+                                                      loops - activeLoops, rootChannels_));
         }
         fadeElapsed_ += elapsed;
         if (fadeElapsed_ >= fadeDuration_)

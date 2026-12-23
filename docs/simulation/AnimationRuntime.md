@@ -6,6 +6,34 @@
 
 本轮保留了 `Animation.h` 中的 `Skeleton`、`Pose`、`AnimationClip`、`Animator`、`blend`、`build_skin_matrices` 和 `AnimationSystem` 等源代码入口。新增数据改变了部分 C++ 类型的布局，应用、插件与引擎发布时需用同一版本头文件重编。不要持久化对象的原始内存。新增运行时源码需在 `engine/src/Sources.cmake` 登记。纯动画代码只依赖标准库与引擎数学头文件。接入 World 使用 `AnimationEcs.h`，异步页缓存使用 `AnimationPageCache.h` 与引擎任务系统。
 
+### 自包含动画资产
+
+[AnimationAsset.h](../../engine/include/shinkou/animation/AnimationAsset.h) 提供三类原生资源。骨架、Avatar 和动作可分别读写，也可合并发布。
+
+| 内容 | 读写接口 | 所需输入 |
+| --- | --- | --- |
+| 骨架 `.skel` | `write_skeleton`、`read_skeleton` | 保存层级、名称、绑定姿态、逆绑定矩阵 |
+| Avatar 二进制档案 | `write_avatar`、`read_avatar` | 绑定同一骨架签名，包含类型、格式声明、手工覆盖、参考旋转和限位 |
+| 动作 `.sanm` v2 | `write_animation`、`read_animation` | 内嵌骨架与档案，按时间分页，保留事件和浮点曲线 |
+| 动作 `.sanm` v1 | `bake_animation`、`AnimationStream::open(input, rig)` | 宿主另外提供原骨架 |
+
+格式适配器向 `AnimationSource` 提供共享只读骨架、片段和档案。纯轨道导入保留键与切线。需要原生求解时，提供独立的 `sample` 回调，在扩展仍可用时调用 `import`。导入成功后的 `AnimationAsset` 仅含原生数据，源对象和扩展可以释放。采样默认 60 Hz，时刻为整数采样序号除以采样率，末尾保留精确片长。支持 1 至 240 Hz、最多 3600 秒、3200 万次关节采样、192 MiB 的变换键预算。格式特有的网格变形需另行处理。
+
+```cpp
+using namespace shinkou::animation;
+auto resource = AnimationResource::load(input);
+Animator actor;
+if (!actor.bind_resource(resource))
+    return false;
+actor.set_root_motion(0, {true, false, true, RootRotation::Yaw});
+actor.update(1.f / 60);
+const auto &pose = actor.pose();
+```
+
+`AnimationResource::publish` 接收已经导入的资产。资源发布后可由多个 `Animator` 或 `AnimationEcsSystem::bind_resource` 持有。每个实例独立维护游标、姿态和事件。调用 `release()` 解除绑定并保留姿态与游标容量，重新绑定从零时刻开始。ECS 移除角色后由系统回收实例。已有的裸指针接口仍要求调用方保证对象生命周期。
+
+只需流式播放时用 `AnimationStream::open(input)` 或 `AnimationPageCache::open(std::move(input))` 读取 v2，保持流或缓存存活。编辑时 `read_take` 按页重组，通过左闭右开区间去重，最后一页包含片尾。编辑器对整段读取设置 256 MiB 预算。无法识别的版本、不匹配的签名与损坏的数据会使读取失败，原目标对象保持不变。
+
 ### 数据准备
 
 1. 构建父节点在前的 `Skeleton`，根的父索引用 `InvalidBone`。允许多根。上限 65,535 根，可用索引为 0 到 65,534。提供等长的逆绑定矩阵，纯节点动画可填单位矩阵。省略整组绑定姿态时使用单位 TRS。
@@ -42,16 +70,20 @@ const auto &pose = animation.pose();
 - 事件按时间升序保存，同一时间可以有多个事件。排除离开点并包含到达点，正向回绕时另进入零点，反向越过零点时进入片尾。往返转向只触发一次。每步最多保留前 32 条，检查 `events_overflowed()`。事件视图到下一次推进或重绑定前有效。逻辑要逐步读取，尤其是多次固定步长推进时。
 - 根运动仅对无父骨骼生效，默认将姿态中的根平移和旋转恢复为绑定值。输出是上一步根坐标系内的刚体增量，不含缩放。跨圈按刚体变换乘幂合成。超大位移溢出 float 时返回单位增量。应用位移时先乘角色缩放，再按角色当前朝向旋转，旋转增量右乘。自行消费时关闭 ECS 自动写回，避免移动两次。
 
+- `RootMotionChannels` 在提取前选择根的平移轴。旋转可选 `Full`、`Yaw`、`None`。偏航相对于绑定旋转绕 Y 轴提取。使用水平位移与偏航时，垂直位移和倾斜保留在姿态中。脚部目标、地面查询和角色移动策略由上层提供。
+
 ### Avatar 与动作复用
 
 [Avatar.h](../../engine/include/shinkou/animation/Avatar.h) 提供可复用的人形与通用骨架映射。编辑流程见[动画窗口](../editor/AnimationWorkspace.md)。
 
 - `Avatar::detect` 优先使用手工覆盖、文件中声明的人形表，随后匹配标准名、别名和父子链。55 个槽位中 15 个必需。支持带命名空间的 FBX、Mixamo、Biped、常见日文骨名。[可选 VRM 读取器](../Architecture.md#可选动作格式)处理 VRM 0.x 与 1.0 的拇指差异和 VRMA 的 `VRMC_vrm_animation`。两个已知标志关节之间仅缺一节时可补全前臂、小腿或脊柱。无法消歧时保留未映射状态。检查 `AvatarJoint::evidence` 与 `missingRequired`。
-- `AvatarTransfer::bind` 借用两套不可变骨架，必须保证它们在转换期间有效。通过头、髋和左右大腿建立身体坐标系，按双腿长度比缩放髋位移。旋转使用模型空间的绑定姿势差，处理镜像父级、额外扭转骨和四肢 A/T 姿势差。未映射关节保留局部绑定变换。通用模式用唯一规范名和手工配对构建 `RetargetMap`。不假定非人形角色有髋和四肢。
+- 缺少至少八个必需槽位时，形体推断会寻找唯一的髋部三分支、上身三分支和成对的四肢。使用引擎 +X 向右的约定，显式的大腿左右标记优先。匿名骨架的朝向、额外分支和扭转骨可能导致无法自动识别。重复候选会保留为缺失。置信度 100、90、75、60 分别对应手动或声明、名称、层级、形体，只用于表示依据的优先级。
+- 人形档案的 `reference` 可提供按骨架顺序排列的单位局部四元数。重定向使用校准姿态建立方向与尺度。目标四肢的共线辅助骨分摊轴向扭转，镜像链跳过该分摊。目标 `limits` 在绑定姿态的局部 XYZ 角度空间内约束结果。
+- `AvatarTransfer::bind` 借用两套不可变骨架，必须保证它们在转换期间有效。通过头、髋和左右大腿建立身体坐标系，按双腿长度比缩放髋位移。旋转使用模型空间的绑定姿势差，处理镜像父级、额外扭转骨和四肢 A/T 姿势差。未参与扭转和限位的未映射关节保留局部参考姿态。通用模式用唯一规范名和手工配对构建 `RetargetMap`。不假定非人形角色有髋和四肢。
 - 实时使用时每个播放器独立调用一次 `scratch.resize(sourceRig, targetRig)` 和 `output.resize(targetRig.bone_count())`。源姿态需有最新的模型矩阵。每次 `transfer.apply(sourcePose, output, scratch)` 复用缓冲，输入输出必须分离。两套骨架的层级遍历成本随骨骼数线性增长。
 - `transfer.bake(clip, output)` 默认按 60 Hz 重新采样并保留末端点，复制事件和浮点曲线。最高 240 Hz、片长 3600 秒、最多 300 万个关节采样点。重采样不能保证保留原曲线在任意时刻的精确形状。带回调的重载允许使用原生求解后的源姿态，并在记录目标键前校正接触。
 - `solve_chain_ik` 在模型空间中使用 CCD，支持相对绑定姿势的 XYZ 弧度限位，链长与迭代各限制在 128 以内。返回值表示输入是否可求解，`IkResult::reached` 和 `error` 表示是否到达以及剩余距离。常规双骨链可用 `solve_two_bone_ik`。
-- `AnimationClip::sample_local` 只查询指定关节。`edit_key` 保持关键帧时间顺序及三次样条的键与切线配对。`AnimationStream::read_take` 恢复由编辑器保存的单页 SANM，分页运行时文件仍用原来的读页接口。
+- `AnimationClip::sample_local` 只查询指定关节。`edit_key` 保持关键帧时间顺序及三次样条的键与切线配对。`AnimationStream::read_take` 可恢复单页与多页 SANM 的原始键和导数。
 
 ### 脚部接触与姿态采样
 
@@ -68,7 +100,8 @@ const auto &pose = animation.pose();
 
 - `AnimationBlendSpace.h` 的一维点按横坐标排序，二维点使用显式三角形，顺逆时针均可。域外投影到最近边，重叠时采用首个覆盖三角形。令每个实例持有 `BlendSpaceCursors cursors(rig.bone_count())` 和预分配 Pose，调用 `space.sample({speed, direction}, phase, pose, cursors)`。使用共同的 0 到 1 相位，至多混合三个片段，旋转以最大权重样本为半球基准。循环相位、事件和根运动由控制播放的宿主管理。
 - `subtree_mask` 生成骨骼子树遮罩。`blend_layers` 按数组顺序处理覆盖层和叠加层，最后只传播一次层级。叠加层用局部位置和缩放差，以及相对参考姿态的局部旋转，默认参考绑定姿态。输出可与基础姿态相同。遮罩和权重限制在 0 到 1。
-- `AnimationRig.h` 的 `RetargetMap` 按唯一名称或显式目标到源索引表绑定。按父级绑定坐标系转移位移与旋转差，保留目标绑定缩放。支持平移比例和未映射骨骼，源和输出须分离。需要人体语义时使用下文的 Avatar 接口。
+- [Kinematics.h](../../engine/include/shinkou/animation/Kinematics.h) 支持最长 128 节的 FABRIK 链。使用当前模型空间矩阵，目标超出可达范围时查看 `IkResult::reached` 和误差。零长度链节、非法层级或不可逆父变换返回失败。`solve_ik_goals` 最多接收 32 个目标与 16 次正反向交替迭代，使用独立预分配的临时姿态。权重在输入末端与目标间插值一次。共享关节的目标可能互相冲突，返回的是同一最终姿态下各末端对加权目标的残差。
+- `AnimationRig.h` 的 `RetargetMap` 按唯一名称或显式目标到源索引表绑定。按父级绑定坐标系转移位移与旋转差，保留目标绑定缩放。支持平移比例和未映射骨骼，源和输出须分离。需要人体语义时使用上文的 Avatar 接口。
 - `solve_two_bone_ik` 使用模型空间目标和弯曲提示点，要求直属三关节链、链根均匀非零缩放、上级线性变换可逆。超出范围时限制在可达距离。位置长度使用尺度相关判定，方向近平行时选取稳定的垂直方向。`aim_at` 调整局部轴朝向。两者应使用最新模型矩阵并在蒙皮之前调用。
 
 
@@ -94,6 +127,10 @@ system.bind_bone(id, handIndex, socket, shinkou::animation::BoneSpace::Model);
 - 系统构造参数依次为是否在末尾统一刷新 World 变换、并行粒度。默认 false 和 32，粒度 0 串行。World 默认先刷新变换再执行 ECS 系统，同帧要用挂点世界矩阵时传 true 或在宿主统一 `refresh_transforms()`。任务系统只做每个角色独立的动画计算。对象访问、写回和变换刷新留在主线程。
 - 既可以绑定 Animator，也可以绑定 AnimationController。`find` 和 `find_controller` 分别修改这两类驱动，`read` 统一读取姿态、事件和增量。返回值只借用到下一次绑定、解绑、预留或 World 更新。实体代际和槽位一起校验。只原地修改 AnimationPlayback 的公开控制字段。组件移除、实体销毁后，系统在后续更新回收槽位。禁用或层级不活跃时保留触发器并清除上帧瞬时输出。
 - Local 目标应复制源骨骼的父空间。Model 目标应直接挂在角色下，无法分解为 TRS 的矩阵跳过写回。每个变换只安排一个写入者。没有对应 GameObject 的纯 ECS 实体由宿主读取根运动。无需为每根骨头创建 GameObject，也无需改动 ECS 存储或世界更新次序。
+
+### 离线压缩
+
+[AnimationOptimization.h](../../engine/include/shinkou/animation/AnimationOptimization.h) 的 `reduce_keys` 可独立设置位置、旋转弧度、缩放及标量曲线误差，零表示保留。默认保留根轨道，始终保留阶梯、三次样条和事件。以最多 256 个间隔为一块，在原始键时刻验证局部误差，报告移除键数和各通道最大误差。多关节链可能放大末端偏差，关键接触动作还需检查模型空间残差。编辑器保存不会自动调用有损压缩。
 
 ### 分段播放
 
@@ -136,15 +173,19 @@ if (!animations.bind_stream(owner, cache))
 
 ## 验证记录和复现
 
-Windows x64、MinGW GCC 15.2、C++17、Debug 增量构建。动画、渲染、资产预览共 32 项 CTest 串行通过，无跳过。增加 ECS 分段播放后又单独复测了动画目标。原生管线的对照条件见[联合验收](SkinningIntegration.md#验收记录)。
+Windows x64、MinGW GCC 15.2、C++17、Debug 增量构建。核心构建关闭 VRM 与 MMD，运行 59 项无窗口测试。另一配置同时启用 VRM 和 MMD，关闭 ImGui，运行两项扩展测试。下表的图形后端结果来自此前的验收。原生管线的对照条件见[联合验收](SkinningIntegration.md#验收记录)。
 
 | 检查入口 | 主要覆盖 | 结果 |
 | --- | --- | --- |
+| AnimationAssetTests.cpp | 自包含与旧版分页、损坏输入、无窗口预览、资源释放、128 个并行实例、压缩误差、矩阵对照 | 通过 |
 | AnimationTests.cpp | 插值、事件、根运动、过渡、IK、重定向、蒙皮、文件读页、损坏页、异步取消、ECS 缺页保持与中断淡入 | 通过 |
 | EditorModelPreviewSceneTests.cpp | 播放、暂停、跳转、相机、快照 | 通过 |
 | EditorGltfPreviewTests.cpp | glTF/GLB 共享网格多节点、插值、权重和形变、无效数据与取消 | 通过 |
 | EditorModelPreviewTests.cpp | OBJ 回归、FBX 刚性动画和双关节权重、预算回退 | 通过 |
-| EditorModelPreviewRendererTests.cpp | DX11、DX12、Vulkan 隐藏窗口预览、动画更新和读回 | 通过 |
+| AvatarTests.cpp | 编号骨架推断、参考旋转、扭转分配、限位、长链与多目标 IK | 通过 |
+| EditorModelPreviewRendererTests.cpp | DX11、DX12、Vulkan 隐藏窗口预览、动画更新和读回 | 此前通过，本轮未运行 |
+
+扩展构建的 `shinkou_mmd_cloth_tests <model.pmx> <motion.vmd> <output.sanm>` 可导出 0.8 秒的求解片段，按 60 Hz 对比首尾在内的 49 个姿态。`shinkou_vrm_tests <project> --export <motion.fbx> <a.vrm> <b.vrm> <c.vrm>` 将重定向结果写到测试项目根目录。用单独的测试目录保存输出。关闭扩展的 `shinkou_animation_asset_tests` 可接收多个原生文件路径，检查重新打开、编辑、烘焙、双向传递和矩阵有限性。三套 MMD 与三套 VRM 组合得到 30 对有方向的传递，每对抽查 25 个时刻。这项检查不评估视觉自然度。
 
 ### 独立 CPU 基准
 
@@ -156,17 +197,24 @@ cmake --build out/animation-bench --parallel 1
 & ./out/animation-bench/shinkou_animation_benchmarks.exe
 ```
 
+另建目录并给 CMake 传入 `-DSHINKOU_ANIMATION_SCALAR=ON` 可禁用姿态矩阵的显式 SSE2 路径。两组使用相同输入和校验值。线性通道的旋转误差设为 0.001 弧度时，基准动作额外移除 1,213 个键，四页文件从 145,212 字节降至 122,092 字节，原始键处最大角误差 0.00099946 弧度。
+
 本次独立 Release 基准采用单线程、64 个角色，每个 96 根骨骼。片长 1 秒，每通道 61 个原始键，折叠 11,460 个重复键。分段文件 145,212 字节，共 4 页。蒙皮段独立使用 8,192 个顶点，每顶点四个影响。各段预热后计时 180 帧。加 `--quick` 可缩短至 8 帧。
 
-| 工作负载 | 每秒处理量 |
-| --- | ---: |
-| 缓存命中后的姿态求值 | 约 2,122 万根骨骼 |
-| 从内存解码动画页 | 约 20,252 页 |
-| 每帧时钟、采样和层级求值 | 约 27.7 万角色更新 |
-| 四帧错峰，每步仍推进所有时钟 | 约 89.5 万角色更新 |
-| 一维双片段混合及层级计算 | 约 1,698 万根骨骼 |
-| 重定向及层级计算 | 约 1,329 万根骨骼 |
-| 构建 3×4 调色板 | 约 2.13 亿关节 |
-| CPU 位置蒙皮 | 约 1.17 亿顶点 |
+每种实现运行三轮，表中为单线程每秒处理量的中位数。标量列使用可移植的姿态矩阵代码，编译器仍可能自动向量化。两列的基准校验输出一致。
+
+| 工作负载 | SSE2 | 标量对照 |
+| --- | ---: | ---: |
+| 人形重定向含输入 FK，次 | 80,716 | 71,914 |
+| 人形重定向含脚部锁定，次 | 61,984 | 52,004 |
+| FABRIK 求解含姿态重置，次 | 173,973 | 139,078 |
+| 缓存命中后的姿态求值，根骨骼 | 22,547,000 | 20,834,300 |
+| 从内存解码动画页，页 | 15,871 | 15,911 |
+| 每帧时钟、采样和层级求值，角色更新 | 233,508 | 211,019 |
+| 四帧错峰，角色更新 | 859,933 | 742,479 |
+| 一维双片段混合及层级计算，根骨骼 | 16,254,400 | 13,398,500 |
+| 通用重定向及层级计算，根骨骼 | 14,145,400 | 12,293,700 |
+| 构建 3×4 调色板，关节 | 192,000,000 | 169,412,000 |
+| CPU 位置蒙皮，顶点 | 97,018,200 | 98,111,700 |
 
 错峰数据包含只推进逻辑的角色，内存解码不包含磁盘读取。每项独立测量，不能相加或推算整机帧率和旧版提速。发布前需固定机器与素材重复运行，记录中位数、尾帧、内存峰值和稳态分配。
