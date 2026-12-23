@@ -76,14 +76,9 @@ endif()
 target_compile_definitions(shinkou_ocean_demo PRIVATE
     SHINKOU_SAMPLE_SHADER_DIR="${SHINKOU_SAMPLE_SHADER_OUTPUT_DIR}"
     SHINKOU_SAMPLE_SOURCE_DIR="${SHINKOU_SAMPLE_ROOT}")
-if(SHINKOU_WITH_IMGUI)
-    target_include_directories(shinkou_ocean_demo PRIVATE "${IMGUI_INCLUDE_DIR}")
+if(TARGET shinkou_game_debug)
     target_compile_definitions(shinkou_ocean_demo PRIVATE SHINKOU_OCEAN_WITH_IMGUI=1)
-    if(TARGET shinkou_imgui)
-        target_link_libraries(shinkou_ocean_demo PRIVATE shinkou_imgui)
-    elseif(IMGUI_LIBRARY)
-        target_link_libraries(shinkou_ocean_demo PRIVATE "${IMGUI_LIBRARY}")
-    endif()
+    target_link_libraries(shinkou_ocean_demo PRIVATE ShinkouEngine::GameDebug)
 endif()
 if(MINGW)
     target_link_options(shinkou_engine_sample PRIVATE

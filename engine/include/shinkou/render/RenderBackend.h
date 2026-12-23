@@ -127,7 +127,7 @@ struct RenderCapabilities {
     BackendApi api{BackendApi::Null};
     bool deviceReady{false};
     RenderDeviceState deviceState{RenderDeviceState::Uninitialized};
-    // The editor's single overlay pass submits ImDrawData after scene passes.
+    // Optional game debug adapter. Editor rendering is independent of ImGui.
     bool supportsImGui{false};
     bool supportsTextureReadback{false};
     // Pass-local editor target binding used by independent preview passes.

@@ -1,4 +1,3 @@
-#include "imgui/EditorImGuiView.h"
 #include "shinkou/World.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/editor/EditorLocalization.h"
@@ -149,8 +148,6 @@ bool EditorLayer::execute_action(std::string_view id, World &world) {
         return set_preferences(std::move(next));
     } else if (action->command != EditorCommand::None) {
         dispatch_command(action->command, action->target, world);
-        if (id == "editor.settings" && imguiView_)
-            imguiView_->focus_panel("settings");
     } else
         return false;
     return true;

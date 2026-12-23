@@ -142,10 +142,6 @@ endif()
 
 if(SHINKOU_ENABLE_IMGUI)
     shinkou_fetch_dependency(imgui imgui_SOURCE_DIR)
-    shinkou_fetch_dependency(hello_imgui hello_imgui_SOURCE_DIR)
-    shinkou_fetch_dependency(implot implot_SOURCE_DIR)
-    shinkou_fetch_dependency(imguizmo imguizmo_SOURCE_DIR)
-    shinkou_fetch_dependency(codicons codicons_SOURCE_DIR)
     set(IMGUI_INCLUDE_DIR "${imgui_SOURCE_DIR}")
     add_library(shinkou_imgui STATIC
         "${imgui_SOURCE_DIR}/imgui_demo.cpp"
@@ -169,17 +165,7 @@ if(SHINKOU_ENABLE_IMGUI)
     endif()
     set(IMGUI_LIBRARY shinkou_imgui)
     set(SHINKOU_WITH_IMGUI ON)
-    add_library(shinkou_editor_widgets STATIC
-        "${imguizmo_SOURCE_DIR}/src/ImGuizmo.cpp"
-        "${hello_imgui_SOURCE_DIR}/src/hello_imgui/impl/imgui_theme.cpp"
-        "${implot_SOURCE_DIR}/implot.cpp"
-        "${implot_SOURCE_DIR}/implot_items.cpp")
-    target_include_directories(shinkou_editor_widgets SYSTEM PUBLIC
-        "${imguizmo_SOURCE_DIR}/src" "${hello_imgui_SOURCE_DIR}/src" "${implot_SOURCE_DIR}")
-    target_link_libraries(shinkou_editor_widgets PUBLIC shinkou_imgui)
-    foreach(widget IN ITEMS imgui hello_imgui implot imguizmo codicons)
-        shinkou_install_dependency_licenses(${widget} "${${widget}_SOURCE_DIR}")
-    endforeach()
+    shinkou_install_dependency_licenses(imgui "${imgui_SOURCE_DIR}")
 endif()
 
 if(SHINKOU_ENABLE_MINIAUDIO)

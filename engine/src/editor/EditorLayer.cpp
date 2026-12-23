@@ -1,5 +1,5 @@
 #include "shinkou/editor/EditorLayer.h"
-#include "imgui/EditorImGuiView.h"
+#include "view/EditorView.h"
 #include "shinkou/editor/EditorGltfPreview.h"
 #include "shinkou/editor/EditorLocalization.h"
 #include "shinkou/editor/EditorPrimitiveMesh.h"
@@ -31,13 +31,6 @@
 #include <windows.h>
 #include <commdlg.h>
 // clang-format on
-#endif
-
-#if defined(SHINKOU_WITH_IMGUI)
-#include <imgui.h>
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-#include <backends/imgui_impl_win32.h>
-#endif
 #endif
 
 namespace shinkou::editor {
@@ -190,35 +183,13 @@ bool EditorLayer::initialize(bool enablePresentation) {
     sync_page_visibility();
     sync_workspace_visibility();
     refresh_asset_cache();
-#if defined(SHINKOU_WITH_IMGUI)
     if (enablePresentation) {
-        previousUiContext_ = ImGui::GetCurrentContext();
-        uiContext_ = ImGui::CreateContext();
-        auto &io = ImGui::GetIO();
-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-#if defined(IMGUI_HAS_DOCK)
-        io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-#endif
-        imguiView_ = std::make_unique<EditorImGuiView>();
+        view_ = std::make_unique<EditorView>(*this);
         const auto *qa = std::getenv("SHINKOU_EDITOR_UI_QA");
         uiQaEnabled_ = uiQaEnabled_ || (qa && std::string_view(qa) == "1") ||
                        std::getenv("SHINKOU_UI_QA_SNAPSHOT");
-        imguiView_->set_qa_enabled(uiQaEnabled_);
-        imguiView_->initialize(*this);
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        if (nativeWindow_) {
-            imguiPlatformInitialized_ = ImGui_ImplWin32_Init(nativeWindow_);
-            if (!imguiPlatformInitialized_)
-                push_console("ImGui Win32 platform initialization failed");
-        }
-#endif
+        view_->set_qa_enabled(uiQaEnabled_);
     }
-#else
-    if (enablePresentation) {
-        push_console("Editor presentation requires SHINKOU_ENABLE_IMGUI");
-        return false;
-    }
-#endif
     initialized_ = true;
     push_console("Editor UI initialized");
     return true;
@@ -227,10 +198,6 @@ bool EditorLayer::initialize(bool enablePresentation) {
 void EditorLayer::process_input(const input::InputSystem &input, World &world) {
     if (!initialized_)
         return;
-#if defined(SHINKOU_WITH_IMGUI)
-    if (uiContext_)
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-#endif
     activeWorld_ = &world;
     if (fileRecoveryUiDirty_)
         sync_file_recovery_ui_state();
@@ -239,17 +206,15 @@ void EditorLayer::process_input(const input::InputSystem &input, World &world) {
     world.register_component_type<AssetReferenceComponent>("AssetReference");
     poll_build();
     poll_ide_process();
-    // Native input is owned by the official Win32 adapter. Offscreen tests
-    // feed the same ImGui controls through the engine input adapter.
-    if (imguiView_ && !imguiPlatformInitialized_)
-        imguiView_->process_input(input);
+    if (view_)
+        view_->process_input(input, world);
 }
 
 void EditorLayer::navigate_viewport(ViewportNavigation action, math::Vec2 delta) {
     if (!activeWorld_)
         return;
     ensure_viewport_camera(*activeWorld_);
-    const float layoutScale = imguiView_ ? ui_dpi_scale() : 1;
+    const float layoutScale = view_ ? ui_dpi_scale() : 1;
     viewportController_.navigate(action, delta,
                                  std::max(1.f, ui_viewport_rect().height * layoutScale),
                                  displayDpiScale_, preferences_.camera);
@@ -264,14 +229,10 @@ void EditorLayer::apply_render_view_mode(World &, std::string_view mode) {
 void EditorLayer::prepare_frame(render::Renderer &renderer, World &world) {
     if (!initialized_)
         return;
-#if defined(SHINKOU_WITH_IMGUI)
-    if (uiContext_)
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-#endif
     activeWorld_ = &world;
     ensure_viewport_camera(world);
     viewportController_.apply_settings(preferences_.camera);
-    if (!imguiView_) {
+    if (!view_) {
         renderer.clear_editor_viewport();
         return;
     }
@@ -287,6 +248,8 @@ void EditorLayer::prepare_frame(render::Renderer &renderer, World &world) {
 }
 
 void EditorLayer::handle_native_menu_command(std::uint32_t command, World &world) {
+    if (view_ && view_->menu_command(command, world))
+        return;
     if (command == 49000) {
         if (const char *path = std::getenv("SHINKOU_UI_QA_SNAPSHOT")) {
             std::ofstream out(path);
@@ -296,15 +259,15 @@ void EditorLayer::handle_native_menu_command(std::uint32_t command, World &world
             const auto performance = ui_performance();
             out << "state " << ui_dpi_scale() << ' ' << std::quoted(assetBrowser_.selection) << ' '
                 << std::quoted(lastStatus_) << " view=" << view
-                << " scroll=" << (imguiView_ ? imguiView_->asset_scroll() : 0.0f)
+                << " scroll=" << (view_ ? view_->asset_scroll() : 0.0f)
                 << " theme=" << layout_.theme << " playing=" << uiModel_.playing()
                 << " paused=" << uiModel_.paused()
                 << " dir=" << assetBrowser_.directory.generic_string()
-                << " focus=" << std::quoted(imguiView_ ? imguiView_->focused() : std::string{})
+                << " focus=" << std::quoted(view_ ? view_->focused() : std::string{})
                 << " filter=" << std::quoted(assetBrowser_.filter)
-                << " assettab=" << std::quoted(imguiView_ ? imguiView_->asset_tab() : "none")
+                << " assettab=" << std::quoted(view_ ? view_->asset_tab() : "none")
                 << " edit="
-                << std::quoted(imguiView_ ? imguiView_->asset_edit_target() : std::string{})
+                << std::quoted(view_ ? view_->asset_edit_target() : std::string{})
                 << " preview=" << std::quoted(assetPreviewState_.status) << " textlines="
                 << (assetPreviewState_.textPreview ? assetPreviewState_.textPreview->lines.size()
                                                    : 0)
@@ -315,8 +278,8 @@ void EditorLayer::handle_native_menu_command(std::uint32_t command, World &world
                 << " pitch=" << assetSettings_.pitch << " pan=" << assetSettings_.pan
                 << " videorate=" << assetSettings_.videoRate << " wrap=" << assetSettings_.wordWrap
                 << " rotate=" << assetSettings_.modelAutoRotate
-                << " fontpixels=" << (imguiView_ ? imguiView_->font_pixels() : 0)
-                << " framebuffer=" << (imguiView_ ? imguiView_->framebuffer_size() : "none")
+                << " fontpixels=" << (view_ ? view_->font_pixels() : 0)
+                << " framebuffer=" << (view_ ? view_->framebuffer_size() : "none")
                 << " hierarchy-rows=" << performance.hierarchyRows
                 << " hierarchy-submitted=" << performance.hierarchySubmitted
                 << " hierarchy-rebuilds=" << performance.hierarchyRebuilds
@@ -343,11 +306,6 @@ void EditorLayer::handle_native_menu_command(std::uint32_t command, World &world
                 out << "region " << std::quoted(pair.first) << ' ' << pair.second.x << ' '
                     << pair.second.y << ' ' << pair.second.width << ' ' << pair.second.height
                     << '\n';
-            if (imguiView_)
-                for (const auto &[id, surface] : imguiView_->region_surfaces())
-                    out << "surface " << std::quoted(id) << ' ' << surface.window << ' '
-                        << surface.pixels.x << ' ' << surface.pixels.y << ' '
-                        << surface.pixels.width << ' ' << surface.pixels.height << '\n';
             if (auto *object = world.find_object(layout_.selectedObject)) {
                 out << "object " << std::quoted(std::string(object->name())) << '\n';
                 for (const auto &field : uiModel_.inspector_fields()) {
@@ -520,7 +478,7 @@ void EditorLayer::register_builtin_panels() {
     add("hierarchy", "Hierarchy", true);
     add("inspector", "Inspector", true);
     add("viewport", "Viewport", true);
-    add("game", "Game", false);
+    add("game", "Game", true);
     add("assets", "Asset Browser", true);
     add("console", "Console", true);
     add("profiler", "Profiler", false);
@@ -608,7 +566,7 @@ bool EditorLayer::register_panel(EditorPanel panel) {
                               {panel.minWidth, panel.minHeight}};
     panels_.push_back(std::move(panel));
     if (initialized_) {
-        dockWorkspace_.add_tab("viewport", dockPanel, false);
+        dockWorkspace_.add_tab("viewport", dockPanel, dockPanel.visible);
     }
     return true;
 }
@@ -658,7 +616,8 @@ bool EditorLayer::set_panel_visible(std::string_view id, bool visible) {
     else if (id == "recovery")
         layout_.showRecovery = visible;
     dockWorkspace_.set_panel_visibility(id, visible);
-
+    if (visible)
+        dockWorkspace_.activate_tab(id);
     sync_page_visibility();
     return true;
 }
@@ -4507,8 +4466,6 @@ void EditorLayer::consume_file_scan() {
         sync_style_to_layout();
         if (themeRegistry_.find(layout_.theme))
             themeRegistry_.switch_theme(layout_.theme);
-#if defined(SHINKOU_WITH_IMGUI)
-#endif
         push_console("UI style hot reloaded");
     }
 }
@@ -5516,11 +5473,8 @@ void EditorLayer::draw(render::Renderer &renderer, World &world, Seconds dt, Fra
     frameTimes_.push_back(std::max(dt, 0.0f) * 1000.0f);
     if (frameTimes_.size() > 120)
         frameTimes_.erase(frameTimes_.begin());
-    if (imguiView_) {
-#if defined(SHINKOU_WITH_IMGUI)
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-#endif
-        imguiView_->draw(*this, renderer, world, dt, frame);
+    if (view_) {
+        view_->draw(renderer, world, dt, frame);
     }
 }
 
@@ -5529,10 +5483,6 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
         ui::ui_performance().write_csv(path);
     if (!initialized_)
         return;
-#if defined(SHINKOU_WITH_IMGUI)
-    if (uiContext_)
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-#endif
     finish_inspector_edit();
     if (fileScanFuture_.valid()) {
         try {
@@ -5625,26 +5575,12 @@ void EditorLayer::shutdown(render::Renderer *renderer) {
     clear_audio_asset_bindings();
     save_layout();
     save_preferences();
-    if (imguiView_) {
-        imguiView_->shutdown(renderer);
-        imguiView_.reset();
+    if (view_) {
+        view_->shutdown(renderer);
+        view_.reset();
     }
     if (renderer)
         modelPreviewRenderer_.clear(*renderer);
-#if defined(SHINKOU_WITH_IMGUI)
-    if (imguiPlatformInitialized_) {
-#if defined(SHINKOU_PLATFORM_WINDOWS)
-        ImGui_ImplWin32_Shutdown();
-#endif
-        imguiPlatformInitialized_ = false;
-    }
-    if (uiContext_) {
-        ImGui::DestroyContext(static_cast<ImGuiContext *>(uiContext_));
-        uiContext_ = nullptr;
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(previousUiContext_));
-        previousUiContext_ = nullptr;
-    }
-#endif
     activeWorld_ = nullptr;
     assetSystem_ = nullptr;
     assetSystemRootNeedsRestart_ = false;
@@ -5662,32 +5598,35 @@ std::size_t EditorLayer::model_scene_loaded_asset_count() const noexcept {
     return count;
 }
 
+void EditorLayer::capture_render_stats(const render::Renderer &renderer) {
+    if (view_ && (panel_visible("render-graph") || panel_visible("profiler")))
+        view_->capture_render_stats(renderer);
+}
+
 std::size_t EditorLayer::ui_command_count() const noexcept {
-    return imguiView_ ? imguiView_->draw_commands() : 0;
+    return view_ ? view_->draw_commands() : 0;
 }
 void EditorLayer::set_ui_qa_enabled(bool enabled) {
     uiQaEnabled_ = enabled;
-    if (imguiView_)
-        imguiView_->set_qa_enabled(enabled);
+    if (view_)
+        view_->set_qa_enabled(enabled);
 }
 EditorUiPerformance EditorLayer::ui_performance() const noexcept {
-    return imguiView_ ? imguiView_->performance() : EditorUiPerformance{};
+    return view_ ? view_->performance() : EditorUiPerformance{};
 }
 std::size_t EditorLayer::ui_labeled_control_count() const noexcept {
-    return imguiView_ ? imguiView_->labeled_controls() : 0;
+    return view_ ? view_->labeled_controls() : 0;
 }
 std::size_t EditorLayer::ui_visible_asset_file_count() const noexcept {
-    return imguiView_ ? imguiView_->visible_assets() : 0;
+    return view_ ? view_->visible_assets() : 0;
 }
 std::size_t EditorLayer::model_scene_cached_asset_count() const noexcept {
-    return imguiView_ ? imguiView_->world_model_cache_count() : 0;
+    return view_ ? view_->world_model_cache_count() : 0;
 }
 DockRect EditorLayer::ui_viewport_rect() const noexcept {
-    if (!imguiView_)
+    if (!view_)
         return {};
-    const float scale = ui_dpi_scale();
-    const auto rect = imguiView_->viewport();
-    return {rect.x / scale, rect.y / scale, rect.width / scale, rect.height / scale};
+    return view_->viewport();
 }
 float EditorLayer::ui_dpi_scale() const noexcept {
     return effective_editor_ui_scale(displayDpiScale_, layout_.uiScale);
@@ -5695,7 +5634,7 @@ float EditorLayer::ui_dpi_scale() const noexcept {
 const std::unordered_map<std::string, ui::Rect> &
 EditorLayer::ui_interaction_regions() const noexcept {
     static const std::unordered_map<std::string, ui::Rect> empty;
-    return imguiView_ ? imguiView_->regions() : empty;
+    return view_ ? view_->regions() : empty;
 }
 bool EditorLayer::select_object(ObjectId id, World &world) {
     if (id && !world.find_object(id))

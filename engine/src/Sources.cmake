@@ -37,16 +37,12 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/assets/EditorAssetSettings.cpp
     engine/src/editor/assets/FileHistory.cpp
     engine/src/editor/assets/FileSystem.cpp
-    engine/src/editor/imgui/EditorImGuiAssetOptions.cpp
-    engine/src/editor/imgui/EditorImGuiCommands.cpp
-    engine/src/editor/imgui/EditorImGuiInput.cpp
-    engine/src/editor/imgui/EditorImGuiInspector.cpp
-    engine/src/editor/imgui/EditorImGuiPanels.cpp
-    engine/src/editor/imgui/EditorImGuiSettings.cpp
-    engine/src/editor/imgui/EditorImGuiTools.cpp
-    engine/src/editor/imgui/EditorImGuiView.cpp
-    engine/src/editor/imgui/EditorImGuiViewport.cpp
-    engine/src/editor/imgui/EditorImGuiWidgets.cpp
+    engine/src/editor/view/EditorView.cpp
+    engine/src/editor/view/EditorViewInput.cpp
+    engine/src/editor/view/EditorWindowInput.cpp
+    engine/src/editor/view/EditorPanels.cpp
+    engine/src/editor/view/EditorViewport.cpp
+    engine/src/editor/view/EditorSurface.cpp
     engine/src/editor/preview/AssetPreview.cpp
     engine/src/editor/preview/EditorAudioPreview.cpp
     engine/src/editor/preview/EditorFbxPreview.cpp

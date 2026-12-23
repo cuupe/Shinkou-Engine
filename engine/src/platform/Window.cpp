@@ -43,17 +43,9 @@ std::string utf8_from_wide(const std::wstring &value) {
 
 LRESULT CALLBACK ShinkouWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
 #if defined(SHINKOU_WITH_IMGUI)
-    // A background QA window receives explicitly targeted mouse coordinates.
-    // Native leave notifications describe the foreground desktop in that mode,
-    // so they must not erase the synthetic hover between scripted clicks.
-    static const bool targetedQaMouse = [] {
-        wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"SHINKOU_UI_QA_TARGETED_MOUSE", value, 2) == 1 &&
-               value[0] == L'1' &&
-               GetEnvironmentVariableW(L"SHINKOU_UI_QA_SNAPSHOT", nullptr, 0) > 1;
-    }();
+    // Only a game that installed the Win32 adapter on this HWND gets input.
     if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendPlatformUserData &&
-        !(targetedQaMouse && (message == WM_MOUSELEAVE || message == WM_NCMOUSELEAVE)))
+        ImGui::GetMainViewport()->PlatformHandleRaw == window)
         ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam);
 #endif
     if (message == WM_NCCREATE) {
@@ -244,20 +236,6 @@ void Window::process_events() {
 #if defined(SHINKOU_PLATFORM_WINDOWS)
     MSG message{};
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-#if defined(SHINKOU_WITH_IMGUI)
-        // Targeted QA drives every platform HWND through posted Win32 input.
-        // Hardware leave events describe another foreground desktop in that
-        // mode and must not erase the supplied mouse position in child windows.
-        static const bool targetedQaMouse = [] {
-            wchar_t value[2]{};
-            return GetEnvironmentVariableW(L"SHINKOU_UI_QA_TARGETED_MOUSE", value, 2) == 1 &&
-                   value[0] == L'1' &&
-                   GetEnvironmentVariableW(L"SHINKOU_UI_QA_SNAPSHOT", nullptr, 0) > 1;
-        }();
-        if (targetedQaMouse &&
-            (message.message == WM_MOUSELEAVE || message.message == WM_NCMOUSELEAVE))
-            continue;
-#endif
         if (message.message == WM_QUIT) {
             open_ = false;
             break;

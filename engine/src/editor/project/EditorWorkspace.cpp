@@ -1,4 +1,3 @@
-#include "../imgui/EditorImGuiView.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/editor/EditorLocalization.h"
 #include "shinkou/reflection/Serialization.h"
@@ -8,9 +7,6 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
-#if defined(SHINKOU_WITH_IMGUI)
-#include <imgui.h>
-#endif
 namespace shinkou::editor {
 namespace {
 void register_layout_types(reflection::TypeRegistry &registry) {
@@ -290,15 +286,6 @@ bool EditorLayer::save_style_file() {
 }
 
 bool EditorLayer::save_layout() {
-#if defined(SHINKOU_WITH_IMGUI)
-    const auto imguiPath = layout_.layoutFile + ".imgui.ini";
-    if (imguiView_ && uiContext_) {
-        auto *previous = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-        ImGui::SaveIniSettingsToDisk(imguiPath.c_str());
-        ImGui::SetCurrentContext(previous);
-    }
-#endif
     const bool savedLayout = save_layout_file();
     const bool savedDock = save_workspace_file();
     const bool savedStyle = save_style_file();
@@ -314,14 +301,6 @@ bool EditorLayer::load_layout() {
     load_style_file();
     sync_style_to_layout();
     const bool dockLoaded = load_workspace_file();
-#if defined(SHINKOU_WITH_IMGUI)
-    if (loaded && imguiView_ && uiContext_) {
-        auto *previous = ImGui::GetCurrentContext();
-        ImGui::SetCurrentContext(static_cast<ImGuiContext *>(uiContext_));
-        ImGui::LoadIniSettingsFromDisk((layout_.layoutFile + ".imgui.ini").c_str());
-        ImGui::SetCurrentContext(previous);
-    }
-#endif
     viewportController_ = EditorViewportController{};
     if (activeWorld_)
         ensure_viewport_camera(*activeWorld_);
@@ -347,8 +326,6 @@ void EditorLayer::reset_layout() {
     build_default_workspace();
     sync_page_visibility();
     sync_workspace_visibility();
-    if (imguiView_)
-        imguiView_->reset_docking();
     lastStatus_ = "Layout reset";
 }
 

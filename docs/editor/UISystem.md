@@ -1,14 +1,34 @@
-# UI 模块与编辑器的边界
+# 通用 UI 与游戏调试层
 
-主编辑器使用 Dear ImGui Docking，通过官方 Win32 输入和 DX11、DX12、Vulkan GPU backend 展示。生命周期、文件事务、资源加载、命令和撤销由 EditorLayer 管理；控件由 EditorImGuiView 及分拆文件实现。完整开发入口见 [UIWorkflow](EditorUI.md)。
+`shinkou::ui` 提供主题、样式、媒体、绘制命令、独立控件运行时及适配器。编辑器复用主题和绘制列表，并通过自己的 EditorView 管理交互。开启游戏调试不会改变编辑器的展示路径。
 
-engine/include/shinkou/ui 保留通用的独立 UI API：
+## 游戏内使用 Dear ImGui
 
-- Theme、Style：语义颜色、尺寸、字体及 JSON 配置。
-- Media：引擎音频/视频传输接口。
-- Render：不可变图像、模型、文本等快照及通用命令数据。
-- Ui、Components、InputBridge、ImGuiAdapter：供独立使用者选择的 retained runtime、组件和适配器，保留各自测试，不构成编辑器的回退路径。
+新构建默认关闭 `SHINKOU_ENABLE_IMGUI`。已有构建缓存保留原选项。需要调试面板时，用 `-DSHINKOU_ENABLE_IMGUI=ON` 重新配置。Windows 游戏目标链接 `ShinkouEngine::GameDebug`，即可使用 [GameDebugOverlay](../../engine/include/shinkou/debug/GameDebugOverlay.h) 和 imgui.h。完整用例见 [OceanSample.cpp](../../engine/samples/OceanSample.cpp)。
 
-编辑器不拥有 UiRuntime 或 ComponentDocument，不生成 retained UI 绘制列表，渲染 backend 不再提供 render_editor_ui。增加编辑器功能时复用 EditorImGuiWidgets、EditorAssetBrowser 和控制器 API，避免另建控件树、命中系统或平行状态。
+```cmake
+target_link_libraries(my_game PRIVATE ShinkouEngine::GameDebug)
+```
 
-EditorUiModel 是反射属性、层级、构建和媒体的展示快照。DockWorkspace 是版本化工作区数据；实际编辑器停靠布局使用 ImGui 的 .imgui.ini。二者都不是 renderer。
+```cpp
+#include "shinkou/debug/GameDebugOverlay.h"
+#include <imgui.h>
+
+// Initialize once after creating the game window and renderer.
+shinkou::debug::GameDebugOverlay debug;
+if (!debug.initialize(renderer, window.native_handle()))
+    return 1;
+
+// In the game's render callback, before renderer.submit().
+if (debug.begin_frame()) {
+    ImGui::Begin("Game diagnostics");
+    ImGui::Text("Frame time %.2f ms", ImGui::GetIO().DeltaTime * 1000.0f);
+    ImGui::End();
+    debug.end_frame();
+}
+
+// Shut down before the renderer and game window.
+debug.shutdown();
+```
+
+调试层独占一个 ImGui 上下文。调用者在游戏循环中根据 `captures_mouse()` 和 `captures_keyboard()` 决定游戏是否处理输入。窗口过程只把当前游戏窗口的消息交给适配器。已有自管上下文的独立工具仍可使用 Renderer 的低层接口，同一个渲染器仅使用一种生命周期管理方式。

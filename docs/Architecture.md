@@ -52,7 +52,7 @@ ctest --test-dir out/build/assets --output-on-failure
 
 | 工作 | 位置 |
 | --- | --- |
-| 编辑器面板、资源预览、视口和项目管理 | [editor](../engine/src/editor) 下的 `imgui`、`preview`、`viewport`、`assets` 和 `project` |
+| 编辑器面板、资源预览、视口和项目管理 | [editor](../engine/src/editor) 下的 `view`、`preview`、`viewport`、`assets` 和 `project` |
 | 内置着色器和原生后端 | [ShinkouBuiltinShaders.cmake](../cmake/ShinkouBuiltinShaders.cmake) 和 [backends](../engine/src/render/backends) |
 | 应用和示例程序 | [ShinkouApplications.cmake](../cmake/ShinkouApplications.cmake)、[ShinkouSample.cmake](../cmake/ShinkouSample.cmake)、[物理可视化](../cmake/ShinkouPhysicsVisualizer.cmake)、[着色器场景](../cmake/ShinkouShaderScene.cmake) |
 | 测试和性能基准 | [ShinkouTests.cmake](../cmake/ShinkouTests.cmake) 和 [ShinkouBenchmarks.cmake](../cmake/ShinkouBenchmarks.cmake) |

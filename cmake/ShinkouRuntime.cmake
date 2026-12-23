@@ -94,15 +94,12 @@ set_target_properties(shinkou_engine PROPERTIES OUTPUT_NAME shinkou_engine EXPOR
 add_library(ShinkouEngine::Engine ALIAS shinkou_engine)
 target_link_libraries(shinkou_engine PUBLIC shinkou_assets shinkou_render shinkou_physics shinkou_coroutine_runtime shinkou_platform_system PRIVATE shinkou_asset_readers)
 if(WIN32)
-    target_link_libraries(shinkou_engine PRIVATE comdlg32 shell32)
+    target_link_libraries(shinkou_engine PRIVATE comdlg32 shell32 comctl32 d2d1 dwrite ole32)
 endif()
 target_include_directories(shinkou_engine PUBLIC
     "${SHINKOU_ENGINE_ROOT}/include"
 )
 target_compile_features(shinkou_engine PUBLIC cxx_std_17)
-target_compile_definitions(shinkou_engine PRIVATE
-    SHINKOU_EDITOR_ICON_FONT_SOURCE="${codicons_SOURCE_DIR}/dist/codicon.ttf"
-    SHINKOU_EDITOR_ICON_FONT_INSTALL="${CMAKE_INSTALL_PREFIX}/share/shinkou/editor/fonts/codicon.ttf")
 
 # Keep the opt-in flags private to the engine and MMD implementation.
 function(shinkou_apply_avx2 target)
@@ -151,10 +148,12 @@ if(SHINKOU_WITH_IMGUI)
     if(IMGUI_LIBRARY)
         target_link_libraries(shinkou_engine PRIVATE "${IMGUI_LIBRARY}")
     endif()
-    if(TARGET shinkou_editor_widgets)
-        target_link_libraries(shinkou_engine PRIVATE shinkou_editor_widgets)
-    endif()
     target_compile_definitions(shinkou_engine PRIVATE SHINKOU_WITH_IMGUI=1)
+    if(WIN32)
+        add_library(shinkou_game_debug STATIC engine/src/debug/GameDebugOverlay.cpp)
+        add_library(ShinkouEngine::GameDebug ALIAS shinkou_game_debug)
+        target_link_libraries(shinkou_game_debug PUBLIC shinkou_engine shinkou_imgui)
+    endif()
 endif()
 
 if(SHINKOU_WITH_MINIAUDIO)

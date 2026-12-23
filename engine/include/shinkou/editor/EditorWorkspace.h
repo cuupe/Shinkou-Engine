@@ -32,7 +32,7 @@ struct EditorLayoutState {
     bool showHierarchy{true};
     bool showInspector{true};
     bool showViewport{true};
-    bool showGame{false};
+    bool showGame{true};
     bool showAssets{true};
     bool showConsole{true};
     bool showProfiler{false};

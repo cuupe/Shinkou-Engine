@@ -9,7 +9,7 @@ option(SHINKOU_ENABLE_MINIAUDIO "Enable miniaudio integration when available" ON
 option(SHINKOU_ENABLE_PHYSX "Enable PhysX integration when available" ON)
 set(SHINKOU_PHYSX_ROOT "" CACHE PATH "PhysX SDK root containing include and lib directories")
 set(SHINKOU_PHYSX_LIBRARY_DIR "" CACHE PATH "PhysX SDK library directory override")
-option(SHINKOU_ENABLE_IMGUI "Enable ImGui editor integration when available" ON)
+option(SHINKOU_ENABLE_IMGUI "Enable optional game and standalone debug overlays" OFF)
 option(SHINKOU_ENABLE_LUA "Enable Lua scripting integration when available" ON)
 option(SHINKOU_ENABLE_PYTHON "Enable Python scripting integration when available" ON)
 option(SHINKOU_ENABLE_CSHARP "Enable .NET/C# capability detection" ON)

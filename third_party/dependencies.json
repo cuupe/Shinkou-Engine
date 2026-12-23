@@ -61,7 +61,9 @@
       "revision": "aa4647fad575d01a874aaaadcdbe8e6a40e072f5",
       "url": "https://codeload.github.com/lz4/lz4/zip/aa4647fad575d01a874aaaadcdbe8e6a40e072f5",
       "sha256": "4bba8fcd3d0f069fed985c52f0dd54714ebba6661358f13fd746e3aed70dde74",
-      "licenses": ["lib/LICENSE"]
+      "licenses": [
+        "lib/LICENSE"
+      ]
     },
     "imgui": {
       "version": "1.91.9b-docking",
@@ -73,33 +75,6 @@
       ],
       "patch": "patches/imgui-backends.patch"
     },
-    "hello_imgui": {
-      "version": "1.6.3",
-      "revision": "4271e5f631a4d992f7499b7ab22c5f07319d9fd2",
-      "url": "https://codeload.github.com/pthom/hello_imgui/zip/4271e5f631a4d992f7499b7ab22c5f07319d9fd2",
-      "sha256": "691784abe9d10f35c3244097dc7cf56349a8df11fa08129b2969dfb78ebb36d8",
-      "licenses": [
-        "LICENSE"
-      ]
-    },
-    "implot": {
-      "version": "0.16",
-      "revision": "18c72431f8265e2b0b5378a3a73d8a883b2175ff",
-      "url": "https://codeload.github.com/epezent/implot/zip/18c72431f8265e2b0b5378a3a73d8a883b2175ff",
-      "sha256": "79c0436e0843c3f5beb99f21a65221a9e8aa280d0502632770ccfbccf79b7fd8",
-      "licenses": [
-        "LICENSE"
-      ]
-    },
-    "imguizmo": {
-      "version": "105e4fde",
-      "revision": "105e4fde45e4e74aae8973d98750820ef7aca7e2",
-      "url": "https://codeload.github.com/CedricGuillemet/ImGuizmo/zip/105e4fde45e4e74aae8973d98750820ef7aca7e2",
-      "sha256": "754fca4e8c66c5a255f953239b5181385228923f646d1a39bdca5ba18acc7cfd",
-      "licenses": [
-        "LICENSE"
-      ]
-    },
     "sdl3": {
       "version": "3.2.0",
       "revision": "release-3.2.0",
@@ -107,16 +82,6 @@
       "sha256": "c92c16ff4926bea1674b8c797b7bef5058297ed0fc5a4e1a991471b96b44ff3a",
       "licenses": [
         "LICENSE.txt"
-      ]
-    },
-    "codicons": {
-      "version": "0.0.36",
-      "revision": "f82216e8ddcdf0c31eb1e5074a87bb88b3cf7517",
-      "url": "https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.36.tgz",
-      "sha256": "ac89ee6ce0608cc3791ad62d0b9b7a4ffb50a37258d8b7de239002c0d0e22fb6",
-      "licenses": [
-        "LICENSE",
-        "LICENSE-CODE"
       ]
     },
     "entt": {

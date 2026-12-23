@@ -1,0 +1,96 @@
+# Native editor workspace regression.
+wait 700
+capture workspace
+remember-property "Transform:position"
+axis-drag "viewport.axis:X" 50 0
+property-changed "Transform:position"
+down 17
+key 90
+up 17
+property-unchanged "Transform:position"
+axis-drag-cancel "transform:position:X" 45 0
+property-unchanged "Transform:position"
+click "tab:game"
+capture game
+click "tab:viewport"
+remember-camera
+look-hold 30 8
+camera-changed
+click "toolbar.render-graph"
+wait 150
+capture graph
+click "toolbar.render-graph"
+click "command:create-empty"
+wait 200
+click "field:name"
+down 17
+key 65
+up 17
+text "Shinkou 渲染对象"
+key 13
+wait 200
+state "Property updated"
+object-name "Shinkou 渲染对象"
+down 17
+key 90
+up 17
+object-name "GameObject"
+down 17
+key 89
+up 17
+object-name "Shinkou 渲染对象"
+capture inspector
+click "command:create-empty"
+object-name "GameObject"
+click "field:name"
+down 17
+key 65
+up 17
+text "Uncommitted"
+click "hierarchy-name:Shinkou 渲染对象"
+object-name "Shinkou 渲染对象"
+click "hierarchy-name:GameObject"
+object-name "GameObject"
+click "hierarchy-name:Shinkou 渲染对象"
+click "toolbar.play"
+state "playing=1"
+click "toolbar.pause"
+state "paused=1"
+click "toolbar.step"
+click "toolbar.play"
+state "playing=0"
+click "tab:assets"
+click "assets.filter"
+text "hello"
+key 13
+click "asset:assets/hello.txt"
+capture assets
+click "toolbar.profiler"
+capture profiler
+click "toolbar.settings"
+capture settings
+click "settings.shortcuts"
+click "settings.binding:scene.new"
+key 116
+binding "scene.new" "Ctrl+N"
+state "playing=0"
+key 27
+click "settings.binding:scene.new"
+key 120
+binding "scene.new" "F9"
+capture shortcuts
+click "settings.unbind:scene.new"
+binding "scene.new" "Unbound"
+click "settings.binding:scene.new"
+down 17
+key 78
+up 17
+binding "scene.new" "Ctrl+N"
+click "settings.save"
+click "settings.general"
+resize 1024x768
+wait 400
+capture narrow
+resize 1440x900
+wait 300
+capture restored

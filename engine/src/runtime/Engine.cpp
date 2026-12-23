@@ -237,6 +237,8 @@ void Engine::tick(Seconds dt) {
         ui::UiTimer timer(ui::UiStage::Submit);
         renderer_.submit();
     }
+    if (config_.editor)
+        editor_.capture_render_stats(renderer_);
     coroutines_.run(coroutines::Phase::EndOfFrame);
     if (auto failure = coroutines_.take_exception()) {
         try {

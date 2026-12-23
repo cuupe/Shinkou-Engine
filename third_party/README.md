@@ -46,11 +46,7 @@ SDL3 也保留 `SHINKOU_INPUT_SDL3_SOURCE_DIR` 和 `SHINKOU_INPUT_FETCH_SDL3` �
 | LZ4 | 1.11.1 | Windows VFS 快速资产块压缩，包含 XXH32 完整性校验 |
 | pugixml | 1.15 | OOXML 预览 |
 | miniaudio | 0.11.21 | 启用 miniaudio |
-| Dear ImGui | 1.91.9b-docking | 启用编辑器 UI |
-| HelloImGui | 1.6.3 | 启用编辑器 UI，仅主题模块 |
-| ImPlot | 0.16 | 启用编辑器 UI |
-| ImGuizmo | 105e4fde45e4e74aae8973d98750820ef7aca7e2 | 启用编辑器 UI |
-| Codicons | 0.0.36 | 启用编辑器 UI，仅字体 |
+| Dear ImGui | 1.91.9b-docking | 可选的游戏调试层和独立示例 |
 | EnTT | 3.16.0 | 启用对比基准；不传播至引擎公共头文件 |
 | SDL3 | 3.2.0 | 启用输入 DLL |
 

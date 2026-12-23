@@ -30,7 +30,7 @@ if(WIN32)
     set_target_properties(shinkou_ui_capture PROPERTIES OUTPUT_NAME shinkou_ui_capture)
 endif()
 
-if(SHINKOU_BUILD_EDITOR AND SHINKOU_WITH_IMGUI)
+if(SHINKOU_BUILD_EDITOR)
     add_executable(shinkou_editor WIN32 "${CMAKE_CURRENT_SOURCE_DIR}/engine/editor/EditorMain.cpp")
     target_link_libraries(shinkou_editor PRIVATE shinkou_engine)
     target_compile_definitions(shinkou_editor PRIVATE SHINKOU_EDITOR_DEFAULT_PROJECT="${CMAKE_CURRENT_SOURCE_DIR}")

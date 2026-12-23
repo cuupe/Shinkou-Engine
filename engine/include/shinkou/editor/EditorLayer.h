@@ -60,7 +60,7 @@ class AudioSceneSystem;
 }
 
 namespace editor {
-class EditorImGuiView;
+class EditorView;
 
 struct EditorPanelContext {
     render::Renderer &renderer;
@@ -69,6 +69,8 @@ struct EditorPanelContext {
     const EditorLayoutState &layout;
     FrameIndex frame{0};
     Seconds deltaSeconds{0};
+    ui::UiRenderList *canvas{nullptr};
+    ui::Rect bounds{};
 };
 
 struct EditorPanel {
@@ -82,8 +84,8 @@ struct EditorPanel {
 };
 
 class EditorLayer {
-    friend class EditorImGuiView;
-    std::unique_ptr<EditorImGuiView> imguiView_;
+    friend class EditorView;
+    std::unique_ptr<EditorView> view_;
     bool uiQaEnabled_{false};
     struct AsyncFileScan {
         std::uint64_t generation{0};
@@ -186,9 +188,6 @@ class EditorLayer {
     std::string projectRootOverride_{};
     std::uint64_t projectFilesRevision_{0};
     bool initialized_{false};
-    void *uiContext_{nullptr};
-    void *previousUiContext_{nullptr};
-    bool imguiPlatformInitialized_{false};
     bool uiPresentationWarningEmitted_{false};
     void *nativeWindow_{nullptr};
     bool assetsDirty_{true};
@@ -519,7 +518,7 @@ class EditorLayer {
     }
     // Native Window adapters supply an absolute UTF-8 path and client-area
     // physical pixels. Normalize and convert them here, then reuse the same
-    // validated viewport ingress and undo transaction as ImGui drops.
+    // validated viewport ingress and undo transaction as browser drops.
     bool create_asset_reference_from_window_drop(World &world, std::string nativePath,
                                                  WindowClientPx clientPoint);
     bool consume_simulation_step() noexcept;
@@ -538,6 +537,7 @@ class EditorLayer {
     void prepare_frame(render::Renderer &renderer, World &world);
     void draw(render::Renderer &renderer, World &world, Seconds dt, FrameIndex frame);
     void shutdown(render::Renderer *renderer = nullptr);
+    void capture_render_stats(const render::Renderer &renderer);
     std::size_t ui_command_count() const noexcept;
     void set_ui_qa_enabled(bool enabled);
     bool ui_qa_enabled() const noexcept {

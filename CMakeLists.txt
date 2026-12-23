@@ -63,9 +63,6 @@ install(TARGETS shinkou_render shinkou_physics shinkou_engine shinkou_assets shi
 )
 install(DIRECTORY "${SHINKOU_ENGINE_ROOT}/include/" DESTINATION include)
 install(DIRECTORY "${spdlog_SOURCE_DIR}/include/" DESTINATION include)
-if(SHINKOU_WITH_IMGUI)
-    install(FILES "${codicons_SOURCE_DIR}/dist/codicon.ttf" DESTINATION share/shinkou/editor/fonts)
-endif()
 
 message(STATUS "ShinkouEngine optional capabilities:")
 message(STATUS "  SDL3 input DLL: ${SHINKOU_ENABLE_SDL3_INPUT}")

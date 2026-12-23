@@ -95,6 +95,12 @@ int run_editor(const std::vector<std::string> &arguments) {
     const auto &graph = engine.renderer().graph();
     std::ostringstream diagnostics;
     diagnostics << "backend=" << backend << " frames=" << engine.renderer().stats().frames << '\n';
+    const auto ui = engine.editor().ui_performance();
+    diagnostics << "editor-ui draw=" << engine.editor().ui_command_count()
+                << " text=" << engine.editor().ui_labeled_control_count()
+                << " dpi=" << engine.editor().ui_dpi_scale()
+                << " hierarchy=" << ui.hierarchySubmitted << "/" << ui.hierarchyRows
+                << " qa=" << ui.qaRegions << '\n';
     if (!rendererError.empty())
         diagnostics << "renderer-error=" << rendererError << '\n';
     if (!graph.diagnostics().lastError.empty())

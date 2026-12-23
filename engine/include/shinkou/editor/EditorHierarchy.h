@@ -9,7 +9,7 @@ struct EditorHierarchyRow {
 };
 
 // Flatten expanded nodes once per hierarchy/filter/expansion change. Selection,
-// hover and scrolling leave this snapshot intact; ImGui clips its visible range.
+// hover and scrolling leave this snapshot intact; the editor compositor clips its visible range.
 class EditorHierarchy final {
     std::vector<EditorHierarchyRow> rows_;
     std::unordered_set<ObjectId> collapsed_;

@@ -330,7 +330,6 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             return;
         context_->OMSetRenderTargets(1, &renderTarget_, nullptr);
         ImGui_ImplDX11_RenderDrawData(drawData);
-        capture_ui_surface_once();
         if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
             ImGui::RenderPlatformWindowsDefault(nullptr, this);
         }
@@ -2150,6 +2149,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     void end_frame() override {
         if (!swapChain_)
             return;
+        capture_ui_surface_once();
         ui::UiTimer presentTimer(ui::UiStage::Present);
         const auto result = swapChain_->Present(vsync_ ? 1 : 0, 0);
         if (FAILED(result)) {

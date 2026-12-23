@@ -227,21 +227,22 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
                 if(activeWindow==window)throw std::runtime_error("Panel is not detached: "+id);
                 PostMessageW(activeWindow,WM_CLOSE,0,0);pause(300);
                 if(!IsWindow(window))throw std::runtime_error("Closing a panel closed the editor");
-            } else if(op=="typed") {
-                std::string name,expected;row>>std::quoted(name)>>std::quoted(expected);region("command:play");
+            } else if(op=="typed" || op=="binding") {
+                std::string name,expected;row>>std::quoted(name)>>std::quoted(expected);region("toolbar.play");
                 std::ifstream file(snapshot);std::string item;bool found=false;
                 while(std::getline(file,item)) {
                     std::istringstream value(item);std::string kind,key,text;value>>kind>>std::quoted(key)>>std::quoted(text);
-                    if(kind!="typed"||key!=name)continue;
+                    if(kind!=op||key!=name)continue;
                     if(text==expected){found=true;break;}
+                    if(op=="binding")break;
                     std::istringstream actual(text),wanted(expected);double a=0,b=0;bool same=true;int count=0;
                     while(wanted>>b){if(!(actual>>a)||std::abs(a-b)>1e-5*std::max(1.0,std::abs(b))){same=false;break;}++count;}
                     actual>>std::ws;wanted>>std::ws;
                     found=same&&count>0&&actual.eof()&&wanted.eof();
                 }
-                if(!found)throw std::runtime_error("Typed property mismatch: "+name+" expected "+expected);
+                if(!found)throw std::runtime_error(op+" mismatch: "+name+" expected "+expected);
             } else if(op=="remember-property" || op=="property-changed" || op=="property-unchanged") {
-                std::string name;row>>std::quoted(name);region("command:play");
+                std::string name;row>>std::quoted(name);region("toolbar.play");
                 std::ifstream current(snapshot);std::string text,key,value;bool found=false;
                 while(std::getline(current,text)) {std::istringstream fields(text);fields>>key;if(key!="typed")continue;fields>>std::quoted(key)>>std::quoted(value);if(key==name){found=true;break;}}
                 if(!found)throw std::runtime_error("No typed property: "+name);
@@ -280,14 +281,14 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
                 }
             } else if(op=="wheel") {int delta=0;row>>delta;mouse(MOUSEEVENTF_WHEEL,static_cast<DWORD>(delta*WHEEL_DELTA));}
             else if(op=="resize") {std::wstring size;std::string token;row>>token;size.assign(token.begin(),token.end());Size value{};if(!parse_size(size,value)||!resize_client(window,value))throw std::runtime_error("Resize failed");}
-            else if(op=="capture") {std::string name;row>>name;region("command:play");capture(name);}
+            else if(op=="capture") {std::string name;row>>name;region("toolbar.play");capture(name);}
             else if(op=="exists"||op=="missing") {std::string path;row>>std::quoted(path);const bool exists=std::filesystem::exists(std::filesystem::u8path(path));if(exists!=(op=="exists"))throw std::runtime_error("Filesystem assertion failed: "+path);}
-            else if(op=="state") {std::string expected;row>>std::quoted(expected);region("command:play");if(lastState.find(expected)==std::string::npos)throw std::runtime_error("State assertion failed: "+expected+"; "+lastState);}
-            else if(op=="object-name") {std::string expected;row>>std::quoted(expected);region("command:play");if(lastObject!=expected)throw std::runtime_error("Object name mismatch: expected "+expected+", got "+lastObject);}
-            else if(op=="remember-camera") {region("command:play");rememberedCamera=lastCamera;if(rememberedCamera.empty())throw std::runtime_error("No active camera");}
-            else if(op=="camera-changed") {region("command:play");if(lastCamera==rememberedCamera || lastCamera.empty())throw std::runtime_error("Camera did not change");}
+            else if(op=="state") {std::string expected;row>>std::quoted(expected);region("toolbar.play");if(lastState.find(expected)==std::string::npos)throw std::runtime_error("State assertion failed: "+expected+"; "+lastState);}
+            else if(op=="object-name") {std::string expected;row>>std::quoted(expected);region("toolbar.play");if(lastObject!=expected)throw std::runtime_error("Object name mismatch: expected "+expected+", got "+lastObject);}
+            else if(op=="remember-camera") {region("toolbar.play");rememberedCamera=lastCamera;if(rememberedCamera.empty())throw std::runtime_error("No active camera");}
+            else if(op=="camera-changed") {region("toolbar.play");if(lastCamera==rememberedCamera || lastCamera.empty())throw std::runtime_error("Camera did not change");}
             else if(op=="camera-look" || op=="camera-pan-plane") {
-                region("command:play");
+                region("toolbar.play");
                 const auto parse=[](const std::string& line) {std::istringstream in(line);std::string key;in>>key;std::array<double,7> v{};for(auto& x:v)in>>x;return v;};
                 const auto before=parse(rememberedCamera),after=parse(lastCamera);
                 double movement=0,rotation=0;for(int i=0;i<3;++i)movement+=std::pow(after[i]-before[i],2);for(int i=3;i<7;++i)rotation+=std::pow(after[i]-before[i],2);
@@ -303,7 +304,7 @@ bool run_interaction_script(HWND window, const std::filesystem::path& script,
                 if(at!=std::string::npos) {std::istringstream value(lastState.substr(at+12));value>>width>>separator>>height;}
                 if(separator!='x' || std::abs(width-(r.right-r.left))>1 || std::abs(height-(r.bottom-r.top))>1)throw std::runtime_error("World framebuffer does not match physical viewport pixels");
             }
-            else if(op=="scroll-min" || op=="scroll-max") {float bound=0;row>>bound;region("command:play");const auto i=lastState.find(" scroll=");if(i==std::string::npos)throw std::runtime_error("No scroll state");const auto value=std::stof(lastState.substr(i+8));if(op=="scroll-min" ? value<bound : value>bound)throw std::runtime_error("Scroll assertion failed: "+std::to_string(value));}
+            else if(op=="scroll-min" || op=="scroll-max") {float bound=0;row>>bound;region("toolbar.play");const auto i=lastState.find(" scroll=");if(i==std::string::npos)throw std::runtime_error("No scroll state");const auto value=std::stof(lastState.substr(i+8));if(op=="scroll-min" ? value<bound : value>bound)throw std::runtime_error("Scroll assertion failed: "+std::to_string(value));}
             else throw std::runtime_error("Unknown script command: "+op);
             pause(120);
             log << "{\"step\":"<<step<<",\"action\":"<<std::quoted(line)<<",\"ok\":true}\n";

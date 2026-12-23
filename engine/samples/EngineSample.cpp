@@ -317,8 +317,6 @@ int main(int argc, char** argv) {
 
     shinkou::render::TextureDesc colorDesc{engine.window().width(), engine.window().height(), 1, 1, editorRequested?"bgra8":"rgba16f", true, false, {}};
     colorDesc.hdr=!editorRequested;
-    shinkou::render::TextureDesc depthDesc{engine.window().width(), engine.window().height(), 1, 1, "d24s8", false, false, {}};
-    depthDesc.depthStencil = true;
     shinkou::render::TextureDesc spriteDesc{256, 256, 1, 1, "rgba8", false, false, {}};
     // Keep the sample scene visibly non-empty on every backend. An
     // uninitialized shader-readable texture is not a valid editor preview
@@ -348,8 +346,6 @@ int main(int argc, char** argv) {
         vertexDesc.initialData.resize(sizeof(pbrVertices));std::memcpy(vertexDesc.initialData.data(),pbrVertices,sizeof(pbrVertices));
     }
     const shinkou::render::BufferDesc indexDesc{sizeof(triangleIndices), sizeof(std::uint32_t), false, true, indexData};
-    const auto color = engine.renderer().create_texture(colorDesc);
-    const auto depth = engine.renderer().create_depth_stencil(depthDesc);
     const auto spriteTexture = engine.renderer().create_texture(spriteDesc);
     const auto spriteSampler = engine.renderer().create_sampler({"linear", "repeat", "repeat", "repeat", 1.0f, false});
     const auto vertexBuffer = engine.renderer().create_buffer(vertexDesc);
@@ -426,12 +422,6 @@ int main(int argc, char** argv) {
     meshPipelineDescription.colorFormat = colorDesc.format;
     const auto meshPipeline = engine.renderer().create_pipeline(meshPipelineDescription);
     const auto material = engine.renderer().create_material({"sample_material", pipeline, {{"albedo", spriteTexture, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
-    auto displayPipelineDescription=pipelineDescription;
-    displayPipelineDescription.sampleCount=1;
-    displayPipelineDescription.name="sample_present_pipeline";displayPipelineDescription.colorFormat="bgra8";
-    const auto displayPipeline=engine.renderer().create_pipeline(displayPipelineDescription);
-    const auto presentMaterial = engine.renderer().create_material({"present_material", displayPipeline, {{"color", color, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
-
     auto meshMaterial = engine.renderer().create_material({"mesh_material", meshPipeline, {{"albedo", spriteTexture, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false});
     if (!editorRequested) {
         shinkou::render::PbrMaterialDesc pbr;
@@ -476,69 +466,12 @@ int main(int argc, char** argv) {
     engine.world().ecs().emplace<shinkou::render::TransformComponent>(cameraEntity, cameraTransform);
     engine.world().ecs().emplace<shinkou::render::CameraComponent>(cameraEntity, shinkou::render::CameraComponent{});
 
-    shinkou::render::RenderScene renderScene;
-    shinkou::render::ForwardRenderer forwardRenderer;
-    const shinkou::render::MaterialDesc presentDescription{"present_material", displayPipeline,
-        {{"color", color, shinkou::render::DescriptorType::Texture, 0, 0}, {"sampler", spriteSampler, shinkou::render::DescriptorType::Sampler, 1, 0}}, false};
-    shinkou::render::SceneFrameData editorPresentFrame;
-    editorPresentFrame.cameraPositionAndFlags[3] = 2.0f;
-    std::vector<std::uint8_t> editorPresentSceneBytes(sizeof(editorPresentFrame));
-    std::memcpy(editorPresentSceneBytes.data(), &editorPresentFrame, editorPresentSceneBytes.size());
-    shinkou::render::BufferDesc editorPresentSceneDescription{
-        sizeof(editorPresentFrame), sizeof(float) * 4, false, false, editorPresentSceneBytes};
-    editorPresentSceneDescription.uniformBuffer = true;
-    const auto editorPresentScene = engine.renderer().create_buffer(editorPresentSceneDescription);
-    shinkou::render::ObjectFrameData editorPresentObjectFrame;
-    std::vector<std::uint8_t> editorPresentObjectBytes(sizeof(editorPresentObjectFrame));
-    std::memcpy(editorPresentObjectBytes.data(), &editorPresentObjectFrame, editorPresentObjectBytes.size());
-    shinkou::render::BufferDesc editorPresentObjectDescription{
-        sizeof(editorPresentObjectFrame), sizeof(float) * 4, false, false, editorPresentObjectBytes};
-    editorPresentObjectDescription.uniformBuffer = true;
-    const auto editorPresentObject = engine.renderer().create_buffer(editorPresentObjectDescription);
-    bool temporalSubmitted=false;
+    bool temporalSubmitted = false;
     std::string pipelineError;
-    engine.set_render_callback([&, color, colorDesc, depth, depthDesc, presentMaterial, presentDescription,
-                                editorPresentScene, editorPresentSceneDescription,
-                                editorPresentObject, editorPresentObjectDescription](
-        shinkou::render::Renderer& renderer, shinkou::World& world, shinkou::Seconds frameSeconds, shinkou::FrameIndex) {
-        if (editorRequested) {
-            // Native editor viewports render the current World into their own
-            // pixel-sized targets. Retained fallback keeps the legacy seam.
-            if (renderer.capabilities().supportsImGui) return;
-            // Editor mode still renders the world, but the Renderer will apply
-            // the EditorLayer-provided RenderView viewport/scissor before
-            // executing these passes. The rest of the swapchain remains owned
-            // by the editor shell and retained editor overlay.
-            float sceneAspect = static_cast<float>(colorDesc.width) /
-                static_cast<float>(std::max<std::uint32_t>(1u, colorDesc.height));
-            const auto& editorViewport = renderer.editor_viewport();
-            if (editorViewport.enabled && editorViewport.viewport.width > 1.0f &&
-                editorViewport.viewport.height > 1.0f) {
-                sceneAspect = editorViewport.viewport.width / editorViewport.viewport.height;
-            }
-            renderScene.extract(world, renderer,
-                sceneAspect);
-            forwardRenderer.build(renderer, renderScene, color, colorDesc, depth, depthDesc);
-            auto& graph = renderer.graph();
-            graph.import_resource(presentMaterial, presentDescription);
-            graph.import_resource(editorPresentScene, editorPresentSceneDescription);
-            graph.import_resource(editorPresentObject, editorPresentObjectDescription);
-            graph.add_pass("editor_scene_present", {
-                {color, shinkou::render::ResourceUsage::ShaderRead},
-                {presentMaterial, shinkou::render::ResourceUsage::ShaderRead},
-                {editorPresentScene, shinkou::render::ResourceUsage::UniformBuffer},
-                {editorPresentObject, shinkou::render::ResourceUsage::UniformBuffer}
-            }, [color, presentMaterial, editorPresentScene, editorPresentObject,
-                width = static_cast<float>(colorDesc.width), height = static_cast<float>(colorDesc.height)](
-                auto& backend, const auto&) {
-                if (!backend.bind_editor_render_target({}, {}, false)) return;
-                backend.bind_material(presentMaterial);
-                backend.bind_uniform_buffer(editorPresentScene, 2, 0);
-                backend.bind_uniform_buffer(editorPresentObject, 3, 0);
-                backend.draw_sprite({color, {0.0f, 0.0f}, {width, height}, 0.0f});
-            }, shinkou::render::RenderQueue::Graphics, true, false);
-            return;
-        }
+    engine.set_render_callback([&](shinkou::render::Renderer& renderer, shinkou::World& world,
+                                   shinkou::Seconds frameSeconds, shinkou::FrameIndex) {
+        // The editor owns both offscreen world views and their final composite.
+        if (editorRequested) return;
         if (temporalSubmitted) standardPipeline.complete_frame(renderer.last_error().empty());
         const auto width = engine.window().width(), height = engine.window().height();
         temporalSubmitted = false;
@@ -603,10 +536,8 @@ int main(int argc, char** argv) {
         }
     }
     if (bindlessTable) engine.renderer().destroy_bindless_table(bindlessTable);
-    engine.renderer().destroy_resource(presentMaterial);
     engine.renderer().destroy_resource(material);
     engine.renderer().destroy_resource(persistentTexture);
-    engine.renderer().destroy_resource(displayPipeline);
     engine.renderer().destroy_resource(meshMaterial);
     engine.renderer().destroy_resource(meshPipeline);
     engine.renderer().destroy_resource(meshVertexShader);
@@ -617,10 +548,6 @@ int main(int argc, char** argv) {
     engine.renderer().destroy_resource(vertexBuffer);
     engine.renderer().destroy_resource(spriteTexture);
     engine.renderer().destroy_resource(spriteSampler);
-    engine.renderer().destroy_resource(editorPresentObject);
-    engine.renderer().destroy_resource(editorPresentScene);
-    engine.renderer().destroy_resource(depth);
-    engine.renderer().destroy_resource(color);
     const auto capabilities = engine.renderer().capabilities();
     const auto stats = engine.renderer().stats();
     std::cout << "device-ready=" << capabilities.deviceReady

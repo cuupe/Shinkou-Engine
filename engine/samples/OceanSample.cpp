@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -13,14 +14,8 @@
 #include <vector>
 
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
+#include "shinkou/debug/GameDebugOverlay.h"
 #include <imgui.h>
-#if defined(_WIN32)
-#include <backends/imgui_impl_dx11.h>
-#include <backends/imgui_impl_dx12.h>
-#endif
-#if defined(SHINKOU_WITH_VULKAN)
-#include <backends/imgui_impl_vulkan.h>
-#endif
 #endif
 
 namespace {
@@ -170,38 +165,9 @@ void normalize_settings(OceanSettings& settings) {
 }
 
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-void begin_imgui_frame(shinkou::Engine& engine, shinkou::render::Renderer& renderer,
-                       float deltaSeconds) {
-    auto& io = ImGui::GetIO();
-    const auto& mouse = engine.input().mouse();
-    io.DisplaySize = ImVec2(static_cast<float>(engine.window().width()),
-                            static_cast<float>(engine.window().height()));
-    io.DeltaTime = std::clamp(deltaSeconds, 1.0f / 1000.0f, 0.1f);
-    io.FontGlobalScale = std::clamp(engine.window().dpi_scale(), 0.75f, 2.0f);
-    io.MousePos = ImVec2(mouse.position.x, mouse.position.y);
-    io.MouseDown[0] = mouse.buttons[1];
-    io.MouseDown[1] = mouse.buttons[3];
-    io.MouseDown[2] = mouse.buttons[2];
-    io.MouseDown[3] = mouse.buttons[4];
-    io.MouseDown[4] = mouse.buttons[5];
-    io.MouseWheel = mouse.wheel.y;
-    io.MouseWheelH = mouse.wheel.x;
-#if defined(_WIN32)
-    if (renderer.capabilities().api == BackendApi::DirectX11)
-        ImGui_ImplDX11_NewFrame();
-    else if (renderer.capabilities().api == BackendApi::DirectX12)
-        ImGui_ImplDX12_NewFrame();
-#endif
-#if defined(SHINKOU_WITH_VULKAN)
-    if (renderer.capabilities().api == BackendApi::Vulkan)
-        ImGui_ImplVulkan_NewFrame();
-#endif
-    ImGui::NewFrame();
-}
-
 void draw_ocean_controls(OceanSettings& settings, CameraState& camera, BackendApi api) {
     ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(330.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(438.0f, 0.0f), ImGuiCond_FirstUseEver);
     ImGui::Begin("Ocean Controls");
     ImGui::Text("Backend: %s   Target: 60 FPS", backend_name(api));
     ImGui::Text("Right-drag the viewport to orbit the camera");
@@ -392,17 +358,9 @@ int main(int argc, char** argv) {
     }
 
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-    ImGui::CreateContext();
-    ImGui::StyleColorsDark();
-    ImGui::GetIO().IniFilename = nullptr;
-    ImGui::GetIO().BackendPlatformName = "ShinkouInput";
-    ImGui::GetIO().BackendRendererName = backend_name(api);
-    ImGui::GetStyle().WindowRounding = 6.0f;
-    ImGui::GetStyle().FrameRounding = 4.0f;
-    if (!engine.renderer().initialize_imgui()) {
-        std::cerr << "ocean ImGui renderer initialization failed: "
-                  << engine.renderer().last_error() << '\n';
-        ImGui::DestroyContext();
+    shinkou::debug::GameDebugOverlay debug;
+    if (!debug.initialize(engine.renderer(), engine.window().native_handle())) {
+        std::cerr << "Ocean debug overlay initialization failed\n";
         engine.shutdown();
         return 2;
     }
@@ -411,8 +369,7 @@ int main(int argc, char** argv) {
     OceanRenderResources resources;
     if (!create_ocean_resources(engine, api, resources)) {
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-        engine.renderer().shutdown_imgui();
-        ImGui::DestroyContext();
+        debug.shutdown();
 #endif
         engine.shutdown();
         return 3;
@@ -422,8 +379,7 @@ int main(int argc, char** argv) {
     if (!frameDescription) {
         std::cerr << "ocean frame buffer description is unavailable\n";
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-        engine.renderer().shutdown_imgui();
-        ImGui::DestroyContext();
+        debug.shutdown();
 #endif
         engine.shutdown();
         return 4;
@@ -440,11 +396,14 @@ int main(int argc, char** argv) {
         shinkou::FrameIndex) {
         elapsedTime += std::max(dt, 0.0f);
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-        begin_imgui_frame(engine, renderer, static_cast<float>(dt));
-        draw_ocean_controls(settings, camera, api);
-        update_camera_from_mouse(engine, camera);
-        ImGui::Render();
-        renderer.set_imgui_draw_data(ImGui::GetDrawData());
+        if (debug.begin_frame()) {
+            draw_ocean_controls(settings, camera, api);
+            update_camera_from_mouse(engine, camera);
+            debug.end_frame();
+            // Auto-sized panels have no vertices on their measuring frame.
+            if (engine.frame_index() == 1 && std::getenv("SHINKOU_UI_CAPTURE_PATH"))
+                renderer.request_ui_capture();
+        }
 #endif
         normalize_settings(settings);
         const auto width = std::max<std::uint32_t>(engine.window().width(), 1u);
@@ -505,8 +464,7 @@ int main(int argc, char** argv) {
     const bool ran = engine.run(requested_frames(argc, argv));
     const auto error = engine.renderer().last_error();
 #if defined(SHINKOU_OCEAN_WITH_IMGUI)
-    engine.renderer().shutdown_imgui();
-    ImGui::DestroyContext();
+    debug.shutdown();
 #endif
     engine.shutdown();
     if (!ran) {

@@ -67,7 +67,7 @@ bool EditorViewportGrid::record(render::Renderer &renderer, const render::Render
         pipeline.cullMode = "none";
         pipeline.depthWrite = false;
         pipeline.alphaBlend = true;
-        // The view is later sampled by ImGui with alpha blending. Grid
+        // The view is later sampled by the editor compositor with alpha blending. Grid
         // coverage affects RGB only; keep the world image fully opaque.
         render::BlendAttachmentState blend;
         blend.enabled = true;

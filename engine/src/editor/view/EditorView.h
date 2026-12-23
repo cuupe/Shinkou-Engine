@@ -1,0 +1,184 @@
+#pragma once
+#include "EditorSurface.h"
+#include "EditorWindowInput.h"
+#include "shinkou/World.h"
+#include "shinkou/editor/EditorHierarchy.h"
+#include "shinkou/editor/EditorLayer.h"
+#include "shinkou/editor/EditorLocalization.h"
+#include "shinkou/editor/EditorWorldViewport.h"
+#include "shinkou/input/InputSystem.h"
+#include <unordered_set>
+
+namespace shinkou::editor {
+class EditorView final {
+    using Box = ui::Rect;
+    using Color = ui::ThemeColor;
+    using Click = std::function<void(World &)>;
+    using Setter = std::function<bool(std::string)>;
+    struct Control {
+        Box rect;
+        std::string id;
+        Click click;
+    };
+    struct Scroll {
+        Box rect;
+        float offset{}, limit{};
+    };
+    struct Edit {
+        std::string id, text, original;
+        Setter commit;
+        bool live = false, selected = true, invalid = false;
+        size_t cursor = std::string::npos;
+        void replace(std::string_view value);
+        void move(EditorKey key);
+    };
+    EditorLayer &e;
+    EditorSurface surface;
+    EditorWindowInput windowInput;
+    ui::UiRenderList canvas{512};
+    EditorLocalization language;
+    EditorHierarchy hierarchy;
+    EditorUiPerformance stats;
+    std::vector<render::RenderPassTiming> timings;
+    std::array<EditorWorldViewport, 2> views;
+    DockRect area{}, scene{};
+    DockLayoutOptions options{};
+    std::optional<DockNodePath> splitter;
+    EditorInputFrame keys;
+    EditorInputContext context = EditorInputContext::Scene;
+    std::vector<Control> controls;
+    std::unordered_map<std::string, Scroll> scroll;
+    std::unordered_map<std::string, Box> qa;
+    std::vector<EditorMenuItemModel> menuItems;
+    std::string menuLanguage, pressed, focus, dragAsset, renamePath, assetTab = "preview", query,
+                                                                     confirmDelete;
+    Edit edit;
+    Box clip{};
+    ui::Vec2 mouse{}, start{};
+    std::string cameraButton;
+    std::string bindingCapture, bindingError;
+    bool shortcutSettings = false;
+    std::uint64_t menuRevision{};
+    void shortcuts(Box r);
+    void capture_binding(EditorKey);
+    void set_binding(EditorKeyBinding);
+    bool qaEnabled = false, showCommands = false, dragged = false, showComponents = false;
+    float font = 14, row = 26, scale = 1;
+    std::size_t texts = 0, visibleAssets = 0;
+    struct Palette {
+        Color window, panel, raised, line, fg, dim, accent, selected, onAccent, warning, success;
+    } c;
+    std::string tr(std::string_view en) const {
+        return std::string(language.text(en));
+    }
+    std::string label(const char *en, const char *zh) const {
+        return language.is_chinese() ? zh : en;
+    }
+    static Box rect(DockRect d) {
+        return {d.x, d.y, d.width, d.height};
+    }
+    void update_menu();
+    void text(Box, std::string_view, Color, ui::TextAlign align = ui::TextAlign::Start,
+              float size = 0);
+    void control(Box, std::string, Click);
+    void button(Box, std::string, std::string, Click, bool selected = false, bool enabled = true);
+    void field(Box, std::string, std::string, Setter, bool live = false, std::string hint = {});
+    void command(Box, std::string, std::string, EditorCommand, std::string target = {},
+                 bool selected = false);
+    float scrolling(std::string id, Box r, float content);
+    void finish(bool cancel);
+    std::unordered_set<ComponentId> collapsed;
+    struct Scrub {
+        std::string id;
+        float initial, step;
+        Setter apply;
+    };
+    std::unordered_map<std::string, Scrub> scrubs;
+    std::optional<Scrub> activeScrub;
+    ObjectId inspected{};
+    std::uint64_t drawCalls{}, previousDraws{};
+    void key(EditorKey, World &);
+    void pointer(const input::InputEvent &, World &);
+    const Control *hit() const;
+    void toolbar(float);
+    void panel(const DockPanelLayout &, render::Renderer &, World &, Seconds, FrameIndex);
+    void tree(Box);
+    void assets(Box);
+    void inspector(Box);
+    void preview(Box);
+    void tools(Box, const std::string &, render::Renderer &);
+    void commands(float, float);
+    void viewport_panel(Box, bool, render::Renderer &, World &, Seconds);
+    void gizmo(Box, World &);
+    struct AxisDrag {
+        std::string id;
+        PropertyValue base;
+        math::Vec2 direction;
+        int axis{};
+        float units{};
+    };
+    std::optional<AxisDrag> axis;
+    std::unordered_map<std::string, AxisDrag> handles;
+    void change_axis(float);
+
+  public:
+    explicit EditorView(EditorLayer &owner) : e(owner), language(owner.layout_.language) {
+        update_menu();
+        windowInput.attach(e.nativeWindow_);
+    }
+    void capture_render_stats(const render::Renderer &r) {
+        timings = r.graph().pass_timings();
+        auto total = r.stats().drawCalls;
+        drawCalls = total >= previousDraws ? total - previousDraws : total;
+        previousDraws = total;
+    }
+    void process_input(const input::InputSystem &, World &);
+    void draw(render::Renderer &, World &, Seconds, FrameIndex);
+    bool menu_command(std::uint32_t, World &);
+    void shutdown(render::Renderer *);
+    void set_qa_enabled(bool value) {
+        qaEnabled = value;
+        qa.clear();
+    }
+    const auto &regions() const {
+        return qa;
+    }
+    const auto &performance() const {
+        return stats;
+    }
+    auto draw_commands() const {
+        return canvas.size();
+    }
+    auto labeled_controls() const {
+        return texts;
+    }
+    auto visible_assets() const {
+        return visibleAssets;
+    }
+    auto world_model_cache_count() const {
+        return views[0].cached_model_count() + views[1].cached_model_count();
+    }
+    DockRect viewport() const {
+        return scene;
+    }
+    float asset_scroll() const {
+        const auto it = scroll.find("assets");
+        return it == scroll.end() ? 0 : it->second.offset;
+    }
+    const auto &focused() const {
+        return edit.id.empty() ? focus : edit.id;
+    }
+    const auto &asset_tab() const {
+        return assetTab;
+    }
+    const auto &asset_edit_target() const {
+        return renamePath;
+    }
+    float font_pixels() const {
+        return font * scale;
+    }
+    std::string framebuffer_size() const {
+        return std::to_string(int(e.displayWidth_)) + "x" + std::to_string(int(e.displayHeight_));
+    }
+};
+} // namespace shinkou::editor

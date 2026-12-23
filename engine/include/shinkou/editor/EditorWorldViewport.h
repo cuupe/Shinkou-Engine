@@ -24,7 +24,7 @@ void navigate_editor_camera(render::CameraComponent &camera, math::Transform &tr
                             float physicalHeight, float dpiScale, float &focusDistance) noexcept;
 
 // Each docked view owns its framebuffer and frame uniforms. The world image
-// is sampled by ImGui at native pixel density, independently of the swapchain.
+// is sampled by the editor compositor at native pixel density, independently of the swapchain.
 class EditorWorldViewport final {
     render::ResourceHandle color_{}, depth_{};
     render::TextureDesc colorDesc_{}, depthDesc_{};
