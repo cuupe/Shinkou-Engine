@@ -1977,6 +1977,7 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         break;
     case EditorCommand::ToggleCompact:
         layout_.compactControls = !layout_.compactControls;
+        styleConfig_.compactControls = layout_.compactControls;
         break;
     case EditorCommand::ToggleDocking:
         layout_.allowDocking = !layout_.allowDocking;
@@ -1985,6 +1986,7 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         PropertyValue v;
         if (parse_property_text(PropertyType::Number, target, v)) {
             layout_.uiScale = std::clamp(static_cast<float>(std::get<double>(v)), 0.5f, 3.0f);
+            styleConfig_.uiScale = layout_.uiScale;
         }
         break;
     }
@@ -2139,9 +2141,11 @@ void EditorLayer::request_file_scan() {
         return;
     const auto generation = fileScanGeneration_;
     const auto directory = assetBrowser_.directory;
+    const auto baseline = fileScanBaselineReady_ ? fileScanBaselineScope_ : std::string{};
+    const bool ready = fileScanBaselineReady_;
     auto scanner = fileSystem_;
     fileScanFuture_ = std::async(
-        std::launch::async, [generation, directory, scanner = std::move(scanner)]() mutable {
+        std::launch::async, [generation, directory, ready, baseline, scanner = std::move(scanner)]() mutable {
             AsyncFileScan result;
             result.generation = generation;
             result.scope = directory.lexically_normal() == std::filesystem::path(".")
@@ -2150,12 +2154,17 @@ void EditorLayer::request_file_scan() {
             // A project root without an assets folder stays cheap to open.
             // Once the user enters a directory, that directory is scanned
             // recursively so Tree view can represent its real hierarchy.
-            const auto scan = scanner.scan(directory, !directory.empty(), 32768);
-            result.entries = scan.entries;
-            result.changes = scan.changes;
+            auto scan = scanner.scan(directory, !directory.empty(), 131072);
             result.complete = scan.complete;
             result.error = scan.truncated ? "File scan entry limit reached" : scan.error;
-            result.index = EditorAssetIndex::build(result.entries, generation);
+            // On a steady poll keep the published file order and both indices
+            // intact. The temporary scan entries are released on this worker.
+            if (!ready || baseline != result.scope || (scan.complete && !scan.changes.empty())) {
+                result.entries = std::move(scan.entries);
+                result.changes = std::move(scan.changes);
+                result.browserIndex = EditorAssetBrowser::build_index(result.entries);
+                result.index = EditorAssetIndex::build(result.entries, generation);
+            }
             result.service = std::move(scanner);
             return result;
         });
@@ -2185,11 +2194,16 @@ void EditorLayer::set_asset_directory(std::filesystem::path directory) {
                       : "Opened " + assetBrowser_.directory.generic_string();
 }
 
+void EditorLayer::clear_manifest_data() {
+    assetManifest_.reset();
+    modelManifestIndex_.clear();
+    audioInspectorChoices_.reset();
+}
+
 void EditorLayer::reset_asset_manifest(std::string status) {
     ++assetManifestGeneration_;
     assetManifestDirty_ = true;
-    assetManifest_.reset();
-    audioInspectorChoices_.reset();
+    clear_manifest_data();
     assetManifestStatus_ = std::move(status);
 }
 
@@ -2517,6 +2531,9 @@ void EditorLayer::request_asset_manifest_scan() {
                     }
                 }
                 auto entries = system->scan_sources();
+                for (std::size_t i = 0; i < entries.size(); ++i)
+                    if (entries[i].key.type == "model")
+                        result.models.emplace(entries[i].id, i);
                 result.entries = std::make_shared<const std::vector<assets::AssetManifestEntry>>(
                     std::move(entries));
             } catch (const std::exception &error) {
@@ -2543,20 +2560,17 @@ void EditorLayer::poll_asset_manifest_scan() {
         result = assetManifestFuture_.get();
     } catch (const std::exception &error) {
         assetManifestDirty_ = false;
-        assetManifest_.reset();
-        audioInspectorChoices_.reset();
+        clear_manifest_data();
         assetManifestStatus_ = "AssetSystem manifest failed: " + std::string(error.what());
         return;
     } catch (...) {
         assetManifestDirty_ = false;
-        assetManifest_.reset();
-        audioInspectorChoices_.reset();
+        clear_manifest_data();
         assetManifestStatus_ = "AssetSystem manifest failed";
         return;
     }
     if (assetSystemRootNeedsRestart_) {
-        assetManifest_.reset();
-        audioInspectorChoices_.reset();
+        clear_manifest_data();
         assetManifestStatus_ = "AssetSystem root changed; restart editor to reconnect resources";
         return;
     }
@@ -2567,8 +2581,7 @@ void EditorLayer::poll_asset_manifest_scan() {
     }
     if (!result.error.empty() || !result.entries) {
         assetManifestDirty_ = false;
-        assetManifest_.reset();
-        audioInspectorChoices_.reset();
+        clear_manifest_data();
         assetManifestStatus_ = result.error.empty()
                                    ? "AssetSystem manifest failed"
                                    : "AssetSystem manifest failed: " + result.error;
@@ -2577,6 +2590,7 @@ void EditorLayer::poll_asset_manifest_scan() {
         return;
     }
     assetManifest_ = std::move(result.entries);
+    modelManifestIndex_ = std::move(result.models);
     std::vector<EditorInspectorChoice> audioChoices;
     audioChoices.reserve(std::min<std::size_t>(assetManifest_->size(), 256));
     for (const auto &entry : *assetManifest_) {
@@ -3738,6 +3752,22 @@ void EditorLayer::poll_model_scene_assets() {
     }
 }
 
+void EditorLayer::index_scene_objects(const World &world) {
+    if (indexedWorld_ == world.instance_id() && indexedComposition_ == world.composition_revision())
+        return;
+    ui::UiTimer timer(ui::UiStage::Index);
+    primitiveOwners_.clear();
+    referenceOwners_.clear();
+    world.each_game_object([this](const GameObject &object) {
+        if (object.has_component<components::PrimitiveMeshComponent>())
+            primitiveOwners_.push_back(object.id());
+        if (object.has_component<AssetReferenceComponent>())
+            referenceOwners_.push_back(object.id());
+    });
+    indexedWorld_ = world.instance_id();
+    indexedComposition_ = world.composition_revision();
+}
+
 void EditorLayer::sync_model_scene_assets(const World &world) {
     for (auto &[assetId, record] : modelSceneAssets_) {
         (void)assetId;
@@ -3751,10 +3781,8 @@ void EditorLayer::sync_model_scene_assets(const World &world) {
     const auto manifest_for = [this](assets::AssetId id) -> const assets::AssetManifestEntry * {
         if (!assetManifest_ || id == 0)
             return nullptr;
-        for (const auto &entry : *assetManifest_)
-            if (entry.id == id && entry.key.type == "model")
-                return &entry;
-        return nullptr;
+        const auto it = modelManifestIndex_.find(id);
+        return it == modelManifestIndex_.end() ? nullptr : &(*assetManifest_)[it->second];
     };
     const auto source_stamp_for = [](const assets::AssetManifestEntry &entry) noexcept {
         if (entry.sourceHash != 0)
@@ -3770,69 +3798,75 @@ void EditorLayer::sync_model_scene_assets(const World &world) {
         return value;
     };
 
-    world.each_game_object([&](const GameObject &object) {
-        const auto *reference = object.get_component<AssetReferenceComponent>();
-        if (!reference || reference->asset_id() == 0 || reference->path().empty())
-            return;
-        const auto *manifest = manifest_for(reference->asset_id());
-        if (!manifest)
-            return;
-        const auto path = reference->path();
-        const auto sourceStamp = source_stamp_for(*manifest);
-        auto recordIt = modelSceneAssets_.find(reference->asset_id());
-        if (recordIt == modelSceneAssets_.end()) {
-            recordIt =
-                modelSceneAssets_.emplace(reference->asset_id(), AsyncModelSceneAsset{}).first;
-        }
-        auto &record = recordIt->second;
-        record.active = true;
-        const bool sourceChanged = record.path != path || record.sourceStamp != sourceStamp;
-        if (sourceChanged) {
-            if (record.future.valid()) {
-                if (record.cancel)
-                    record.cancel->store(true, std::memory_order_relaxed);
-                record.status = "Reloading model scene asset...";
-                return;
+    if (!modelManifestIndex_.empty()) {
+        for (auto id : referenceOwners_) {
+            const auto *owner = world.find_object(id);
+            if (!owner || owner->destroy_requested())
+                continue;
+            const auto &object = *owner;
+            const auto *reference = object.get_component<AssetReferenceComponent>();
+            if (!reference || reference->asset_id() == 0 || reference->path().empty())
+                continue;
+            const auto *manifest = manifest_for(reference->asset_id());
+            if (!manifest)
+                continue;
+            const auto path = reference->path();
+            const auto sourceStamp = source_stamp_for(*manifest);
+            auto recordIt = modelSceneAssets_.find(reference->asset_id());
+            if (recordIt == modelSceneAssets_.end()) {
+                recordIt =
+                    modelSceneAssets_.emplace(reference->asset_id(), AsyncModelSceneAsset{}).first;
             }
-            ++record.generation;
-            record.path = path;
-            record.sourceStamp = sourceStamp;
-            record.snapshot.reset();
-            record.status = "Loading model scene asset...";
-        }
-        if (record.snapshot && record.sourceStamp == sourceStamp)
-            return;
-        if (record.future.valid())
-            return;
-
-        const auto generation = record.generation;
-        const auto cancel = std::make_shared<std::atomic_bool>(false);
-        record.cancel = cancel;
-        const auto extension =
-            normalize_extension(std::filesystem::path(path).extension().string());
-        auto sourceFuture = assetSystem_->request({path, "model"}, {false, false, 5});
-        auto scanner = fileSystem_;
-        record.future =
-            std::async(std::launch::async, [generation, sourceStamp, path, cancel, sourceFuture,
-                                            scanner = std::move(scanner), extension]() mutable {
-                const auto loaded = sourceFuture.get();
-                if (!loaded || !loaded.data || !loaded.data->bytes) {
-                    EditorModelPreviewResult result;
-                    result.generation = generation;
-                    result.sourceStamp = sourceStamp;
-                    result.path = path;
-                    result.error = loaded.error.empty()
-                                       ? "AssetSystem did not publish model source bytes"
-                                       : loaded.error;
-                    return result;
+            auto &record = recordIt->second;
+            record.active = true;
+            const bool sourceChanged = record.path != path || record.sourceStamp != sourceStamp;
+            if (sourceChanged) {
+                if (record.future.valid()) {
+                    if (record.cancel)
+                        record.cancel->store(true, std::memory_order_relaxed);
+                    record.status = "Reloading model scene asset...";
+                    continue;
                 }
-                if (extension == ".gltf" || extension == ".glb")
-                    return load_editor_gltf_preview_bytes(scanner, path, *loaded.data->bytes,
-                                                          generation, sourceStamp, cancel.get());
-                return load_editor_obj_preview_bytes(path, *loaded.data->bytes, generation,
-                                                     sourceStamp, cancel.get());
-            });
-    });
+                ++record.generation;
+                record.path = path;
+                record.sourceStamp = sourceStamp;
+                record.snapshot.reset();
+                record.status = "Loading model scene asset...";
+            }
+            if (record.snapshot && record.sourceStamp == sourceStamp)
+                continue;
+            if (record.future.valid())
+                continue;
+
+            const auto generation = record.generation;
+            const auto cancel = std::make_shared<std::atomic_bool>(false);
+            record.cancel = cancel;
+            const auto extension =
+                normalize_extension(std::filesystem::path(path).extension().string());
+            auto sourceFuture = assetSystem_->request({path, "model"}, {false, false, 5});
+            auto scanner = fileSystem_;
+            record.future =
+                std::async(std::launch::async, [generation, sourceStamp, path, cancel, sourceFuture,
+                                                scanner = std::move(scanner), extension]() mutable {
+                    const auto loaded = sourceFuture.get();
+                    if (!loaded || !loaded.data || !loaded.data->bytes) {
+                        EditorModelPreviewResult result;
+                        result.generation = generation;
+                        result.sourceStamp = sourceStamp;
+                        result.path = path;
+                        result.error = loaded.error.empty()
+                                           ? "AssetSystem did not publish model source bytes"
+                                           : loaded.error;
+                        return result;
+                    }
+                    if (extension == ".gltf" || extension == ".glb")
+                        return load_editor_gltf_preview_bytes(scanner, path, *loaded.data->bytes,
+                                                              generation, sourceStamp, cancel.get());
+                    return load_editor_obj_preview_bytes(path, *loaded.data->bytes, generation,
+                                                         sourceStamp, cancel.get());
+                });
+        }
+    }
 
     // A completed inactive request can now be reclaimed. Running requests are
     // retained until a later poll so their futures are always drained safely.
@@ -4435,12 +4469,21 @@ void EditorLayer::consume_file_scan() {
         // directory. A first bounded scan may still display its partial list.
         if (fileScanBaselineReady_ && result.scope == fileScanBaselineScope_)
             return;
+        // Publishing a partial list for another directory replaces the visible
+        // index. Returning to the previous directory must publish it again,
+        // even when the scanner still has an unchanged snapshot for it.
+        fileScanBaselineReady_ = false;
+    }
+    if (!result.index) {
+        collect_external_file_changes(result.changes);
+        assetsDirty_ = false;
+        request_asset_preview();
+        return;
     }
     projectFiles_ = std::move(result.entries);
     assetIndex_ = std::move(result.index);
-    if (!result.changes.empty() || !result.complete || !fileScanBaselineReady_ ||
-        result.scope != fileScanBaselineScope_)
-        ++projectFilesRevision_;
+    ++projectFilesRevision_;
+    assetBrowser_.publish(std::move(result.browserIndex), projectFilesRevision_);
     if (result.complete && (!fileScanBaselineReady_ || result.scope != fileScanBaselineScope_)) {
         fileScanBaselineReady_ = true;
         fileScanBaselineScope_ = result.scope;
@@ -5369,6 +5412,7 @@ void EditorLayer::draw(render::Renderer &renderer, World &world, Seconds dt, Fra
     }
     poll_model_preview();
     poll_model_scene_assets();
+    index_scene_objects(world);
     sync_model_scene_assets(world);
     poll_model_texture_preview();
     if (modelPreviewSnapshot_ && modelPreviewSnapshot_->valid()) {
@@ -5454,19 +5498,27 @@ void EditorLayer::draw(render::Renderer &renderer, World &world, Seconds dt, Fra
     }
 
     modelSceneInstances_.clear();
-    append_editor_primitives(world, modelSceneInstances_);
-    world.each_game_object([&](const GameObject &object) {
-        const auto *reference = object.get_component<AssetReferenceComponent>();
-        if (!reference || !reference->asset_id() || !object.active_in_hierarchy())
-            return;
-        const auto found = modelSceneAssets_.find(reference->asset_id());
-        const auto *transform = object.get_component<components::TransformComponent>();
-        if (found == modelSceneAssets_.end() || !found->second.snapshot ||
-            !found->second.snapshot->valid() || !transform)
-            return;
-        modelSceneInstances_.push_back({reference->asset_id(), object.id(), found->second.snapshot,
-                                        transform->world_matrix()});
-    });
+    for (auto id : primitiveOwners_)
+        if (const auto *object = world.find_object(id); object && !object->destroy_requested())
+            append_editor_primitive(*object, modelSceneInstances_);
+    if (!modelSceneAssets_.empty()) {
+        for (auto id : referenceOwners_) {
+            const auto *owner = world.find_object(id);
+            if (!owner || owner->destroy_requested())
+                continue;
+            const auto &object = *owner;
+            const auto *reference = object.get_component<AssetReferenceComponent>();
+            if (!reference || !reference->asset_id() || !object.active_in_hierarchy())
+                continue;
+            const auto found = modelSceneAssets_.find(reference->asset_id());
+            const auto *transform = object.get_component<components::TransformComponent>();
+            if (found == modelSceneAssets_.end() || !found->second.snapshot ||
+                !found->second.snapshot->valid() || !transform)
+                continue;
+            modelSceneInstances_.push_back({reference->asset_id(), object.id(), found->second.snapshot,
+                                            transform->world_matrix()});
+        }
+    }
     assetBrowser_.refresh(projectFiles_, projectFilesRevision_);
     uiModel_.set_asset_preview(assetPreviewState_);
     layout_.selectedObject = uiModel_.selected_object();

@@ -66,7 +66,10 @@ key 13
 click "asset:assets/hello.txt"
 capture assets
 click "toolbar.profiler"
+wait 250
+click "profiler.hold"
 capture profiler
+click "profiler.hold"
 click "toolbar.settings"
 capture settings
 click "settings.shortcuts"
@@ -87,6 +90,25 @@ key 78
 up 17
 binding "scene.new" "Ctrl+N"
 click "settings.save"
+click "settings.appearance"
+# accent-only
+click "appearance.accent:1"
+# end-accent
+capture appearance
+click "appearance.zoom:125"
+wait 200
+capture zoom
+down 17
+key 48
+up 17
+wait 200
+# accent-only
+click "appearance.hex"
+text "#9F89FF"
+key 13
+capture accent
+click "appearance.reset"
+# end-accent
 click "settings.general"
 resize 1024x768
 wait 400

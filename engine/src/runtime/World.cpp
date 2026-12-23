@@ -543,6 +543,7 @@ World::~World() {
 }
 
 void World::register_object(GameObject &object) noexcept {
+    ++compositionRevision_;
     ++hierarchyRevision_;
     objectLookup_[object.id_] = &object;
     object.objectOrderIndex_ = objectOrder_.size();
@@ -551,6 +552,7 @@ void World::register_object(GameObject &object) noexcept {
 }
 
 void World::unregister_object(GameObject &object) noexcept {
+    ++compositionRevision_;
     ++hierarchyRevision_;
     objectLookup_.erase(object.id_);
     unregister_storage_object(object, object.storage_);
@@ -583,10 +585,12 @@ void World::unregister_storage_object(GameObject &object, ObjectStorage storage)
 }
 
 void World::register_component(Component &component, std::string_view) noexcept {
+    ++compositionRevision_;
     componentLookup_[component.id_] = &component;
 }
 
 void World::unregister_component(Component &component) noexcept {
+    ++compositionRevision_;
     componentLookup_.erase(component.id_);
 }
 

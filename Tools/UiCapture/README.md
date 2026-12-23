@@ -16,3 +16,14 @@
 - 旧版独立浮窗、设置与部分资源操作的脚本使用历史控件标识，尚未迁移。以 [EditorInteraction.txt](EditorInteraction.txt) 作为当前窗口回归入口。
 
 只有显式开启 QA 时记录区域。窗口输入脚本提供合成消息验证，实际硬件输入和屏幕阅读器行为需要另行检查。
+
+## 可重复的 UI 负载
+
+[EditorWorkload.txt](EditorWorkload.txt) 在临时项目的 100 个测试文件上执行悬停、拖动、撤销、筛选、滚动、性能面板与窗口调整。示例机器的 Windows 显示比例为 150%，运行前把 `MonitorPercent` 改为当前显示器的实际百分比。两档目标分别使用 1280×720 和 1600×900 客户区。
+
+```powershell
+& ./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario workload -MonitorPercent 150 -ScalePercent 100
+& ./Tools/UiCapture/RunEditorInteraction.ps1 -Scenario workload -MonitorPercent 150 -ScalePercent 125
+```
+
+检查临时项目 `Saved/Editor/Logs/LastRun.txt` 中的有效 DPI 是否符合目标值。对照同后端、同分辨率的 `interactive.bmp.timings.csv`，分别查看 `hover` 和 `scroll` 的栅格化、上传耗时、全量与局部上传字节数。脚本末尾包含窗口调整，分析稳定负载时将其分开。完整交互脚本也覆盖性能曲线冻结、工作区保存、强调色与缩放。高对比度主题自动跳过自定义颜色步骤。

@@ -93,6 +93,7 @@ class EditorLayer {
         FileSystemService service{};
         std::vector<FileEntry> entries;
         std::vector<FileChange> changes;
+        EditorAssetBrowser::Index browserIndex;
         bool complete{true};
         std::string error;
         std::shared_ptr<const EditorAssetIndexSnapshot> index;
@@ -106,6 +107,7 @@ class EditorLayer {
         std::string error;
         std::string readbackError;
         bool readbackValidated{false};
+        std::unordered_map<assets::AssetId, std::size_t> models;
     };
 
     // File operations are external to EditorDocument's world-only history.
@@ -266,9 +268,13 @@ class EditorLayer {
     std::string modelTexturePreviewPath_{};
     std::int32_t modelMaterialSelection_{-1};
     std::int32_t modelTextureSelection_{-1};
+    std::unordered_map<assets::AssetId, std::size_t> modelManifestIndex_;
     std::unordered_map<assets::AssetId, AsyncModelSceneAsset> modelSceneAssets_{};
     std::uint64_t modelSceneGeneration_{0};
     std::vector<EditorModelSceneInstance> modelSceneInstances_;
+    std::vector<ObjectId> primitiveOwners_, referenceOwners_;
+    std::uint64_t indexedWorld_{}, indexedComposition_{};
+    void index_scene_objects(const World &);
     EditorModelSceneRenderState modelSceneRenderState_{};
     EditorBuildProfile buildProfile_{};
     std::vector<EditorBuildProfile> buildProfiles_{};
@@ -385,6 +391,7 @@ class EditorLayer {
     void collect_external_file_changes(const std::vector<FileChange> &changes);
     void clear_file_conflict_report();
     void review_file_conflict(std::string_view path);
+    void clear_manifest_data();
     void reset_asset_manifest(std::string status);
     void request_asset_manifest_scan();
     void poll_asset_manifest_scan();

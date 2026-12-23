@@ -39,52 +39,56 @@ void hash_color(std::uint64_t &hash, const shinkou::ui::ThemeColor &color) noexc
 
 namespace shinkou::ui {
 
+std::uint64_t hash_draw_command(const UiDrawCommand &command, std::uint64_t hash) noexcept {
+    hash_value(hash, command.type);
+    hash_float(hash, command.rect.x);
+    hash_float(hash, command.rect.y);
+    hash_float(hash, command.rect.width);
+    hash_float(hash, command.rect.height);
+    hash_float(hash, command.from.x);
+    hash_float(hash, command.from.y);
+    hash_float(hash, command.to.x);
+    hash_float(hash, command.to.y);
+    hash_color(hash, command.color);
+    hash_color(hash, command.secondary);
+    hash_float(hash, command.thickness);
+    hash_float(hash, command.rounding);
+    hash_float(hash, command.fontSize);
+    hash_value(hash, command.textAlign);
+    hash_value(hash, command.textOverflow);
+    hash_value(hash, command.texture);
+    const auto imageIdentity = command.imageSnapshot ? command.imageSnapshot->revision : 0u;
+    hash_value(hash, imageIdentity);
+    if (command.imageSnapshot) {
+        hash_value(hash, command.imageSnapshot->revision);
+        hash_value(hash, command.imageSnapshot->width);
+        hash_value(hash, command.imageSnapshot->height);
+    }
+    hash_string(hash, command.fontFamily);
+    hash_string(hash, command.text);
+    hash_value(hash, command.pathClosed);
+    hash_value(hash, command.pathNormalized);
+    hash_value(hash, command.pathFilled);
+    if (command.pathPoints) {
+        const auto count = static_cast<std::uint64_t>(command.pathPoints->size());
+        hash_value(hash, count);
+        for (const auto &point : *command.pathPoints) {
+            hash_float(hash, point.x);
+            hash_float(hash, point.y);
+        }
+    } else {
+        hash_value(hash, static_cast<std::uint64_t>(0));
+    }
+    return hash;
+}
+
 std::uint64_t UiRenderList::content_hash() const noexcept {
     if (contentHashValid_)
         return contentHash_;
     std::uint64_t hash = shinkou::core::legacyFnvOffset;
     hash_float(hash, dpiScale_);
-    for (const auto &command : commands_) {
-        hash_value(hash, command.type);
-        hash_float(hash, command.rect.x);
-        hash_float(hash, command.rect.y);
-        hash_float(hash, command.rect.width);
-        hash_float(hash, command.rect.height);
-        hash_float(hash, command.from.x);
-        hash_float(hash, command.from.y);
-        hash_float(hash, command.to.x);
-        hash_float(hash, command.to.y);
-        hash_color(hash, command.color);
-        hash_color(hash, command.secondary);
-        hash_float(hash, command.thickness);
-        hash_float(hash, command.rounding);
-        hash_float(hash, command.fontSize);
-        hash_value(hash, command.textAlign);
-        hash_value(hash, command.textOverflow);
-        hash_value(hash, command.texture);
-        const auto imageIdentity = command.imageSnapshot ? command.imageSnapshot->revision : 0u;
-        hash_value(hash, imageIdentity);
-        if (command.imageSnapshot) {
-            hash_value(hash, command.imageSnapshot->revision);
-            hash_value(hash, command.imageSnapshot->width);
-            hash_value(hash, command.imageSnapshot->height);
-        }
-        hash_string(hash, command.fontFamily);
-        hash_string(hash, command.text);
-        hash_value(hash, command.pathClosed);
-        hash_value(hash, command.pathNormalized);
-        hash_value(hash, command.pathFilled);
-        if (command.pathPoints) {
-            const auto count = static_cast<std::uint64_t>(command.pathPoints->size());
-            hash_value(hash, count);
-            for (const auto &point : *command.pathPoints) {
-                hash_float(hash, point.x);
-                hash_float(hash, point.y);
-            }
-        } else {
-            hash_value(hash, static_cast<std::uint64_t>(0));
-        }
-    }
+    for (const auto &command : commands_)
+        hash = hash_draw_command(command, hash);
     const auto count = static_cast<std::uint64_t>(commands_.size());
     hash_value(hash, count);
     contentHash_ = hash;

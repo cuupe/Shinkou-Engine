@@ -129,6 +129,7 @@ class World {
     FrameIndex updateCount_{0};
     Seconds lastDeltaSeconds_{0.0f};
     std::uint64_t hierarchyRevision_{1};
+    std::uint64_t compositionRevision_{1};
     std::uint64_t instanceId_{0};
     std::uint64_t componentTypesRevision_{1};
 
@@ -212,6 +213,11 @@ class World {
     // Changed by manager operations, including edits made outside the editor.
     std::uint64_t hierarchy_revision() const noexcept {
         return hierarchyRevision_;
+    }
+    // Membership/order of objects and attached components. Property changes
+    // do not affect this counter and must still be read from live components.
+    std::uint64_t composition_revision() const noexcept {
+        return compositionRevision_;
     }
     std::uint64_t instance_id() const noexcept {
         return instanceId_;

@@ -222,6 +222,10 @@ int main() {
     assert(initialScan.changes.size() == initialScan.entries.size());
     assert(files.scan("assets", true, 16).changes.empty());
     assert(files.write_text_atomic("assets/materials/new.mat", "shader=unlit\n", &error));
+    auto independentScanner = files;
+    const auto workerScan = independentScanner.scan("assets", true, 16);
+    assert(!workerScan.changes.empty());
+    assert(independentScanner.scan("assets", true, 16).changes.empty());
     const auto changedScan = files.scan("assets", true, 16);
     assert(std::any_of(changedScan.changes.begin(), changedScan.changes.end(), [](const FileChange& change) {
         return change.type == FileChangeType::Added && change.relativePath == "assets/materials/new.mat" &&

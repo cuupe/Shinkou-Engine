@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -18,6 +19,21 @@ struct EditorAssetBrowserRow {
 // The view consumes this bounded snapshot; filesystem scanning stays in the
 // editor controller and no file I/O occurs while drawing a browser row.
 class EditorAssetBrowser final {
+  public:
+    // Prepared by the scan worker. Indices always refer to the matching
+    // FileEntry snapshot, never to a previous directory or revision.
+    struct Index {
+        std::vector<std::string> paths, folded;
+        std::vector<std::size_t> sorted;
+        std::unordered_map<std::string, std::vector<std::size_t>> children;
+    };
+    static Index build_index(const std::vector<FileEntry> &);
+    void publish(Index index, std::uint64_t revision);
+
+  private:
+    Index index_;
+    std::uint64_t indexedRevision_{};
+    bool indexed_{};
     std::vector<EditorAssetBrowserRow> rows_;
     std::unordered_set<std::string> expanded_;
     std::uint64_t sourceRevision_{~std::uint64_t{0}};

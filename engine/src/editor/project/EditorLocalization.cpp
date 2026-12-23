@@ -11,6 +11,11 @@ struct Translation {
 };
 
 constexpr std::array kTranslations{
+    Translation{"Open Scene", "打开场景"},
+    Translation{"Save Scene As", "场景另存为"},
+    Translation{"Frame Selection", "聚焦选中对象"},
+    Translation{"Play / Stop", "播放 / 停止"},
+    Translation{"Fly Camera", "飞行相机"},
     Translation{"Settings", "设置"},
     Translation{"Rotation", "旋转"},
     Translation{"PrimitiveMesh", "基础网格"},

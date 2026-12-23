@@ -68,25 +68,28 @@ std::shared_ptr<const EditorModelPreviewSnapshot> editor_primitive_mesh(std::str
         return plane;
     return {};
 }
+void append_editor_primitive(const GameObject &object,
+                             std::vector<EditorModelSceneInstance> &instances) {
+    const auto *primitive = object.get_component<components::PrimitiveMeshComponent>();
+    const auto *transform = object.get_component<components::TransformComponent>();
+    if (!primitive || !primitive->enabled() || !object.active_in_hierarchy() || !transform)
+        return;
+    auto snapshot = editor_primitive_mesh(primitive->shape());
+    if (!snapshot)
+        return;
+    // Immutable built-ins share geometry by shape. Per-object color lives
+    // in the object uniform rather than in the shared snapshot.
+    const assets::AssetId id = ~assets::AssetId{0} - (primitive->shape() == "Cube"     ? 0
+                                                      : primitive->shape() == "Sphere" ? 1
+                                                                                       : 2);
+    EditorModelSceneInstance instance{id, object.id(), std::move(snapshot),
+                                      transform->world_matrix()};
+    instance.colorOverride = primitive->color();
+    instances.push_back(std::move(instance));
+}
 void append_editor_primitives(const World &world,
                               std::vector<EditorModelSceneInstance> &instances) {
-    world.each_game_object([&](const GameObject &object) {
-        const auto *primitive = object.get_component<components::PrimitiveMeshComponent>();
-        const auto *transform = object.get_component<components::TransformComponent>();
-        if (!primitive || !primitive->enabled() || !object.active_in_hierarchy() || !transform)
-            return;
-        auto snapshot = editor_primitive_mesh(primitive->shape());
-        if (!snapshot)
-            return;
-        // Immutable built-ins share geometry by shape. Per-object color lives
-        // in the object uniform rather than in the shared snapshot.
-        const assets::AssetId id = ~assets::AssetId{0} - (primitive->shape() == "Cube"     ? 0
-                                                          : primitive->shape() == "Sphere" ? 1
-                                                                                           : 2);
-        EditorModelSceneInstance instance{id, object.id(), std::move(snapshot),
-                                          transform->world_matrix()};
-        instance.colorOverride = primitive->color();
-        instances.push_back(std::move(instance));
-    });
+    world.each_game_object(
+        [&](const GameObject &object) { append_editor_primitive(object, instances); });
 }
 } // namespace shinkou::editor

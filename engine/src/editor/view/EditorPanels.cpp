@@ -1,4 +1,5 @@
 #include "EditorView.h"
+#include "shinkou/components/CameraComponent.h"
 #include "shinkou/editor/EditorTextPreview.h"
 #include <algorithm>
 #include <charconv>
@@ -49,10 +50,23 @@ void EditorView::tree(Box r) {
         if (node.selected || line.contains(mouse))
             canvas.rect(line, node.selected ? c.selected : c.raised, 3);
         const auto color = node.active ? c.fg : c.dim;
-        if (!node.children.empty())
-            text({indent, y, 16, row}, hierarchy.expanded(node.id) ? "−" : "+", color);
-        else
-            canvas.border({indent + 3, y + row * .5f - 4, 8, 8}, c.dim, 1);
+        if (!node.children.empty()) {
+            const float mid = y + row * .5f;
+            if (hierarchy.expanded(node.id)) {
+                canvas.line({indent + 3, mid - 2}, {indent + 7, mid + 2}, color, 1.5f);
+                canvas.line({indent + 7, mid + 2}, {indent + 11, mid - 2}, color, 1.5f);
+            } else {
+                canvas.line({indent + 5, mid - 4}, {indent + 9, mid}, color, 1.5f);
+                canvas.line({indent + 9, mid}, {indent + 5, mid + 4}, color, 1.5f);
+            }
+        } else {
+            if (rows[i].depth)
+                canvas.rect({indent - 7, y + row * .5f, 5, 1 / scale}, c.line);
+            auto *object = e.activeWorld_ ? e.activeWorld_->find_object(node.id) : nullptr;
+            const bool camera = object && object->has_component<components::CameraComponent>();
+            symbol({indent - 1, y, 16, row}, camera ? "camera" : "mesh",
+                   node.selected ? c.fg : c.dim);
+        }
         text({indent + 18, y, r.right() - indent - 26, row}, node.name, color);
         auto hasChildren = !node.children.empty();
         control(line, "hierarchy:" + id, [this, n = node.id, indent, hasChildren](World &world) {
@@ -267,6 +281,16 @@ void EditorView::inspector(Box r) {
                        });
             } else {
                 auto axes = [&](auto data, int count) {
+                    const bool color = count == 3 && f.label == "color";
+                    if constexpr (std::is_same_v<decltype(data), math::Vec3>) {
+                        if (color && nameWidth >= 62) {
+                            Box swatch{value.x - 21, y + row * .5f - 7, 14, 14};
+                            canvas.rect(swatch,
+                                        {std::clamp(data.x, 0.f, 1.f), std::clamp(data.y, 0.f, 1.f),
+                                         std::clamp(data.z, 0.f, 1.f)});
+                            canvas.border(swatch, c.dim, 1 / scale);
+                        }
+                    }
                     float stride = value.width / count;
                     for (int i = 0; i < count; ++i) {
                         float n = i == 0 ? data.x : data.y;
@@ -300,9 +324,10 @@ void EditorView::inspector(Box r) {
                         scrubs.emplace(axisId,
                                        Scrub{f.id, n, f.step > 0 ? float(f.step) : .01f, apply});
                         field(b, axisId, number(n), std::move(apply));
-                        if (b.width >= 36)
-                            text({b.right() - 14, y, 12, row}, std::string(1, "XYZW"[i]),
-                                 i == 0   ? c.warning
+                        if (b.width >= 44 && edit.id != axisId)
+                            text({b.right() - 14, y, 12, row},
+                                 std::string(1, (color ? "RGB" : "XYZW")[i]),
+                                 i == 0   ? (color ? c.danger : c.warning)
                                  : i == 1 ? c.success
                                           : c.accent,
                                  ui::TextAlign::Center, 11);
@@ -344,10 +369,12 @@ void EditorView::commands(float w, float h) {
         e.commandSearchRequested_ = false;
         showCommands = true;
         query.clear();
+        commandIndex = 0;
         scroll["commands"].offset = 0;
         edit = {"command.search", "", "",
                 [this](std::string v) {
                     query = std::move(v);
+                    commandIndex = 0;
                     scroll["commands"].offset = 0;
                     return true;
                 },
@@ -361,6 +388,7 @@ void EditorView::commands(float w, float h) {
         {x + 9, 57, width - 18, row}, "command.search", query,
         [this](std::string s) {
             query = s;
+            commandIndex = 0;
             scroll["commands"].offset = 0;
             return true;
         },
@@ -382,6 +410,11 @@ void EditorView::commands(float w, float h) {
         if (needle.empty() || lower(a.label + a.id + tr(a.label)).find(needle) != std::string::npos)
             matches.push_back(&a);
     }
+    commandMatches.clear();
+    for (auto *a : matches)
+        commandMatches.push_back(a->id);
+    if (commandIndex >= matches.size())
+        commandIndex = 0;
     float top = scrolling("commands", list, (row + 2) * matches.size());
     auto range = ui::visible_range(matches.size(), row + 2, top, list.height, 0);
     auto previous = clip;
@@ -397,7 +430,7 @@ void EditorView::commands(float w, float h) {
                 edit = {};
                 e.execute_action(id, world);
             },
-            false, e.activeWorld_ && e.can_execute_action(a.id, *e.activeWorld_));
+            commandIndex == i, e.activeWorld_ && e.can_execute_action(a.id, *e.activeWorld_));
     }
     if (matches.empty())
         text(list, label("No matching commands", "没有匹配的命令"), c.dim, ui::TextAlign::Center);
@@ -636,19 +669,42 @@ void EditorView::shortcuts(Box r) {
 void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer) {
     float x = r.x + 10, w = r.width - 20;
     if (id == "settings") {
-        const auto bw = w / 3;
+        const auto bw = w / 4;
         button(
             {x, r.y + 3, bw - 2, row}, "settings.general", label("General", "常规"),
-            [this](World &) { shortcutSettings = false; }, !shortcutSettings);
+            [this](World &) { shortcutSettings = appearanceSettings = false; },
+            !shortcutSettings && !appearanceSettings);
         button(
             {x + bw, r.y + 3, bw - 2, row}, "settings.shortcuts", label("Shortcuts", "快捷键"),
-            [this](World &) { shortcutSettings = true; }, shortcutSettings);
-        button({x + 2 * bw, r.y + 3, bw, row}, "settings.save", label("Save", "保存"),
-               [this](World &) { e.save_preferences(); });
+            [this](World &) {
+                shortcutSettings = true;
+                appearanceSettings = false;
+            },
+            shortcutSettings);
+        button(
+            {x + 2 * bw, r.y + 3, bw - 2, row}, "settings.appearance", label("Appearance", "外观"),
+            [this](World &) {
+                shortcutSettings = false;
+                appearanceSettings = true;
+            },
+            appearanceSettings);
+        button({x + 3 * bw, r.y + 3, bw, row}, "settings.save", label("Save", "保存"),
+               [this](World &) {
+                   const bool saved = e.save_preferences() && e.save_layout();
+                   if (saved)
+                       e.lastStatus_ =
+                           label("Preferences and workspace saved", "已保存偏好与工作区");
+                   else
+                       e.push_console(e.settingsStatus_);
+               });
         r.y += row + 6;
         r.height -= row + 6;
         if (r.height <= 0)
             return;
+        if (appearanceSettings) {
+            appearance(r);
+            return;
+        }
         if (shortcutSettings) {
             shortcuts(r);
             return;
@@ -670,12 +726,29 @@ void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer)
     };
     if (id == "console") {
         cmd("Clear", EditorCommand::ClearConsole);
-        for (auto it = e.consoleEntries_.rbegin(); it != e.consoleEntries_.rend(); ++it)
-            line(*it);
+        const auto &entries = e.consoleEntries_;
+        auto visible = ui::visible_range(entries.size(), row, std::max(0.f, r.y - y), r.height, 1);
+        y += row * visible.first;
+        for (size_t i = visible.first; i < visible.last; ++i)
+            line(entries[entries.size() - 1 - i]);
+        y += row * (entries.size() - visible.last);
     } else if (id == "profiler") {
-        const auto &times = e.frameTimes_;
+        const auto &times = sampledTimes;
         const float ms = times.empty() ? 0 : times.back();
-        line(number(ms) + " ms    " + number(ms > 0 ? 1000 / ms : 0) + " FPS");
+        const float hold = std::min(58.f, w / 3);
+        text({x, y, w - hold - 2, row},
+             number(ms) + " ms   " + std::to_string(ms > .001f ? int(std::round(1000 / ms)) : 0) +
+                 " FPS",
+             c.fg);
+        button(
+            {x + w - hold, y, hold, row}, "profiler.hold",
+            freezeMetrics ? label("Live", "继续") : label("Hold", "冻结"),
+            [this](World &) {
+                freezeMetrics = !freezeMetrics;
+                sampleElapsed = 1;
+            },
+            freezeMetrics);
+        y += row + 2;
         canvas.rect({x, y, w, 52}, c.window);
         const float step = w / 120;
         for (size_t i = 0; i < times.size(); ++i) {
@@ -684,11 +757,14 @@ void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer)
                         times[i] > 16.67f ? c.warning : c.accent);
         }
         y += 55;
+        line("P95    " + number(sampleP95) + " ms");
+        line(label("UI upload   ", "界面上传   ") + number(sampleBytes / 1024.0) +
+             label(" KiB/frame", " KiB/帧"));
         line(label("Draw calls   ", "绘制调用   ") + std::to_string(drawCalls));
-        line(label("Instances   ", "实例   ") + std::to_string(e.model_scene_instance_count()));
+        line(label("Instances   ", "实例   ") + std::to_string(sampleInstances));
         line(label("Hierarchy   ", "层级   ") + std::to_string(stats.hierarchySubmitted) + " / " +
              std::to_string(stats.hierarchyRows));
-        line(label("Frames   ", "帧数   ") + std::to_string(renderer.stats().frames));
+        line(label("Frames   ", "帧数   ") + std::to_string(sampledFrame));
     } else if (id == "render-graph") {
         line(label("Pass     •     Draws     •     CPU / GPU (ms)",
                    "渲染通道     •     绘制次数     •     CPU / GPU 毫秒"));
@@ -702,7 +778,15 @@ void EditorView::tools(Box r, const std::string &id, render::Renderer &renderer)
             float i = 0;
             for (const auto &[name, cmd] : options) {
                 const auto bw = w / options.size();
-                command({x + i, y, bw - 2, row}, "settings." + name, tr(name), cmd);
+                const bool active =
+                    cmd == EditorCommand::SetDarkTheme    ? e.layout_.theme == "dark"
+                    : cmd == EditorCommand::SetLightTheme ? e.layout_.theme == "light"
+                    : cmd == EditorCommand::SetHighContrastTheme
+                        ? e.layout_.theme == "high-contrast"
+                    : cmd == EditorCommand::SetChineseLanguage ? language.is_chinese()
+                    : cmd == EditorCommand::SetEnglishLanguage ? !language.is_chinese()
+                                                               : e.layout_.compactControls;
+                command({x + i, y, bw - 2, row}, "settings." + name, tr(name), cmd, {}, active);
                 i += bw;
             }
             y += row + 4;

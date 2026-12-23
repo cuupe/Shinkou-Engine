@@ -1,7 +1,9 @@
 #include "EditorSurface.h"
 #include "shinkou/ui/Performance.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #ifdef SHINKOU_PLATFORM_WINDOWS
 #include <d2d1.h>
@@ -35,8 +37,19 @@ struct EditorSurface::Raster {
     ComPtr<ID2D1SolidColorBrush> brush;
     ComPtr<IDWriteFactory> fonts;
     std::map<std::pair<float, ui::TextAlign>, ComPtr<IDWriteTextFormat>> formats;
+    // DirectWrite layout is in DIPs. Cache bounded labels independently of
+    // position and DPI so scrolling rows reuse the same shaping results.
+    struct Label {
+        std::string text;
+        float width{}, height{}, size{};
+        ui::TextAlign alignment{};
+        ComPtr<IDWriteTextLayout> layout;
+    };
+    std::array<Label, 256> labels{};
     unsigned width = 0, height = 0;
     ~Raster() {
+        for (auto &label : labels)
+            label.layout.Reset();
         formats.clear();
         brush.Reset();
         target.Reset();
@@ -98,14 +111,60 @@ struct EditorSurface::Raster {
         }
         return f.Get();
     }
-    bool paint(const ui::UiRenderList &list, TextureUpdate &output) {
-        if (!resize(output.width, output.height))
+    void draw_label(const ui::UiDrawCommand &c, D2D1_RECT_F bounds) {
+        if (c.rect.width <= 0 || c.rect.height <= 0 || c.text.empty())
+            return;
+        auto &slot = labels[core::hash_string(c.text) % labels.size()];
+        if (c.text.size() <= 192) {
+            if (!slot.layout || slot.text != c.text || slot.width != c.rect.width ||
+                slot.height != c.rect.height || slot.size != c.fontSize ||
+                slot.alignment != c.textAlign) {
+                auto *f = format(c);
+                if (!f)
+                    return;
+                const auto str = wide(c.text);
+                slot.layout.Reset();
+                if (FAILED(fonts->CreateTextLayout(str.data(), UINT32(str.size()), f, c.rect.width,
+                                                   c.rect.height, &slot.layout)))
+                    return;
+                slot.text = c.text;
+                slot.width = c.rect.width;
+                slot.height = c.rect.height;
+                slot.size = c.fontSize;
+                slot.alignment = c.textAlign;
+            }
+            target->DrawTextLayout({bounds.left, bounds.top}, slot.layout.Get(), brush.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else if (auto *f = format(c)) {
+            const auto str = wide(c.text);
+            target->DrawText(str.data(), UINT32(str.size()), f, bounds, brush.Get(),
+                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+    bool paint(const ui::UiRenderList &list, const std::vector<PixelBox> &bounds, PixelBox patch,
+               unsigned w, unsigned h, TextureUpdate &output) {
+        if (!resize(w, h))
             return false;
         target->SetDpi(96 * list.dpi_scale(), 96 * list.dpi_scale());
         target->BeginDraw();
+        const auto dpi = list.dpi_scale();
+        // Keep Direct2D's geometry clipping away from the pixels we copy.
+        // Stroke caps and rounded corners can otherwise change coverage at a tile edge.
+        constexpr int guard = 16;
+        const auto paintBox = PixelBox{patch.left - guard, patch.top - guard, patch.right + guard,
+                                       patch.bottom + guard}
+                                  .intersect({0, 0, int(w), int(h)});
+        target->PushAxisAlignedClip(
+            {paintBox.left / dpi, paintBox.top / dpi, paintBox.right / dpi, paintBox.bottom / dpi},
+            D2D1_ANTIALIAS_MODE_ALIASED);
         target->Clear(D2D1::ColorF(0, 0, 0, 0));
+        size_t index = 0;
         for (const auto &c : list.commands()) {
             using Type = ui::DrawCommandType;
+            const auto footprint = bounds[index++];
+            if (c.type != Type::BeginClip && c.type != Type::EndClip &&
+                footprint.intersect(paintBox).empty())
+                continue;
             const auto r = box(c.rect);
             brush->SetColor({c.color.r, c.color.g, c.color.b, c.color.a});
             switch (c.type) {
@@ -127,13 +186,9 @@ struct EditorSurface::Raster {
             case Type::Line:
                 target->DrawLine({c.from.x, c.from.y}, {c.to.x, c.to.y}, brush.Get(), c.thickness);
                 break;
-            case Type::Text: {
-                const auto t = wide(c.text);
-                if (auto *f = format(c))
-                    target->DrawText(t.data(), UINT32(t.size()), f, r, brush.Get(),
-                                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            case Type::Text:
+                draw_label(c, r);
                 break;
-            }
             case Type::Image:
                 if (c.texture) {
                     target->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -152,19 +207,29 @@ struct EditorSurface::Raster {
                 break;
             }
         }
+        target->PopAxisAlignedClip();
         if (FAILED(target->EndDraw())) {
             target.Reset();
             return false;
         }
-        output.rowPitch = width * 4u;
-        output.data.resize(output.rowPitch * height);
-        return SUCCEEDED(pixels->CopyPixels(nullptr, UINT(output.rowPitch),
-                                            UINT(output.data.size()), output.data.data()));
+        output.x = patch.left;
+        output.y = patch.top;
+        output.width = patch.width();
+        output.height = patch.height();
+        output.rowPitch = output.width * 4u;
+        const auto size = output.rowPitch * output.height;
+        if (output.data.capacity() > 1024 * 1024 && output.data.capacity() > size * 4)
+            std::vector<std::uint8_t>().swap(output.data);
+        output.data.resize(size);
+        const WICRect rect{patch.left, patch.top, patch.width(), patch.height()};
+        return SUCCEEDED(pixels->CopyPixels(&rect, UINT(output.rowPitch), UINT(output.data.size()),
+                                            output.data.data()));
     }
 };
 #else
 struct EditorSurface::Raster {
-    bool paint(const ui::UiRenderList &, TextureUpdate &) {
+    bool paint(const ui::UiRenderList &, const std::vector<PixelBox> &, PixelBox, unsigned,
+               unsigned, TextureUpdate &) {
         return false;
     }
 };
@@ -178,10 +243,14 @@ void EditorSurface::release(Renderer &r) {
             r.destroy_resource(resource);
     vertex_ = fragment_ = texture_ = pipeline_ = sampler_ = {};
     raster_.reset();
-    painted_ = 0;
+    damage_ = {};
+    pixels_ = {};
+    idleFrames_ = width_ = height_ = 0;
+    generation_ = 0;
 }
 bool EditorSurface::submit(Renderer &r, const ui::UiRenderList &list, unsigned width,
                            unsigned height) {
+    uploaded_ = patches_ = 0;
     if (r.capabilities().api == BackendApi::Null || !width || !height)
         return true;
     if (!pipeline_) {
@@ -235,41 +304,67 @@ float4 main(float4 pixel:SV_Position):SV_Target {
         }
         raster_ = std::make_unique<Raster>();
     }
-    const bool resize = !texture_ || width != pixels_.width || height != pixels_.height;
-    const auto hash = list.content_hash();
-    if (resize || hash != painted_) {
-
-        pixels_.width = width;
-        pixels_.height = height;
+    if (!texture_ || width != width_ || height != height_) {
+        // The WIC bitmap is already the backing store. A second persistent CPU
+        // copy would be duplicated by resource imports and every small update.
+        TextureDesc desc;
+        desc.width = width;
+        desc.height = height;
+        desc.format = "bgra8";
+        desc.retainCpuCopy = false;
+        auto next = r.create_texture(desc);
+        if (!next)
+            return false;
+        if (texture_)
+            r.destroy_resource(texture_);
+        texture_ = next;
+        width_ = width;
+        height_ = height;
+        damage_.invalidate();
+    }
+    if (generation_ != r.device_generation()) {
+        generation_ = r.device_generation();
+        damage_.invalidate();
+    }
+    const auto limit = r.capabilities().api == BackendApi::DirectX11 ? 4u : 1u;
+    // Reference mode for pixel comparisons in the capture harness.
+    static const bool reference = [] {
+        const auto *value = std::getenv("SHINKOU_UI_FULL_REPAINT");
+        return value && std::string_view(value) == "1";
+    }();
+    if (reference)
+        damage_.invalidate();
+    const auto &patches = damage_.update(list, int(width), int(height), limit);
+    if (patches.empty()) {
+        ui::ui_performance().add(ui::UiStage::CacheHit, 1);
+        // A full 4K upload needs ~32 MiB. Keep it for consecutive resizes
+        // but don't pin a full-frame staging buffer while the UI is idle.
+        if (pixels_.data.capacity() > 1024 * 1024 && ++idleFrames_ >= 30)
+            std::vector<std::uint8_t>().swap(pixels_.data);
+    } else {
+        idleFrames_ = 0;
+    }
+    for (const auto &patch : patches) {
         {
             ui::UiTimer timer(ui::UiStage::Raster);
-            if (!raster_->paint(list, pixels_)) {
-                pixels_.width = 0;
+            if (!raster_->paint(list, damage_.footprints(), patch, width, height, pixels_)) {
+                damage_.invalidate();
                 return false;
             }
         }
         ui::UiTimer upload(ui::UiStage::Upload);
-        ui::ui_performance().add(ui::UiStage::FullBytes, double(pixels_.data.size()));
-        if (resize) {
-            if (texture_)
-                r.destroy_resource(texture_);
-            TextureDesc t;
-            t.width = width;
-            t.height = height;
-            t.format = "bgra8";
-            t.initialData.swap(pixels_.data);
-            texture_ = r.create_texture(t);
-            t.initialData.swap(pixels_.data);
-            if (!texture_)
-                return false;
-        } else {
-            pixels_.texture = texture_;
-            if (!r.update_texture(pixels_))
-                return false;
+        pixels_.texture = texture_;
+        if (!r.update_texture(pixels_)) {
+            damage_.invalidate();
+            return false;
         }
-        painted_ = hash;
-    } else
-        ui::ui_performance().add(ui::UiStage::CacheHit, 1);
+        uploaded_ += pixels_.data.size();
+        ++patches_;
+        const auto stage = pixels_.width == width && pixels_.height == height
+                               ? ui::UiStage::FullBytes
+                               : ui::UiStage::DirtyBytes;
+        ui::ui_performance().add(stage, double(pixels_.data.size()));
+    }
     ui::UiTimer composite(ui::UiStage::Composite);
     auto &g = r.graph();
     std::vector<ResourceAccess> access;

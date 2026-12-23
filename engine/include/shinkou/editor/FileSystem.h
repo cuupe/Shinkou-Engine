@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -61,7 +62,10 @@ class FileSystemService final {
     };
 
     std::filesystem::path root_;
-    std::unordered_map<std::string, SnapshotValue> snapshot_;
+    // Worker copies share the last complete baseline. Scans only publish
+    // replacements, never mutate the map visible to a different service.
+    using Snapshot = std::unordered_map<std::string, SnapshotValue>;
+    std::shared_ptr<const Snapshot> snapshot_;
     std::string snapshotScope_;
     bool snapshotRecursive_{true};
 

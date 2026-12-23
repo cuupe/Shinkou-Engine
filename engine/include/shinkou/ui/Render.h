@@ -74,6 +74,9 @@ struct UiDrawCommand {
     bool pathFilled{true};
 };
 
+// Same content identity as UiRenderList, reusable for tile invalidation.
+std::uint64_t hash_draw_command(const UiDrawCommand& command, std::uint64_t seed) noexcept;
+
 class UiRenderList final {
     std::vector<UiDrawCommand> commands_;
     float dpiScale_{1.0f};

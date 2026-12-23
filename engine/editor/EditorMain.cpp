@@ -100,7 +100,8 @@ int run_editor(const std::vector<std::string> &arguments) {
                 << " text=" << engine.editor().ui_labeled_control_count()
                 << " dpi=" << engine.editor().ui_dpi_scale()
                 << " hierarchy=" << ui.hierarchySubmitted << "/" << ui.hierarchyRows
-                << " qa=" << ui.qaRegions << '\n';
+                << " candidates=" << ui.sceneCandidates << " upload=" << ui.uploadBytes
+                << " regions=" << ui.uploadRegions << " qa=" << ui.qaRegions << '\n';
     if (!rendererError.empty())
         diagnostics << "renderer-error=" << rendererError << '\n';
     if (!graph.diagnostics().lastError.empty())

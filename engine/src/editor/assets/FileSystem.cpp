@@ -147,7 +147,7 @@ void FileSystemService::set_root(std::filesystem::path root) {
     root_ = canonical_path(root, true, error);
     if (error)
         root_ = std::filesystem::absolute(root, error).lexically_normal();
-    snapshot_.clear();
+    snapshot_.reset();
     snapshotScope_.clear();
     snapshotRecursive_ = true;
 }
@@ -562,19 +562,24 @@ FileScanResult FileSystemService::scan(std::filesystem::path relative, bool recu
                            ? std::string{}
                            : relative.lexically_normal().generic_string();
     if (scope != snapshotScope_ || recursive != snapshotRecursive_) {
-        snapshot_.clear();
+        snapshot_.reset();
         snapshotScope_ = scope;
         snapshotRecursive_ = recursive;
     }
-    std::unordered_map<std::string, SnapshotValue> current;
+    static const Snapshot empty;
+    const auto &previous = snapshot_ ? *snapshot_ : empty;
+    Snapshot current;
     current.reserve(result.entries.size());
     for (const auto &entry : result.entries) {
         current[key_for(entry.relativePath)] = {entry.size, entry.writeStamp, entry.directory};
     }
-    result.changes.reserve(current.size() + snapshot_.size());
+    // A steady-state poll usually has zero changes. Avoid reserving a
+    // second file list at twice the size of the project on each poll.
+    if (previous.empty())
+        result.changes.reserve(current.size());
     for (const auto &[path, value] : current) {
-        const auto found = snapshot_.find(path);
-        if (found == snapshot_.end()) {
+        const auto found = previous.find(path);
+        if (found == previous.end()) {
             result.changes.push_back({path, FileChangeType::Added, 0, value.size, 0,
                                       value.writeStamp, false, value.directory});
         } else if (!(found->second == value)) {
@@ -583,13 +588,14 @@ FileScanResult FileSystemService::scan(std::filesystem::path relative, bool recu
                                       found->second.directory, value.directory});
         }
     }
-    for (const auto &[path, value] : snapshot_) {
+    for (const auto &[path, value] : previous) {
         if (current.find(path) == current.end()) {
             result.changes.push_back({path, FileChangeType::Removed, value.size, 0,
                                       value.writeStamp, 0, value.directory, false});
         }
     }
-    snapshot_ = std::move(current);
+    if (!result.changes.empty() || !snapshot_)
+        snapshot_ = std::make_shared<const Snapshot>(std::move(current));
     std::sort(result.changes.begin(), result.changes.end(),
               [](const FileChange &left, const FileChange &right) {
                   return left.relativePath.generic_string() < right.relativePath.generic_string();

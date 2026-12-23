@@ -165,6 +165,20 @@ int main() {
         require(editor.binding_label("scene.new").empty(), "shortcut clear failed");
         require(editor.reload_preferences() && editor.binding_label("scene.new") == "F9",
                 "shortcut did not persist");
+        click("settings.appearance");
+        click("appearance.accent:1");
+        const auto chosen = editor.editor_style().themeOverride.colors.at("accent");
+        click("appearance.zoom:125");
+        require(editor.ui_dpi_scale() == 1.25f, "live UI zoom did not take effect");
+        click("appearance.zoom:100");
+        click("settings.save");
+        click("appearance.reset");
+        require(editor.editor_style().themeOverride.colors.count("accent") == 0,
+                "reset retained accent");
+        require(editor.load_layout() &&
+                    editor.editor_style().themeOverride.colors.at("accent") == chosen,
+                "accent did not survive workspace reload");
+        tick();
         click("toolbar.settings");
         click("tab:assets");
         int customDraws = 0;

@@ -198,6 +198,7 @@ if(SHINKOU_WITH_IMGUI)
     target_link_libraries(shinkou_editor_presentation_tests PRIVATE shinkou_imgui)
 endif()
 shinkou_test(shinkou_editor_ui_performance_tests editor/EditorUiPerformanceTests.cpp shinkou_engine)
+shinkou_test(shinkou_editor_scale_tests editor/EditorScaleTests.cpp shinkou_engine)
 
 shinkou_test(shinkou_style_tests ui/StyleTests.cpp shinkou_engine)
 shinkou_test(shinkou_media_tests ui/MediaTests.cpp shinkou_engine)

@@ -2360,8 +2360,10 @@ class DirectX12Backend final : public IRenderBackend, public Dx12RayTarget {
             return false;
         }
         std::vector<std::uint8_t> updatedBaseTextureData;
-        const bool updatesRetainedBase =
-            update.mipLevel == 0 && update.layer == 0 && bytesPerPixel == 4;
+        // Only generate_mips consumes this extra CPU image. Single-level UI
+        // surfaces must not copy the entire base for a small rectangle.
+        const bool updatesRetainedBase = resource.mipLevels > 1 &&
+            resource.format == DXGI_FORMAT_R8G8B8A8_UNORM && update.mipLevel == 0 && update.layer == 0;
         if (updatesRetainedBase) {
             const auto fullSize = static_cast<std::size_t>(resource.width) * resource.height * 4u;
             updatedBaseTextureData = resource.baseTextureData;

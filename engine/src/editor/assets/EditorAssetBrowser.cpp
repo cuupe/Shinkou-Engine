@@ -17,67 +17,86 @@ std::string directory_key(const std::filesystem::path &path) {
 }
 } // namespace
 
+EditorAssetBrowser::Index EditorAssetBrowser::build_index(const std::vector<FileEntry> &entries) {
+    Index result;
+    result.paths.reserve(entries.size());
+    result.folded.reserve(entries.size());
+    result.sorted.reserve(entries.size());
+    std::vector<std::string> names;
+    names.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        result.paths.push_back(directory_key(entries[i].relativePath));
+        result.folded.push_back(search_key(result.paths.back()));
+        result.sorted.push_back(i);
+        names.push_back(search_key(entries[i].name));
+    }
+    std::sort(result.sorted.begin(), result.sorted.end(), [&](size_t a, size_t b) {
+        if (entries[a].directory != entries[b].directory)
+            return entries[a].directory;
+        if (names[a] != names[b])
+            return names[a] < names[b];
+        return result.paths[a] < result.paths[b];
+    });
+    for (auto i : result.sorted)
+        result.children[directory_key(entries[i].relativePath.parent_path())].push_back(i);
+    return result;
+}
+void EditorAssetBrowser::publish(Index index, std::uint64_t revision) {
+    index_ = std::move(index);
+    indexedRevision_ = revision;
+    indexed_ = true;
+    sourceRevision_ = ~revision;
+    rows_.clear();
+}
 void EditorAssetBrowser::refresh(const std::vector<FileEntry> &entries, std::uint64_t revision) {
+    if (!indexed_ || indexedRevision_ != revision || index_.paths.size() != entries.size())
+        publish(build_index(entries), revision);
     const auto scope = directory_key(directory);
     if (sourceRevision_ == revision && cachedDirectory_ == scope && cachedFilter_ == filter &&
         cachedView_ == view && cachedExpansion_ == expansionRevision_)
         return;
+    // Appending to a query can only remove matches. Preserve global sort order.
+    const bool narrow = sourceRevision_ == revision && cachedDirectory_ == scope &&
+                        !cachedFilter_.empty() &&
+                        filter.compare(0, cachedFilter_.size(), cachedFilter_) == 0;
     sourceRevision_ = revision;
     cachedDirectory_ = scope;
     cachedFilter_ = filter;
     cachedView_ = view;
     cachedExpansion_ = expansionRevision_;
-    rows_.clear();
     const auto needle = search_key(filter);
-    std::unordered_map<std::string, std::vector<std::size_t>> children;
-    std::vector<std::string> sortKeys;
-    sortKeys.reserve(entries.size());
-    for (std::size_t index = 0; index < entries.size(); ++index) {
-        const auto &entry = entries[index];
-        sortKeys.push_back(search_key(entry.name));
-        const auto path = directory_key(entry.relativePath);
-        const bool inScope = scope.empty() || path.compare(0, scope.size() + 1, scope + "/") == 0;
-        if (!inScope)
-            continue;
-        if (!needle.empty()) {
-            if (search_key(path).find(needle) != std::string::npos)
-                rows_.push_back({index, 0});
-        } else
-            children[directory_key(entry.relativePath.parent_path())].push_back(index);
-    }
-    const auto less = [&](std::size_t left, std::size_t right) {
-        if (entries[left].directory != entries[right].directory)
-            return entries[left].directory;
-        if (sortKeys[left] != sortKeys[right])
-            return sortKeys[left] < sortKeys[right];
-        return entries[left].relativePath.generic_u8string() <
-               entries[right].relativePath.generic_u8string();
-    };
-    if (!needle.empty()) {
-        std::stable_sort(rows_.begin(), rows_.end(), [&](const auto &a, const auto &b) {
-            return less(a.sourceIndex, b.sourceIndex);
-        });
+    if (narrow) {
+        rows_.erase(std::remove_if(rows_.begin(), rows_.end(),
+                                   [&](const auto &row) {
+                                       return index_.folded[row.sourceIndex].find(needle) ==
+                                              std::string::npos;
+                                   }),
+                    rows_.end());
         return;
     }
-    for (auto &[parent, indices] : children) {
-        (void)parent;
-        std::stable_sort(indices.begin(), indices.end(), less);
+    rows_.clear();
+    if (!needle.empty()) {
+        const auto prefix = scope.empty() ? std::string{} : scope + "/";
+        for (auto i : index_.sorted)
+            if (index_.paths[i].compare(0, prefix.size(), prefix) == 0 &&
+                index_.folded[i].find(needle) != std::string::npos)
+                rows_.push_back({i, 0});
+        return;
     }
-    // Project paths are bounded by the file scan. A depth cap also protects
-    // the view against adversarial snapshots that were not produced by it.
-    const std::function<void(const std::string &, std::size_t)> append =
-        [&](const std::string &parent, std::size_t depth) {
-            const auto found = children.find(parent);
-            if (found == children.end() || depth > 64)
-                return;
-            for (const auto index : found->second) {
-                rows_.push_back({index, depth});
-                const auto path = directory_key(entries[index].relativePath);
-                if (view == EditorAssetView::Tree && entries[index].directory && expanded(path))
-                    append(path, depth + 1);
-            }
-        };
-    append(scope, 0);
+    const auto append = [&](const auto &self, const std::string &parent, size_t depth) -> void {
+        const auto it = index_.children.find(parent);
+        if (it == index_.children.end() || depth > 64)
+            return;
+        for (auto i : it->second) {
+            if (index_.paths[i] == parent)
+                continue;
+            rows_.push_back({i, depth});
+            const auto &path = index_.paths[i];
+            if (view == EditorAssetView::Tree && entries[i].directory && expanded_.count(path))
+                self(self, path, depth + 1);
+        }
+    };
+    append(append, scope, 0);
 }
 void EditorAssetBrowser::toggle_directory(std::string_view path) {
     const std::string key(path);

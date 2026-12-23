@@ -7,6 +7,7 @@
 #include "shinkou/editor/EditorLocalization.h"
 #include "shinkou/editor/EditorWorldViewport.h"
 #include "shinkou/input/InputSystem.h"
+#include <algorithm>
 #include <unordered_set>
 
 namespace shinkou::editor {
@@ -21,7 +22,7 @@ class EditorView final {
         Click click;
     };
     struct Scroll {
-        Box rect;
+        Box rect, thumb;
         float offset{}, limit{};
     };
     struct Edit {
@@ -55,7 +56,16 @@ class EditorView final {
     Edit edit;
     Box clip{};
     ui::Vec2 mouse{}, start{};
-    std::string cameraButton;
+    std::string cameraButton, scrollDrag;
+    float thumbGrip{}, lastWidth{}, lastHeight{}, lastDpi{};
+    std::size_t commandIndex{};
+    std::vector<std::string> commandMatches;
+    void scrollbars(bool popup);
+    void change_scale(float);
+    void appearance(Box);
+    void symbol(Box, std::string_view, Color);
+    bool appearanceSettings{};
+
     std::string bindingCapture, bindingError;
     bool shortcutSettings = false;
     std::uint64_t menuRevision{};
@@ -66,7 +76,8 @@ class EditorView final {
     float font = 14, row = 26, scale = 1;
     std::size_t texts = 0, visibleAssets = 0;
     struct Palette {
-        Color window, panel, raised, line, fg, dim, accent, selected, onAccent, warning, success;
+        Color window, panel, raised, line, fg, dim, accent, selected, onAccent, warning, success,
+            danger;
     } c;
     std::string tr(std::string_view en) const {
         return std::string(language.text(en));
@@ -97,6 +108,13 @@ class EditorView final {
     std::optional<Scrub> activeScrub;
     ObjectId inspected{};
     std::uint64_t drawCalls{}, previousDraws{};
+    float sampleElapsed{1};
+    bool freezeMetrics{}, sampled{};
+    std::vector<float> sampledTimes;
+    std::size_t intervalBytes{}, sampleBytes{}, sampleFrames{};
+    std::uint64_t sampledFrame{}, sampleInstances{};
+    float sampleP95{};
+    std::size_t hierarchyCursor{};
     void key(EditorKey, World &);
     void pointer(const input::InputEvent &, World &);
     const Control *hit() const;
@@ -127,10 +145,30 @@ class EditorView final {
         windowInput.attach(e.nativeWindow_);
     }
     void capture_render_stats(const render::Renderer &r) {
-        timings = r.graph().pass_timings();
-        auto total = r.stats().drawCalls;
-        drawCalls = total >= previousDraws ? total - previousDraws : total;
+        const auto total = r.stats().drawCalls;
+        const auto calls = total >= previousDraws ? total - previousDraws : total;
         previousDraws = total;
+        if (freezeMetrics)
+            return;
+        intervalBytes += surface.uploaded_bytes();
+        ++sampleFrames;
+        if (sampleElapsed < .2f && sampled)
+            return;
+        sampled = true;
+        sampleElapsed = 0;
+        sampleBytes = intervalBytes / sampleFrames;
+        intervalBytes = sampleFrames = 0;
+        sampledFrame = r.stats().frames;
+        sampleInstances = e.model_scene_instance_count();
+        drawCalls = calls;
+        timings = r.graph().pass_timings();
+        sampledTimes = e.frameTimes_;
+        if (!sampledTimes.empty()) {
+            auto sorted = sampledTimes;
+            auto pos = sorted.begin() + (sorted.size() * 95 - 1) / 100;
+            std::nth_element(sorted.begin(), pos, sorted.end());
+            sampleP95 = *pos;
+        }
     }
     void process_input(const input::InputSystem &, World &);
     void draw(render::Renderer &, World &, Seconds, FrameIndex);

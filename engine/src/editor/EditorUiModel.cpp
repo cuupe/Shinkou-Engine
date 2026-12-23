@@ -357,11 +357,15 @@ void EditorUiModel::build_default_menus() {
 
 EditorObjectTreeNode EditorUiModel::make_tree_node(const GameObject &object,
                                                    std::string_view filter, ObjectId selected) {
+    if (!filter.empty() && object.children().empty() && !matches_filter(object.name(), filter))
+        return {};
     EditorObjectTreeNode node{object.id(),
                               std::string(object.name()),
                               object.active_in_hierarchy(),
                               object.id() == selected,
                               {}};
+    if (filter.empty())
+        node.children.reserve(object.children().size());
     for (const auto &child : object.children()) {
         if (!child || child->destroy_requested())
             continue;
@@ -369,8 +373,8 @@ EditorObjectTreeNode EditorUiModel::make_tree_node(const GameObject &object,
         if (filter.empty() || childNode.name != "" || !childNode.children.empty())
             node.children.push_back(std::move(childNode));
     }
-    const bool selfMatches = matches_filter(node.name, filter);
-    if (!filter.empty() && !selfMatches && node.children.empty())
+    if (!filter.empty() && !object.children().empty() && node.children.empty() &&
+        !matches_filter(node.name, filter))
         node.name.clear();
     return node;
 }
@@ -415,11 +419,12 @@ void EditorUiModel::sync(World &world) {
                     continue;
                 if (audioSource && p.name == "assetId")
                     continue;
+                auto value = p.get();
                 EditorInspectorField field{std::to_string(component.id()) + ":" + p.name,
-                                           p.displayName, property_text(p.get()), p.editable(),
+                                           p.displayName, property_text(value), p.editable(),
                                            p.type == PropertyType::Bool};
                 field.type = p.type;
-                field.data = p.editorGet ? p.editorGet() : p.get();
+                field.data = p.editorGet ? p.editorGet() : std::move(value);
                 field.presentation = p.presentation;
                 field.minimum = p.minimum;
                 field.maximum = p.maximum;

@@ -2,6 +2,7 @@
 #include "shinkou/World.h"
 #include "shinkou/input/InputSystem.h"
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <stdexcept>
 using namespace shinkou;
@@ -49,6 +50,26 @@ int main() {try {
     editor.set_ui_qa_enabled(true);tick();
     const auto firstRect=editor.ui_interaction_regions().at("hierarchy:"+std::to_string(first));
     const auto filterRect=editor.ui_interaction_regions().at("hierarchy.filter");
+    mouseClick(firstRect);
+    key("key:Down",true);key("key:Down",false);
+    auto* selected=world.find_object(editor.layout().selectedObject);
+    require(selected && selected->name()=="Object 0","Down did not advance the hierarchy selection");
+    key("key:Up",true);key("key:Up",false);
+    require(editor.layout().selectedObject==first,"Up did not restore the hierarchy selection");
+    const auto thumb=editor.ui_interaction_regions().at("thumb:hierarchy");
+    input::InputEvent drag;drag.control="mouse:left";drag.type=input::InputEventType::MouseButtonDown;
+    drag.position={thumb.x+thumb.width/2,thumb.y+thumb.height/2};source->queue.push_back(drag);tick();
+    drag.type=input::InputEventType::MouseMove;drag.position.y=980;source->queue.push_back(drag);tick();
+    drag.type=input::InputEventType::MouseButtonUp;source->queue.push_back(drag);tick();tick();
+    require(editor.ui_interaction_regions().count("hierarchy-name:Object 9999")!=0,"scroll thumb could not reach the final row");
+    key("key:Home",true);key("key:Home",false);tick();
+    key("key:Left Ctrl",true);
+    input::InputEvent zoom;zoom.type=input::InputEventType::MouseWheel;zoom.delta={0,2};
+    source->queue.push_back(zoom);tick();tick();
+    require(std::abs(editor.ui_dpi_scale()-1.2f)<.001f,"Ctrl+wheel did not update UI scale");
+    key("key:0",true);key("key:0",false);key("key:Left Ctrl",false);tick();
+    require(std::abs(editor.ui_dpi_scale()-1.f)<.001f,"Ctrl+0 did not reset UI scale");
+    require(editor.ui_interaction_regions().count("hierarchy-name:First")!=0,"Home did not restore the first rows");
     require(editor.ui_interaction_regions().size()<250,"QA retained offscreen hierarchy records");
     input::InputEvent move;move.type=input::InputEventType::MouseMove;
     move.position={firstRect.x+firstRect.width/2,firstRect.y+firstRect.height/2};

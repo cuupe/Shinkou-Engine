@@ -179,6 +179,8 @@ void EditorView::key(EditorKey k, World &world) {
             e.finish_inspector_edit(true);
         }
         finish(true);
+        scrollDrag.clear();
+        dragAsset.clear();
         pressed.clear();
         splitter.reset();
         cameraButton.clear();
@@ -187,16 +189,31 @@ void EditorView::key(EditorKey k, World &world) {
         showCommands = false;
         return;
     }
+    if (showCommands && !commandMatches.empty()) {
+        if (k == EditorKey::Up || k == EditorKey::Down) {
+            const auto count = commandMatches.size();
+            commandIndex = (commandIndex + (k == EditorKey::Down ? 1 : count - 1)) % count;
+            auto &s = scroll["commands"];
+            const float y = commandIndex * (row + 2);
+            s.offset = std::clamp(s.offset, std::max(0.f, y + row - s.rect.height),
+                                  std::max(y, y + row - s.rect.height));
+            return;
+        }
+        if (k == EditorKey::Enter) {
+            const auto id = commandMatches[commandIndex];
+            if (e.can_execute_action(id, world)) {
+                showCommands = false;
+                edit = {};
+                e.execute_action(id, world);
+            }
+            return;
+        }
+    }
     if (!edit.id.empty()) {
         if (k == EditorKey::Enter || k == EditorKey::Tab) {
             finish(false);
-            if (showCommands && edit.id.empty()) {
-                for (auto &v : controls)
-                    if (v.id.rfind("action:", 0) == 0) {
-                        v.click(world);
-                        break;
-                    }
-            }
+            if (showCommands && edit.id.empty())
+                showCommands = false;
         } else if (k == EditorKey::A && (keys.modifiers & ControlModifier))
             edit.selected = true;
         else if (k == EditorKey::Left || k == EditorKey::Right || k == EditorKey::Home ||
@@ -218,13 +235,6 @@ void EditorView::key(EditorKey k, World &world) {
     }
     if (showCommands)
         return;
-    if (context == EditorInputContext::Hierarchy) {
-        auto &s = scroll["hierarchy"];
-        if (k == EditorKey::Home || k == EditorKey::End) {
-            s.offset = k == EditorKey::Home ? 0 : s.limit;
-            return;
-        }
-    }
     if (focus.rfind("asset:", 0) == 0) {
         if (k == EditorKey::F2) {
             renamePath = e.assetBrowser_.selection;
@@ -239,14 +249,83 @@ void EditorView::key(EditorKey k, World &world) {
             return;
         }
     }
+
+    // User bindings take priority over built-in navigation shortcuts.
     if (cameraButton.empty()) {
+        bool handled = false;
         for (auto mode : {EditorInputContext::Global, context}) {
             auto actions =
                 e.inputRouter_.route(e.actionRegistry_, e.preferences_.bindings, keys, mode);
+            handled |= actions.count != 0;
             for (size_t i = 0; i < actions.count; ++i)
                 e.execute_action(actions.actions[i]->id, world);
             if (mode == context)
                 break;
+        }
+        if (handled)
+            return;
+    }
+    if (keys.modifiers == ControlModifier && k == EditorKey::Digit0) {
+        change_scale(1);
+        return;
+    }
+    if (keys.modifiers == ControlModifier && k == EditorKey::F) {
+        const auto id = focus.rfind("asset", 0) == 0 ? "assets.filter" : "hierarchy.filter";
+        for (const auto &item : controls)
+            if (item.id == id && item.click) {
+                focus = item.id;
+                item.click(world);
+                return;
+            }
+    }
+    if (context == EditorInputContext::Hierarchy) {
+        auto &s = scroll["hierarchy"];
+        const auto &rows = hierarchy.rows();
+        if ((k == EditorKey::Up || k == EditorKey::Down || k == EditorKey::Left ||
+             k == EditorKey::Right) &&
+            !rows.empty() && s.rect.height > 0) {
+            auto it =
+                hierarchyCursor < rows.size() &&
+                        rows[hierarchyCursor].node->id == e.layout_.selectedObject
+                    ? rows.begin() + hierarchyCursor
+                    : std::find_if(
+                          rows.begin(), rows.end(),
+                          [this](const auto &r) { return r.node->id == e.layout_.selectedObject; });
+            size_t index = it == rows.end() ? 0 : std::size_t(it - rows.begin());
+            const auto &current = rows[index];
+            if (it != rows.end()) {
+                if (k == EditorKey::Up && index)
+                    --index;
+                if (k == EditorKey::Down && index + 1 < rows.size())
+                    ++index;
+                if (k == EditorKey::Left) {
+                    if (!current.node->children.empty() && hierarchy.expanded(current.node->id)) {
+                        hierarchy.set_expanded(current.node->id, false);
+                        return;
+                    }
+                    while (index && current.depth && rows[index].depth >= current.depth)
+                        --index;
+                }
+                if (k == EditorKey::Right && !current.node->children.empty()) {
+                    if (!hierarchy.expanded(current.node->id)) {
+                        hierarchy.set_expanded(current.node->id, true);
+                        return;
+                    }
+                    if (index + 1 < rows.size())
+                        ++index;
+                }
+            }
+            hierarchyCursor = index;
+            const auto id = rows[index].node->id;
+            focus = "hierarchy:" + std::to_string(id);
+            e.select_object(id, world);
+            const float y = index * row;
+            s.offset = std::max(0.f, std::min(y, std::max(s.offset, y + row - s.rect.height)));
+            return;
+        }
+        if (k == EditorKey::Home || k == EditorKey::End) {
+            s.offset = k == EditorKey::Home ? 0 : s.limit;
+            return;
         }
     }
 }
@@ -257,6 +336,11 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         mouse = {event.position.x / scale, event.position.y / scale};
     if (event.type == Type::MouseWheel) {
         const float amount = event.delta.y ? event.delta.y : event.value;
+        if (keys.modifiers == ControlModifier && !showCommands && !axis && !activeScrub &&
+            !splitter) {
+            change_scale(e.layout_.uiScale + amount * .1f);
+            return;
+        }
         if (scene.contains({mouse.x, mouse.y}) && !showCommands)
             e.navigate_viewport(ViewportNavigation::Zoom, {0, amount});
         else
@@ -271,6 +355,18 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
     if (event.type == Type::MouseButtonDown) {
         bindingCapture.clear();
         bindingError.clear();
+        if (id.rfind("scroll:", 0) == 0 && event.control == "mouse:left" &&
+            (!showCommands || id == "scroll:commands")) {
+            scrollDrag = id.substr(7);
+            auto &s = scroll[scrollDrag];
+            thumbGrip = s.thumb.contains(mouse) ? mouse.y - s.thumb.y : s.thumb.height * .5f;
+            const auto distance = s.rect.height - s.thumb.height;
+            if (distance > 0)
+                s.offset =
+                    std::clamp((mouse.y - s.rect.y - thumbGrip) / distance, 0.f, 1.f) * s.limit;
+            pressed.clear();
+            return;
+        }
         if (edit.id != id) {
             finish(id.rfind("hierarchy:", 0) == 0 && !edit.live);
             if (!edit.id.empty())
@@ -308,6 +404,15 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
         return;
     }
     if (event.type == Type::MouseMove) {
+        if (!scrollDrag.empty()) {
+            auto &s = scroll[scrollDrag];
+            const float distance = s.rect.height - s.thumb.height;
+            if (distance > 0)
+                s.offset =
+                    std::clamp((mouse.y - s.rect.y - thumbGrip) / distance, 0.f, 1.f) * s.limit;
+            ui::ui_performance().workload(ui::UiWorkload::Scroll);
+            return;
+        }
         float dx = mouse.x - start.x, dy = mouse.y - start.y;
         dragged = dragged || dx * dx + dy * dy > 16;
         if (splitter)
@@ -338,6 +443,7 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
             cameraButton.clear();
         if (event.control != "mouse:left")
             return;
+        scrollDrag.clear();
         if (activeScrub) {
             e.finish_inspector_edit();
             activeScrub.reset();
@@ -362,7 +468,22 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
 void EditorView::process_input(const input::InputSystem &input, World &world) {
     ui::UiTimer timer(ui::UiStage::Input);
     using Type = input::InputEventType;
-    scale = e.ui_dpi_scale();
+    const auto nextScale = e.ui_dpi_scale();
+    if (lastDpi && lastDpi != nextScale) {
+        // A gesture started in the old coordinate system. Never commit the
+        // monitor transition as a property edit or splitter movement.
+        if (activeScrub || axis)
+            e.finish_inspector_edit(true);
+        activeScrub.reset();
+        axis.reset();
+        splitter.reset();
+        pressed.clear();
+        dragAsset.clear();
+        scrollDrag.clear();
+        cameraButton.clear();
+        mouse = {mouse.x * lastDpi / nextScale, mouse.y * lastDpi / nextScale};
+    }
+    scale = nextScale;
     for (const auto &ev : windowInput.poll(input)) {
         ui::ui_performance().workload(ev.type == Type::MouseMove ? ui::UiWorkload::Hover
                                                                  : ui::UiWorkload::Input);
@@ -405,6 +526,7 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
                 activeScrub.reset();
                 e.finish_inspector_edit(true);
             }
+            scrollDrag.clear();
             keys = {};
             pressed.clear();
             cameraButton.clear();
