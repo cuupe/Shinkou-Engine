@@ -67,7 +67,7 @@ git submodule update --init --recursive third_party/PhysX
 
 主仓库只记录子模块 URL 和提交号，不包含它的整套源码。PhysX 不随普通 CMake
 配置自动下载或构建；它需要与本机编译器/配置一致的 SDK 产物。配置方法见
-[PhysX 集成](../docs/PhysicsIntegration.md)。
+[PhysX 集成](../docs/simulation/PhysicsIntegration.md)。
 
 ## 补丁与许可证
 

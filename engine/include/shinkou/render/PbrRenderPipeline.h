@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/render/ValidationResult.h"
 
 #include "shinkou/render/PostProcess.h"
 #include "shinkou/render/RenderScene.h"
@@ -11,13 +12,7 @@
 
 namespace shinkou::render {
 
-struct RenderDescriptorValidationResult {
-    std::vector<std::string> errors;
-
-    bool valid() const noexcept {
-        return errors.empty();
-    }
-};
+using RenderDescriptorValidationResult = ValidationResult<struct RenderDescriptorValidationTag>;
 
 struct IblParameters {
     ResourceHandle irradianceTexture{};

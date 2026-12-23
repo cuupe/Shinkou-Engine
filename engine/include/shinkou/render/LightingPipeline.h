@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/render/ValidationResult.h"
 
 #include "shinkou/render/PostProcess.h"
 #include "shinkou/render/RenderScene.h"
@@ -116,13 +117,7 @@ struct LightingPipelineDesc {
     std::vector<LightingStageDesc> stages;
 };
 
-struct LightingValidationResult {
-    std::vector<std::string> errors;
-
-    bool valid() const noexcept {
-        return errors.empty();
-    }
-};
+using LightingValidationResult = ValidationResult<struct LightingValidationTag>;
 
 LightingValidationResult validate_lighting_pipeline(const LightingPipelineDesc &description);
 bool topologically_sort_lighting_stages(const std::vector<LightingStageDesc> &stages,

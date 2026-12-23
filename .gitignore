@@ -18,3 +18,6 @@
 
 # CMake FetchContent source/build caches
 **/_deps/
+
+# Local Dear ImGui window state
+/imgui.ini

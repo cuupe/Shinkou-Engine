@@ -64,7 +64,7 @@ and the selected target. Point it at a local miniaudio header for playback.
 Omit that option for a device-free build with the silent backend and WAV codec.
 
 ```powershell
-cmake -S Tools/AudioMixerTest -B out/audio-only -G "MinGW Makefiles" -DMINIAUDIO_INCLUDE_DIR=out/build/editor/pinned-src/miniaudio
+cmake -S Tools/AudioMixerTest -B out/audio-only -G "MinGW Makefiles" -DMINIAUDIO_INCLUDE_DIR=out/build/mingw-debug/pinned-src/miniaudio
 cmake --build out/audio-only --target shinkou_audio_tests --parallel 1
 ctest --test-dir out/audio-only --output-on-failure
 cmake --build out/audio-only --target shinkou_audio_mixer_test --parallel 1

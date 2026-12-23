@@ -1,4 +1,5 @@
 #include "shinkou/render/RenderScene.h"
+#include "shinkou/core/Hash.h"
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/render/PbrRenderPipeline.h"
 #include "shinkou/render/Renderer.h"
@@ -225,10 +226,10 @@ struct GpuDrawArguments {
 };
 
 std::uint64_t gpu_batch_key(const MeshRenderItem &mesh) {
-    std::uint64_t key = 1469598103934665603ull;
+    std::uint64_t key = core::legacyFnvOffset;
     const auto append = [&key](std::uint32_t value) {
         key ^= value;
-        key *= 1099511628211ull;
+        key *= core::fnv1aPrime;
     };
     append(mesh.material.id);
     append(mesh.vertexBuffer.id);

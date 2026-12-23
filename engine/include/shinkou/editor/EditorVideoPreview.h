@@ -1,4 +1,5 @@
 #pragma once
+#include "shinkou/editor/EditorPreviewResult.h"
 
 #include "shinkou/editor/FileSystem.h"
 #include "shinkou/ui/Render.h"
@@ -27,13 +28,7 @@ struct EditorVideoPreviewSnapshot {
     }
 };
 
-struct EditorVideoPreviewResult {
-    std::uint64_t generation{0};
-    std::uint64_t sourceStamp{0};
-    std::string path;
-    std::shared_ptr<const EditorVideoPreviewSnapshot> snapshot{};
-    std::string error;
-};
+using EditorVideoPreviewResult = EditorPreviewResult<EditorVideoPreviewSnapshot>;
 
 // Extracts bounded video metadata and one decoded first-frame snapshot on
 // platforms with a registered provider. The worker never exposes decoder

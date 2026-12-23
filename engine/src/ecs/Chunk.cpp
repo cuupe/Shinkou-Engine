@@ -5,24 +5,12 @@
 #include <cstdint>
 
 namespace shinkou::ecs {
-namespace {
-
-std::uint64_t hash_types(const std::vector<TypeId> &types) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    for (const auto id : types) {
-        hash ^= id;
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
-} // namespace
 
 Archetype::Archetype(std::vector<TypeId> types, ChunkAllocator &allocator)
     : types_(std::move(types)), allocator_(&allocator) {
     std::sort(types_.begin(), types_.end());
     types_.erase(std::unique(types_.begin(), types_.end()), types_.end());
-    key_ = hash_types(types_);
+    key_ = hash_type_ids(types_.data(), types_.size());
 
     TypeId maxId = 0;
     for (const auto id : types_)

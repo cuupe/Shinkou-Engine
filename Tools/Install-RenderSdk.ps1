@@ -7,6 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $dest = Join-Path $root 'out/sr-sdk'
+if (-not $PSBoundParameters.ContainsKey('BuildDirectory') -and
+    -not (Test-Path -LiteralPath (Join-Path $root 'out/build/editor/CMakeCache.txt')) -and
+    (Test-Path -LiteralPath (Join-Path $root 'out/build/mingw-debug/CMakeCache.txt'))) {
+    $BuildDirectory = 'out/build/mingw-debug'
+}
 $bin = Join-Path $root $BuildDirectory
 $bases = @{
     amd = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX'

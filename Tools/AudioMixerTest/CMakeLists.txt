@@ -11,7 +11,7 @@ add_library(shinkou_audio STATIC
     "${audio}/AudioMixer.cpp"
     "${audio}/AudioSystem.cpp")
 target_compile_features(shinkou_audio PUBLIC cxx_std_17)
-target_include_directories(shinkou_audio PUBLIC "${root}/engine/include" "${root}/core/include")
+target_include_directories(shinkou_audio PUBLIC "${root}/engine/include")
 if(MSVC)
     target_compile_options(shinkou_audio PUBLIC /utf-8)
 endif()
@@ -41,7 +41,7 @@ else()
 endif()
 
 enable_testing()
-add_executable(shinkou_audio_tests "${root}/engine/tests/AudioSystemTests.cpp")
+add_executable(shinkou_audio_tests "${root}/engine/tests/audio/AudioSystemTests.cpp")
 target_link_libraries(shinkou_audio_tests PRIVATE shinkou_audio)
 if(MSVC)
     target_compile_options(shinkou_audio_tests PRIVATE /UNDEBUG)

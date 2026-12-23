@@ -1,4 +1,5 @@
 #include "shinkou/render/ShaderCompiler.h"
+#include "ShaderHash.h"
 
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 #include <d3d12shader.h>
@@ -152,21 +153,6 @@ constexpr std::uint32_t invalid_binding = std::numeric_limits<std::uint32_t>::ma
 
 bool is_identifier_character(char value) {
     return std::isalnum(static_cast<unsigned char>(value)) || value == '_';
-}
-
-std::uint64_t hash_bytes(std::uint64_t hash, const void *data, std::size_t size) {
-    const auto *bytes = static_cast<const std::uint8_t *>(data);
-    for (std::size_t i = 0; i < size; ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
-void hash_string(std::uint64_t &hash, std::string_view value) {
-    hash = hash_bytes(hash, value.data(), value.size());
-    const char separator = '\0';
-    hash = hash_bytes(hash, &separator, 1);
 }
 
 std::string last_identifier(std::string_view text) {
@@ -957,24 +943,24 @@ class DefaultShaderCompiler final : public IShaderCompiler {
 } // namespace
 
 std::uint64_t shader_variant_hash(const ShaderDesc &shader, BackendApi backend) {
-    std::uint64_t hash = 1469598103934665603ull;
+    std::uint64_t hash = core::legacyFnvOffset;
     const auto backendValue = static_cast<std::uint32_t>(backend);
     const auto stageValue = static_cast<std::uint32_t>(shader.stage);
     const auto sourceKindValue = static_cast<std::uint32_t>(shader.sourceKind);
-    hash = hash_bytes(hash, &backendValue, sizeof(backendValue));
-    hash = hash_bytes(hash, &stageValue, sizeof(stageValue));
-    hash = hash_bytes(hash, &sourceKindValue, sizeof(sourceKindValue));
-    hash = hash_bytes(hash, &shader.revision, sizeof(shader.revision));
-    hash_string(hash, shader.name);
-    hash_string(hash, shader.entryPoint);
-    hash_string(hash, shader.profile);
-    hash_string(hash, shader.source);
+    hash = core::hash_bytes(&backendValue, sizeof(backendValue), hash);
+    hash = core::hash_bytes(&stageValue, sizeof(stageValue), hash);
+    hash = core::hash_bytes(&sourceKindValue, sizeof(sourceKindValue), hash);
+    hash = core::hash_bytes(&shader.revision, sizeof(shader.revision), hash);
+    hash = hash_shader_string(hash, shader.name);
+    hash = hash_shader_string(hash, shader.entryPoint);
+    hash = hash_shader_string(hash, shader.profile);
+    hash = hash_shader_string(hash, shader.source);
     if (!shader.bytecode.empty())
-        hash = hash_bytes(hash, shader.bytecode.data(), shader.bytecode.size());
+        hash = core::hash_bytes(shader.bytecode.data(), shader.bytecode.size(), hash);
     auto defines = shader.defines;
     std::sort(defines.begin(), defines.end());
     for (const auto &define : defines)
-        hash_string(hash, define);
+        hash = hash_shader_string(hash, define);
     return hash;
 }
 

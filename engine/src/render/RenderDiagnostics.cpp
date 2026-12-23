@@ -574,9 +574,12 @@ RenderGraphReport build_render_graph_report(const RenderGraph &graph) {
                              });
             if (found == report.lifetimes.end())
                 continue;
+            // Pass indices are visited in ascending order. Leave both sentinels
+            // intact for unused resources.
+            if (found->uses.empty())
+                found->firstPass = passIndex;
+            found->lastPass = passIndex;
             found->uses.push_back({passIndex, pass.queue, access.usage});
-            found->firstPass = std::min(found->firstPass, passIndex);
-            found->lastPass = std::max(found->lastPass, passIndex);
         }
     }
 
