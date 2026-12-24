@@ -6,7 +6,8 @@ class Court {
     render::ResourceHandle vertices_{}, indices_{};
     struct Part {
         Entity entity;
-        float period, parallax;
+        math::Vec3 tangent;
+        float parallax;
     };
     std::vector<Part> parts_;
 

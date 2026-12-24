@@ -1,6 +1,6 @@
 # Standalone scene. Never bundle the local test assets.
-add_library(shinkou_locomotion_script STATIC EXCLUDE_FROM_ALL Anbi.cpp Locomotion.cpp)
-target_link_libraries(shinkou_locomotion_script PUBLIC ShinkouEngine::MMD PRIVATE shinkou_asset_readers)
+add_library(shinkou_locomotion_script STATIC EXCLUDE_FROM_ALL Anbi.cpp Locomotion.cpp OrbitCamera.cpp)
+target_link_libraries(shinkou_locomotion_script PUBLIC ShinkouEngine::MMD PRIVATE shinkou_asset_readers comctl32)
 target_include_directories(shinkou_locomotion_script PUBLIC ".")
 if(MSVC)
     target_compile_options(shinkou_locomotion_script PRIVATE /utf-8)

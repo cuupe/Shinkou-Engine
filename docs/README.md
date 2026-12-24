@@ -24,7 +24,7 @@
 - [渲染接口](rendering/RenderingArchitecture.md) · [帧生命周期与渲染阶段](rendering/RenderPipeline.md) · [兼容性检查](rendering/BackendChecks.md)
 - [图形设置](rendering/GraphicsSettings.md) · [Windows 显卡接口](rendering/WindowsGpu.md) · [海洋示例](examples/OceanDemo.md)
 - [MMD 扩展与播放器](examples/MmdLive.md)
-- [千咲移动与闪避示例](examples/Locomotion.md)
+- [千咲动作测试场景](examples/Locomotion.md)
 
 ## 编辑器
 

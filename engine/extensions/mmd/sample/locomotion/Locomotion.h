@@ -4,14 +4,33 @@
 #include <filesystem>
 
 namespace shinkou::locomotion {
-enum class Action : unsigned { Idle, Walk, Run, EvadeFront, EvadeBack, Count };
-inline constexpr std::array<const char *, unsigned(Action::Count)> Names{
-    "Idle", "Walk", "Run", "Evade_Front", "Evade_Back"};
+enum class Action : unsigned {
+#define MOTION(id, file, label, next) id,
+#include "Actions.inc"
+#undef MOTION
+    Count
+};
+struct ActionInfo {
+    const char *file;
+    const wchar_t *label;
+    Action next;
+};
+inline constexpr std::array<ActionInfo, unsigned(Action::Count)> Actions{{
+#define MOTION(id, file, label, next) {file, label, Action::next},
+#include "Actions.inc"
+#undef MOTION
+}};
+constexpr auto &info(Action action) {
+    return Actions[unsigned(action)];
+}
+constexpr bool turning(Action a) {
+    return a == Action::TurnBack || a == Action::SwitchOut || a == Action::FlyBack;
+}
 
 struct Motions {
     std::shared_ptr<const animation::Skeleton> rig;
     animation::BoneIndex root{animation::InvalidBone};
-    std::array<animation::AnimationClip, Names.size()> clips;
+    std::array<animation::AnimationClip, Actions.size()> clips;
     const auto &operator[](Action state) const {
         return clips[unsigned(state)];
     }
@@ -20,6 +39,9 @@ Motions import_anbi(const std::filesystem::path &, std::shared_ptr<const animati
 
 struct Keys {
     bool w{}, a{}, s{}, d{}, run{}, evade{}, pause{}, quit{};
+    float cameraYaw{};
+    bool attack{};                 // Hold for the four-hit chain.
+    Action command{Action::Count}; // Single press, consumed once even on a long frame.
 };
 
 // Borrows an immutable motion set. Each actor has its own clock and root delta.
@@ -28,12 +50,18 @@ class Character {
     animation::Animator player_;
     Action action_{Action::Idle};
     Keys previous_;
-    float yaw_{}, cooldown_{};
+    Action buffered_{Action::Count};
+    float yaw_{}, desiredYaw_{}, entryYaw_{}, cooldown_{}, idleTime_{};
+    float carryDuration_{}, carryRemaining_{};
+    math::Vec3 velocity_{}, carry_{};
+    bool manualTurn_{};
     double clock_{};
     math::Vec3 position_{};
     bool paused_{}, quit_{};
-    void enter(Action, float fade);
-    void advance(const Keys &, bool dodge, float seconds);
+    void enter(Action, float fade, float start = 0);
+    void steer(bool moving, bool run, float heading);
+    void decide(const Keys &, bool dodge, Action command, bool moving, float heading);
+    void advance(const Keys &, bool dodge, Action command, float seconds);
 
   public:
     explicit Character(const Motions &);

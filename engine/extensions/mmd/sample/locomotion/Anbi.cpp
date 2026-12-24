@@ -49,8 +49,8 @@ BoneIndex require(const Skeleton &rig, const char *name) {
     return id;
 }
 AnimationClip convert(const editor::EditorModelPreviewSnapshot &asset, const RestPose &rest,
-                      const Skeleton &dst, const Avatar &target, BoneIndex root,
-                      const std::string &name) {
+                      const Skeleton &dst, const Avatar &target, BoneIndex root, Action action) {
+    const std::string name = info(action).file;
     const auto &source = *asset.animationSkeleton;
     const auto &input = *asset.animations->front().cpuClip;
     if (!(input.duration() > 0 && input.duration() < 30))
@@ -78,22 +78,45 @@ AnimationClip convert(const editor::EditorModelPreviewSnapshot &asset, const Res
     Pose pose;
     pose.resize(dst.bone_count());
     AnimationClip result(dst.bone_count());
-    result.set_duration(input.duration());
+    // These 60 Hz exports include the first sample of a padded tail. Keeping
+    // that extra tick stalls the root and both feet once per stride.
+    const int frames =
+        int(std::lround(input.duration() * 60.f)) - (action == Action::Shake ? 0 : 1);
+    if (frames < 1)
+        throw std::runtime_error("Empty motion " + name);
+    result.set_duration(float(frames) / 60.f);
     result.set_name(name);
     const auto origin = math::TransformPoint(sampler.pose().model[marker], {});
-    const unsigned count = unsigned(std::ceil(input.duration() * 60.f));
-    for (unsigned frame = 0; frame <= count; ++frame) {
-        const float time = input.duration() * (float(frame) / count);
+    auto yaw = [](const math::Mat4 &m) { return std::atan2(m(0, 2), m(2, 2)); };
+    float previous = yaw(sampler.pose().model[marker]), angle = 0;
+    for (int frame = 0; frame <= frames; ++frame) {
+        const float time = float(frame) / 60;
         sampler.seek(time);
         auto &in = sampler.pose();
-        // Root is a sibling of Bip001. Remove its trajectory in source space
-        // so the reference frame correction cannot tilt travel into height.
-        auto travel = math::TransformPoint(in.model[marker], {}) - origin;
+        // The marker is a sibling of Bip001. Combo segments start at nonzero
+        // coordinates: subtract the absolute marker, accumulate only the delta.
+        const auto &markerMatrix = in.model[marker];
+        const auto point = math::TransformPoint(markerMatrix, {});
+        auto travel = point - origin;
         travel.y = 0;
-        for (auto &matrix : in.model) {
-            matrix(0, 3) -= travel.x;
-            matrix(2, 3) -= travel.z;
+        auto &hip = in.model[from.bone("hips")];
+        math::Vec3 localHip{hip(0, 3) - point.x, hip(1, 3), hip(2, 3) - point.z};
+        if (turning(action)) {
+            // Keep travel in clip-entry space. Remove the authored half turn
+            // before retargeting so the actor can retain it into the next clip.
+            const auto facing = yaw(markerMatrix);
+            angle += std::remainder(facing - previous, math::TwoPi);
+            previous = facing;
+            result.track(root).rotations.push_back({time, math::FromAxisAngle({0, 1, 0}, angle)});
+            const auto inverse = math::FromAxisAngle({0, 1, 0}, -angle);
+            for (size_t j = 0; j < source.bone_count(); ++j)
+                if (source.parents[j] == InvalidBone)
+                    in.local[j].rotation = inverse * in.local[j].rotation;
+            localHip = math::Rotate(inverse, localHip);
         }
+        // AvatarTransfer reads local rotations and the model-space hips position.
+        hip(0, 3) = localHip.x;
+        hip(2, 3) = localHip.z;
         if (!transfer.apply(in, pose, scratch))
             throw std::runtime_error("Invalid pose in " + name);
         // PMX torso and legs share the waist. Translate it once and keep
@@ -103,12 +126,14 @@ AnimationClip convert(const editor::EditorModelPreviewSnapshot &asset, const Res
         result.track(root).positions.push_back(
             {time, dst.bindPose[root].position + travel * transfer.translation_scale()});
         for (size_t i = 0; i < dst.bone_count(); ++i) {
+            if (i == root)
+                continue;
             auto &track = result.track(i);
             auto q = pose.local[i].rotation;
             if (track.rotations.empty() && math::LengthSquared(q - math::Quat{}) == 0)
                 continue;
             if (track.rotations.empty() && frame)
-                track.rotations.push_back({input.duration() * (float(frame - 1) / count), {}});
+                track.rotations.push_back({float(frame - 1) / 60.f, {}});
             track.rotations.push_back({time, q});
         }
     }
@@ -132,15 +157,15 @@ Motions import_anbi(const std::filesystem::path &path, std::shared_ptr<const Ske
                                        AvatarKind::Humanoid);
     editor::FileSystemService files(path);
     const auto rest = rest_pose(files);
-    for (size_t i = 0; i < Names.size(); ++i) {
-        const std::string file = std::string("Anbi_") + Names[i] + ".FBX";
+    for (size_t i = 0; i < Actions.size(); ++i) {
+        const std::string file = std::string("Anbi_") + Actions[i].file + ".FBX";
         // Reuse the engine CPU importer. No editor or GPU is opened.
         auto data = editor::load_editor_model_preview(files, file, 1, i + 1);
         auto &s = data.snapshot;
         if (!s || !s->animationSkeleton || !s->animations || s->animations->empty() ||
             !s->animations->front().cpuClip)
             throw std::runtime_error("Cannot import " + file + ": " + data.error);
-        result.clips[i] = convert(*s, rest, dst, target, result.root, Names[i]);
+        result.clips[i] = convert(*s, rest, dst, target, result.root, Action(i));
     }
     return result;
 }

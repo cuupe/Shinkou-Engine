@@ -26,27 +26,28 @@ struct Geometry {
         quad(f, {x, y, z}, {x, y + h, z}, {x + w, y + h, z}, {x + w, y, z});
     }
     void build() {
-        line(Deck, -520, -240, 1040, 760);
+        // The camera can now turn all the way around. Cover the far plane and
+        // leave one half-period of overlap on every edge of the tiled deck.
+        line(Deck, -680, -680, 1360, 1360);
         for (int i = -16; i < 16; ++i)
-            for (int j = -6; j < 13; ++j)
+            for (int j = -16; j < 16; ++j)
                 if ((i + j) % 2 == 0)
                     line(Tile, i * 24.f, j * 24.f, 24.f, 24.f);
         for (int i = -20; i <= 20; ++i) {
             const float at = 24.f * i;
-            line(Joint, at, -200, .095f, 660);
-            if (i >= -8)
-                line(Joint, -480, at, 960, .095f);
+            line(Joint, at, -480, .095f, 960);
+            line(Joint, -480, at, 960, .095f);
             if (i % 4 == 0) {
-                line(Paint, at - 23, -200, .16f, 660);
-                line(Signal, at - 24, -200, .58f, 660);
-                for (int j = -8; j < 18; ++j) {
+                line(Paint, at - 23, -480, .16f, 960);
+                line(Signal, at - 24, -480, .58f, 960);
+                for (int j = -20; j < 20; ++j) {
                     line(Paint, at - 25, j * 24.f, 2, .25f);
                     line(Paint, at - 25, j * 24.f + 12, 1, .16f);
                 }
             }
         }
         for (int i = -4; i <= 4; ++i)
-            for (int j = -2; j < 5; ++j) {
+            for (int j = -4; j <= 4; ++j) {
                 float x = 96.f * i, z = j * 96.f;
                 for (int k = 0; k < 80; ++k) {
                     if (k % 20 < 2)
@@ -149,13 +150,18 @@ void Court::create(Renderer &renderer, StandardRenderPipeline &pipeline, World &
         draw.firstIndex = first;
         draw.boundsRadius = 0;
         first += count;
-        auto id = ecs.create();
-        ecs.emplace<TransformComponent>(id, TransformComponent{});
-        ecs.emplace<MeshRendererComponent>(id, draw);
-        parts_.push_back({id, i < Skyline ? 96.f : 312.f,
-                          i < Skyline    ? 1.f
-                          : i == Skyline ? .055f
-                                         : .16f});
+        // Reuse the same strip of buildings on each side. Its local X axis
+        // gives the scrolling direction for that view of the skyline.
+        const bool deck = i < Skyline;
+        for (int side = 0; side < (deck ? 1 : 4); ++side) {
+            auto id = ecs.create();
+            TransformComponent transform;
+            transform.local.rotation = math::FromAxisAngle({0, 1, 0}, side * math::HalfPi);
+            ecs.emplace<TransformComponent>(id, transform);
+            ecs.emplace<MeshRendererComponent>(id, draw);
+            const Vec3 tangent = deck ? Vec3{} : math::Rotate(transform.local.rotation, {1, 0, 0});
+            parts_.push_back({id, tangent, deck ? 0.f : i == Skyline ? .055f : .16f});
+        }
     }
     auto light = [&](Vec3 color, float intensity, math::Vec3 angles, bool shadow) {
         auto id = ecs.create();
@@ -173,10 +179,12 @@ void Court::create(Renderer &renderer, StandardRenderPipeline &pipeline, World &
     light({.64f, .77f, 1}, .71f, {.33f, -2.48f, 0}, false);
 }
 void Court::follow(World &world, Vec3 center) {
-    for (auto &part : parts_)
-        world.ecs().get<TransformComponent>(part.entity).local.position = {
-            -std::remainder(center.x * part.parallax, part.period), 0,
-            part.parallax == 1 ? -std::remainder(center.z, part.period) : 0};
+    const Vec3 deck{-std::remainder(center.x, 96.f), 0, -std::remainder(center.z, 96.f)};
+    for (const auto &part : parts_) {
+        const float distance = math::Dot(center, part.tangent) * part.parallax;
+        world.ecs().get<TransformComponent>(part.entity).local.position =
+            part.parallax == 0 ? deck : part.tangent * -std::remainder(distance, 312.f);
+    }
 }
 void Court::release(Renderer &r) {
     if (vertices_)

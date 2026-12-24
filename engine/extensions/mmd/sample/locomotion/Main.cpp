@@ -2,7 +2,9 @@
 #include "Court.h"
 #include "Locomotion.h"
 #include "MmdMesh.h"
+#include "OrbitCamera.h"
 #include "SampleAssets.h"
+#include "SceneInput.h"
 #include "shinkou/jobs/JobSystem.h"
 #include "shinkou/mmd/Motion.h"
 #include "shinkou/platform/Window.h"
@@ -59,7 +61,9 @@ struct Scene {
     jobs::JobSystem workers{2};
     ResourceHandle texture{};
     unsigned width{}, height{};
-    math::Vec3 follow{};
+    OrbitCamera orbit;
+    math::Vec3 previous{}, lag{};
+    float lift{}, jump{};
     explicit Scene(Renderer &r) : renderer(r) {
     }
     ~Scene() {
@@ -122,15 +126,32 @@ struct Scene {
         if (!skin.deform_pose(actor->player().pose(), actor->clock(), vertices, &workers))
             throw std::runtime_error("Invalid FK pose");
         auto transform = actor->transform();
-        // Camera-relative rendering keeps the shadow volume small during long runs.
-        follow = math::Lerp(follow, transform.position, 1.f - std::exp(-dt * 21.f));
-        transform.position -= follow;
-        float bottom = 0;
-        for (auto &v : vertices)
+        // Exact first-order follow for a target travelling at uniform velocity
+        // between frames. Simple lerp to the end point shimmers at uneven FPS.
+        const float x = dt * 24.f;
+        lag = x > 0 ? lag * std::exp(-x) + (transform.position - previous) * (-std::expm1(-x) / x)
+                    : math::Vec3{};
+        previous = transform.position;
+        // Limit lag during very fast attacks. Keep the shadow volume close to the actor.
+        transform.position = lag / std::sqrt(1.f + math::LengthSquared(lag) / 36.f);
+        court.follow(world, previous - transform.position);
+        float bottom = vertices.front().position.y, top = bottom;
+        for (const auto &v : vertices) {
             bottom = std::min(bottom, v.position.y);
-        // Flat test deck only. Preserve airtime and correct small shoe penetrations.
-        transform.position.y += std::min(-bottom, 1.4f);
-        court.follow(world, follow);
+            top = std::max(top, v.position.y);
+        }
+        // Filter the floor correction through toe-off instead of releasing
+        // the entire penetration in one frame as the supporting foot changes.
+        const float contact = std::clamp(-bottom, 0.f, 1.4f);
+        lift = dt > 0 ? lift + (contact - lift) *
+                                   (1.f - std::exp(-(contact > lift ? 34.f : 14.f) * dt))
+                      : contact;
+        transform.position.y += lift;
+        // A high jump can exceed twice the standing height. Leave the ordinary
+        // gait inside a dead zone and bound lag on the way up and down.
+        const float above = std::max(0.f, (top + bottom) * .5f - 10.8f);
+        jump = std::clamp(jump + (above - jump) * (1 - std::exp(-25 * dt)), above - 1.5f,
+                          above + 1.5f);
         mesh.set_pose(transform, true);
         anime::AnimeFacePose face;
         math::Vec3 left, right;
@@ -150,11 +171,8 @@ struct Scene {
         lens.nearPlane = .8f;
         lens.farPlane = 480;
         lens.verticalFieldOfView = .64f;
-        math::Transform camera;
-        camera.rotation = math::FromAxisAngle({1, 0, 0}, .235f);
-        camera.position =
-            math::Vec3{0, 9, 0} +
-            math::Rotate(camera.rotation, {0, 0, -44.f * std::max(1.f, 1.35f / aspect)});
+        auto camera = orbit.transform(aspect);
+        camera.position.y += jump;
         auto view = make_render_view(lens, camera, aspect);
         renderer.begin_graph();
         if (!pipeline.build_world(renderer, world, texture, dt, &view))
@@ -177,7 +195,10 @@ struct Scene {
 void verify(Scene &scene, const fs::path &folder) {
     auto simulate = [&](Keys keys, int frames, const char *name) {
         for (int i = 0; i < frames; ++i) {
+            scene.orbit.update(1.f / 60);
+            keys.cameraYaw = scene.orbit.yaw();
             scene.actor->tick(keys, 1.f / 60);
+            keys.command = Action::Count;
             scene.update(1.f / 60);
             keys.evade = false;
         }
@@ -188,7 +209,7 @@ void verify(Scene &scene, const fs::path &folder) {
     simulate({}, 1, "idle.png");
     Keys keys;
     keys.d = true;
-    simulate(keys, 24, "walk.png");
+    simulate(keys, 75, "walk.png");
     keys.run = true;
     simulate(keys, 24, "run.png");
     keys.evade = true;
@@ -200,6 +221,19 @@ void verify(Scene &scene, const fs::path &folder) {
     keys = {};
     keys.w = true;
     simulate(keys, 57, "forward.png");
+    keys = {};
+    keys.s = true;
+    simulate(keys, 15, "turn.png");
+    simulate({}, 32, "stop.png");
+    scene.orbit.rotate(math::Pi, .08f);
+    scene.orbit.zoom(1.f);
+    simulate({}, 80, "orbit.png");
+    keys = {};
+    keys.attack = true;
+    simulate(keys, 52, "combo.png");
+    keys = {};
+    keys.command = Action::Branch4;
+    simulate(keys, 49, "jump.png");
     keys = {};
     keys.pause = true;
     scene.actor->tick(keys, 1.f / 60);
@@ -226,18 +260,25 @@ void run(const Settings &settings) {
         throw std::runtime_error("DirectX 11: " + renderer.last_error());
     Scene scene(renderer);
     scene.create(settings, window.width(), window.height());
+    if (!scene.orbit.attach(hwnd))
+        throw std::runtime_error("Cannot attach orbit camera");
+    SceneInput input(hwnd);
     if (probe) {
+        // Exercise the real window callback without taking foreground focus.
+        SendMessageW(hwnd, WM_KEYDOWN, 'W', 1);
+        SendMessageW(hwnd, WM_KEYUP, 'W', 0xc0000001);
+        if (!input.read(0).w)
+            throw std::runtime_error("Missed short press");
         verify(scene, settings.probe);
         return;
     }
     auto &actor = *scene.actor;
     const auto title = [&] {
-        constexpr const wchar_t *labels[] = {L"待机", L"行走", L"跑步", L"前闪", L"后闪"};
-        std::wstring status = actor.paused() ? L"已暂停" : labels[unsigned(actor.action())];
-        SetWindowTextW(hwnd,
-                       (L"Shinkou  /  千咲    ·    " + status +
-                        L"       WASD 移动     Shift 跑步     Space 闪避     P 暂停     Esc 退出")
-                           .c_str());
+        std::wstring status = actor.paused() ? L"已暂停" : info(actor.action()).label;
+        SetWindowTextW(hwnd, (L"Shinkou  /  千咲    ·    " + status +
+                              L"       WASD 移动   Shift 跑   空格 闪避   左键 连击   右键 视角   "
+                              L"滚轮 缩放   R 复位   P 暂停   Esc 退出")
+                                 .c_str());
     };
     scene.update(0);
     scene.draw(0);
@@ -254,15 +295,16 @@ void run(const Settings &settings) {
             last = Clock::now();
             continue;
         }
-        auto down = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
-        Keys keys{down('W'),      down('A'),      down('S'), down('D'),
-                  down(VK_SHIFT), down(VK_SPACE), down('P'), down(VK_ESCAPE)};
         auto now = Clock::now();
         float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.f, .1f);
         last = now;
         auto action = actor.action();
         bool paused = actor.paused();
-        actor.tick(keys, dt);
+        if (!paused)
+            scene.orbit.update(dt);
+        actor.tick(input.read(scene.orbit.yaw()), dt);
+        if (paused != actor.paused())
+            scene.orbit.set_enabled(!actor.paused());
         if (actor.quit())
             break;
         if (paused != actor.paused() || action != actor.action())
