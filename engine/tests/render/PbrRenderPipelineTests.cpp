@@ -493,8 +493,13 @@ bool depth_variants() {
         if (std::none_of(pass.accesses.begin(), pass.accesses.end(),
                          [&](const auto &item) { return item.resource.id == mask.id; }))
             return false;
-    unsigned masked = 0, opaque = 0;
+    unsigned masked = 0, opaque = 0, objectUniforms = 0;
     for (const auto &node : graph.resources()) {
+        // Four separate surfaces with the same transform keep their own
+        // materials but need just one model buffer per depth/shadow build.
+        const auto *buffer = std::get_if<BufferDesc>(&node.description);
+        if (buffer && buffer->uniformBuffer && buffer->size == sizeof(ObjectFrameData))
+            ++objectUniforms;
         const auto *material = std::get_if<MaterialDesc>(&node.description);
         if (!material)
             continue;
@@ -506,7 +511,7 @@ bool depth_variants() {
             ++masked;
     }
     library.release(renderer);
-    return opaque == 6 && masked == 6 && renderer.resource_description(mask);
+    return objectUniforms == 2 && opaque == 6 && masked == 6 && renderer.resource_description(mask);
 }
 } // namespace
 

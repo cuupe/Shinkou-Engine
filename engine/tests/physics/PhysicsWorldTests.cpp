@@ -1,5 +1,6 @@
 #include "shinkou/physics/PhysicsWorld.h"
 #include "shinkou/physics/SpringRig.h"
+#include <algorithm>
 #include <iostream>
 #include <vector>
 
@@ -126,6 +127,53 @@ int main() {
         overlap.step();
         if ((overlap.contacts()>0) == masked) return 30;
         if (masked ? overlap.state(1).position.x>.13f : overlap.state(1).position.x<.19f) return 31;
+    }
+    // Static, limited and unconstrained axes may all share a joint. The five
+    // passes must apply the same implicit spring as the scalar expression.
+    for (int mode=0; mode<3; ++mode) {
+        using namespace shinkou::math;
+        SpringRig limits({0,0,0});
+        BodyDesc anchor;
+        anchor.kinematic = true;
+        anchor.filter.mask = 0;
+        anchor.shapes = {ShapeDesc::sphere(.2f)};
+        BodyDesc weight = anchor;
+        weight.kinematic = false;
+        weight.mass = 2.f;
+        SpringJoint c;
+        c.b = 1;
+        c.linearMin = {.1f,-.25f,1.f};
+        c.linearMax = mode == 0 ? c.linearMin : Vec3{.1f,.25f,-1.f};
+        c.linearSpring = mode == 2 ? Vec3{1000,0,3600} : Vec3{};
+        if (!limits.add_body(anchor) || !limits.add_body(weight) || !limits.add_joint(c))
+            return 32;
+        limits.teleport(1, {1,2,3}, {});
+        limits.step();
+        auto expected = Vec3{1,2,3};
+        for(int pass=0;pass<5;++pass)
+            for(int k=0;k<3;++k) {
+                const auto lo=c.linearMin[k], hi=c.linearMax[k];
+                auto clamp = [&](float x) { return lo<=hi ? std::clamp(x,lo,hi) : x; };
+                const auto dt = SpringRig::stepSeconds;
+                expected[k] = clamp(clamp(expected[k]) / (1+c.linearSpring[k]*.1f*dt*dt));
+            }
+        if (Length(limits.state(1).position-expected) > 1.e-5f) return 33;
+    }
+    // The first contact pushes the middle sphere into the third. The second
+    // pair must see the new position, including in the broad phase.
+    {
+        SpringRig chain({0,0,0});
+        BodyDesc sphere;
+        sphere.shapes = {ShapeDesc::sphere(1)};
+        sphere.kinematic = true;
+        if (!chain.add_body(sphere)) return 34;
+        sphere.kinematic = false;
+        sphere.position.y = 1;
+        if (!chain.add_body(sphere)) return 35;
+        sphere.position.y = 3.5f;
+        if (!chain.add_body(sphere)) return 36;
+        chain.step();
+        if (chain.state(2).position.y < 3.74f || chain.contacts() < 2) return 37;
     }
     std::cout << "physics world tests passed (" << automaticBackend << ")\n";
     return 0;

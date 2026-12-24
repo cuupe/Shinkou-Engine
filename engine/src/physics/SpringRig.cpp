@@ -15,19 +15,11 @@ Vec3 capped(Vec3 v, float limit) {
 // First order correction in world space. All angular impulses are bounded.
 void rotate_by(Quat &q, Vec3 delta) {
     delta = capped(delta, .36f);
-    q = Normalize(Quat{delta.x*.5f, delta.y*.5f, delta.z*.5f, 1} * q);
-}
-
-Vec3 error(Vec3 v, Vec3 lo, Vec3 hi, Vec3 spring, float inverseMass) {
-    Vec3 result{};
-    for (int k=0; k<3; ++k) {
-        const float goal = lo[k] <= hi[k] ? std::clamp(v[k],lo[k],hi[k]) : v[k];
-        const float kdt = std::max(spring[k],0.f)*inverseMass*
-                          SpringRig::stepSeconds*SpringRig::stepSeconds;
-        const float relaxed = goal / (1.f + kdt);
-        result[k] = v[k] - (lo[k] <= hi[k] ? std::clamp(relaxed,lo[k],hi[k]) : relaxed);
-    }
-    return result;
+    q = Quat{delta.x*.5f, delta.y*.5f, delta.z*.5f, 1} * q;
+    // Unit input and a capped kick give a squared norm in [1, 1.0324].
+    // Keep robust normalization for unexpected input outside that range.
+    const float norm = LengthSquared(q);
+    q = norm >= .5f && norm <= 2.f ? q * (1.f / std::sqrt(norm)) : Normalize(q);
 }
 
 // Closest points on two finite capsule axes. Spheres have zero-length axes.
@@ -41,6 +33,33 @@ Vec3 separation(Vec3 p, Vec3 u, Vec3 q, Vec3 v) {
     return r + u*s - v*t;
 }
 } // namespace
+
+SpringRig::Limits::Limits(Vec3 lo, Vec3 hi, Vec3 spring, float inverseMass)
+    : low(lo), high(hi), mode(Mode::Locked) {
+    for (int k=0; k<3; ++k) {
+        divisor[k] = 1.f + std::max(spring[k],0.f)*inverseMass*stepSeconds*stepSeconds;
+        if (lo[k] != hi[k] && mode != Mode::Spring)
+            mode = Mode::Range;
+        if (divisor[k] != 1.f && lo[k] != hi[k])
+            mode = Mode::Spring;
+    }
+}
+
+Vec3 SpringRig::Limits::error(Vec3 v) const {
+    if (mode == Mode::Locked) return v-low;
+    Vec3 result{};
+    for (int k=0; k<3; ++k) {
+        const bool bounded = low[k] <= high[k];
+        const float goal = bounded ? std::clamp(v[k],low[k],high[k]) : v[k];
+        if (mode == Mode::Range) {
+            result[k] = v[k] - goal;
+        } else {
+            const float relaxed = goal/divisor[k];
+            result[k] = v[k] - (bounded ? std::clamp(relaxed,low[k],high[k]) : relaxed);
+        }
+    }
+    return result;
+}
 
 SpringRig::SpringRig(Vec3 gravity) {
     world_.set_gravity(gravity);
@@ -76,7 +95,7 @@ bool SpringRig::add_body(BodyDesc body) {
     s.simulationEnabled = false;
     p.id = world_.create_body(body);
     if (!p.id) return false;
-    sweep_.push_back(particles_.size());
+    sweep_.push_back({particles_.size(), 0, p.filter});
     particles_.push_back(p);
     states_.emplace_back();
     world_.get_body_state(p.id,states_.back());
@@ -88,7 +107,11 @@ bool SpringRig::add_joint(const SpringJoint &j) {
     const auto &a = states_[j.a], &b = states_[j.b];
     if (!particles_[j.a].weight && !particles_[j.b].weight) return false;
     const auto qa = Conjugate(a.rotation), qb = Conjugate(b.rotation);
-    constraints_.push_back({j,Rotate(qa,j.position-a.position),Rotate(qb,j.position-b.position),
+    const auto &pa = particles_[j.a], &pb = particles_[j.b];
+    constraints_.push_back({j.a, j.b,
+                            {j.linearMin,j.linearMax,j.linearSpring,(pa.weight+pb.weight)/5},
+                            {j.angularMin,j.angularMax,j.angularSpring,(pa.inertia+pb.inertia)/5},
+                            Rotate(qa,j.position-a.position),Rotate(qb,j.position-b.position),
                             qa*j.rotation,qb*j.rotation});
     return true;
 }
@@ -125,14 +148,13 @@ void SpringRig::drive(std::size_t i, Vec3 position, Quat rotation,
 }
 
 void SpringRig::project(const Constraint &c) {
-    const auto &j = c.desc;
-    auto &a = states_[j.a], &b = states_[j.b];
-    const auto &pa = particles_[j.a], &pb = particles_[j.b];
+    auto &a = states_[c.a], &b = states_[c.b];
+    const auto &pa = particles_[c.a], &pb = particles_[c.b];
     const float w = pa.weight+pb.weight;
     const auto qa = a.rotation*c.frameA;
     const auto ra = Rotate(a.rotation,c.armA), rb = Rotate(b.rotation,c.armB);
     auto delta = Rotate(Conjugate(qa), b.position + rb - a.position - ra);
-    delta = Rotate(qa,error(delta,j.linearMin,j.linearMax,j.linearSpring,w/5));
+    delta = Rotate(qa,c.linear.error(delta));
     const float magnitude = LengthSquared(delta);
     if (magnitude > 1.e-12f) {
         // Include the torque of the joint impulse about each centre of mass.
@@ -148,10 +170,16 @@ void SpringRig::project(const Constraint &c) {
     auto q = Conjugate(frame)*(b.rotation*c.frameB);
     if (q.w < 0) q = -q;
     const Vec3 xyz{q.x,q.y,q.z};
-    const float angle = Length(xyz);
-    const auto rel = xyz*(angle < .01f ? 2.f : 2.f*std::atan2(angle,q.w)/angle);
+    const float length2 = LengthSquared(xyz);
+    float factor = 2.f;
+    if (length2 >= .0001f) {
+        // xyz is the vector part of a unit relative rotation.
+        const float angle = length2 <= 2.f ? std::sqrt(length2) : Length(xyz);
+        factor = 2.f*std::atan2(angle,q.w)/angle;
+    }
+    const auto rel = xyz*factor;
     const float inv = pa.inertia+pb.inertia;
-    auto turn = Rotate(frame,error(rel,j.angularMin,j.angularMax,j.angularSpring,inv/5));
+    auto turn = Rotate(frame,c.angular.error(rel));
     if (LengthSquared(turn) > 1.e-12f && inv > 0) {
         if (pa.weight) rotate_by(a.rotation,turn*(.82f*pa.inertia/inv));
         if (pb.weight) rotate_by(b.rotation,turn*(-.82f*pb.inertia/inv));
@@ -163,18 +191,26 @@ void SpringRig::collide() {
         auto &p = particles_[i];
         p.segment = Rotate(states_[i].rotation,p.axis)*p.length;
     }
-    auto left = [&](std::size_t i) { return states_[i].position.y-particles_[i].bound; };
-    std::sort(sweep_.begin(),sweep_.end(),[&](auto i,auto j) { return left(i)<left(j); });
+    // Keep the sweep's rejection data contiguous. Contact projection changes
+    // positions in-place, so refresh both bounds after each correction.
+    for (auto &entry : sweep_)
+        entry.lower = states_[entry.index].position.y - particles_[entry.index].bound;
+    std::sort(sweep_.begin(),sweep_.end(),[](const auto &i,const auto &j) {
+        return i.lower < j.lower;
+    });
     for (auto first=sweep_.begin(); first!=sweep_.end(); ++first) {
-        auto &a = states_[*first];
-        const auto &pa = particles_[*first];
+        auto &a = states_[first->index];
+        const auto &pa = particles_[first->index];
+        if (!pa.filter.mask || !pa.filter.layer) continue;
+        float upper = a.position.y+pa.bound;
         for (auto next=first+1; next!=sweep_.end(); ++next) {
-            if (left(*next)>a.position.y+pa.bound) break;
-            const auto &pb = particles_[*next];
-            const float mass = pa.weight+pb.weight;
-            if (!mass || !(pa.filter.mask & pb.filter.layer) || !(pb.filter.mask & pa.filter.layer))
+            if (next->lower > upper) break;
+            if (!(pa.filter.mask & next->filter.layer) || !(next->filter.mask & pa.filter.layer))
                 continue;
-            auto &b = states_[*next];
+            const auto &pb = particles_[next->index];
+            const float mass = pa.weight+pb.weight;
+            if (!mass) continue;
+            auto &b = states_[next->index];
             float range = pa.bound+pb.bound;
             if (LengthSquared(b.position-a.position) >= range*range) continue;
             auto delta = separation(b.position,pb.segment,a.position,pa.segment);
@@ -192,6 +228,8 @@ void SpringRig::collide() {
                                     capped(relative-n*closing,friction*(radius-d));
             a.position -= correction*(pa.weight/mass);
             b.position += correction*(pb.weight/mass);
+            next->lower = b.position.y-pb.bound;
+            upper = a.position.y+pa.bound;
         }
     }
 }

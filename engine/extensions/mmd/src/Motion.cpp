@@ -1,6 +1,7 @@
 #include "shinkou/mmd/Motion.h"
 #include "SkinnedCloth.h"
 #include "shinkou/animation/RigTake.h"
+#include "shinkou/animation/Skinning.h"
 #include "shinkou/jobs/JobSystem.h"
 #include "shinkou/mmd/Pmx.h"
 #include "shinkou/physics/SpringRig.h"
@@ -412,6 +413,7 @@ struct MotionPlayer::Impl {
     std::vector<std::vector<IkKey>> switches;
     std::vector<int> boneOrder, morphOrder, ikOrder;
     std::vector<Transform> animated, local, world, skin;
+    std::vector<animation::SkinMatrix> palette;
     std::vector<Vec3> offsets;
     std::vector<float> weights;
 
@@ -431,7 +433,7 @@ struct MotionPlayer::Impl {
     float radius{};
     std::array<float,2> hipRadius{};
 
-    bool prepare();
+    bool prepare(bool vertexMorphs = true);
     std::shared_ptr<const animation::Skeleton> poseRig;
     std::shared_ptr<const animation::Skeleton> make_rig();
     void skin_transforms();
@@ -524,7 +526,7 @@ bool MotionPlayer::Impl::read(Input &in) {
     return true;
 }
 
-bool MotionPlayer::Impl::prepare() {
+bool MotionPlayer::Impl::prepare(bool vertexMorphs) {
     const auto n = model->bones.size(), m = model->morphs.size();
     if (!n || n > 65536 || m > 65536)
         return false;
@@ -532,11 +534,14 @@ bool MotionPlayer::Impl::prepare() {
     switches.resize(n);
     morphs.resize(m);
     weights.resize(m);
-    offsets.resize(model->vertices.size());
+    if (vertexMorphs)
+        offsets.resize(model->vertices.size());
     animated.resize(n);
     local.resize(n);
     world.resize(n);
     skin.resize(n);
+    if (!model->vertices.empty())
+        palette.resize(n);
 
     // Kahn ordering covers out-of-order parents and additive rotation sources.
     // Resolve groups in the opposite direction: a group contributes to its children.
@@ -592,7 +597,7 @@ bool MotionPlayer::Impl::prepare() {
             edges[i].push_back(group.morph);
         }
         for (const auto &v : morph.vertices)
-            if (v.vertex >= offsets.size())
+            if (v.vertex >= model->vertices.size())
                 return false;
         for (const auto &b : morph.bones)
             if (!bone(b.bone))
@@ -945,9 +950,22 @@ void MotionPlayer::Impl::animate(double frame, bool skirtCollision) {
 }
 
 void MotionPlayer::Impl::skin_transforms() {
+    if (palette.empty())
+        return; // An offline pose sampler need not carry geometry.
     for (std::size_t i = 0; i < world.size(); ++i) {
         skin[i] = world[i];
         skin[i].position -= math::Rotate(world[i].rotation, model->bones[i].position);
+        // Rigid FK already produces unit rotations. Expand each basis once,
+        // keeping the quaternion path for PMX SDEF and QDEF.
+        const auto q = skin[i].rotation;
+        const Vec3 x = math::Rotate(q, {1, 0, 0});
+        const Vec3 y = math::Rotate(q, {0, 1, 0});
+        const Vec3 z = math::Rotate(q, {0, 0, 1});
+        const auto &p = skin[i].position;
+        auto &rows = palette[i].rows;
+        rows[0] = {x.x, y.x, z.x, p.x};
+        rows[1] = {x.y, y.y, z.y, p.y};
+        rows[2] = {x.z, y.z, z.z, p.z};
     }
 }
 
@@ -955,7 +973,7 @@ void MotionPlayer::Impl::deform(std::vector<render::PbrMeshVertex> &output,
                                 std::size_t first, std::size_t end) const {
     for (std::size_t i = first; i < end; ++i) {
         const auto &v = model->vertices[i];
-        const auto p = v.position + offsets[i];
+        const auto p = offsets.empty() ? v.position : v.position + offsets[i];
         Vec3 point{}, direction{};
         if (v.deform == 3 && v.weights[0] > 0 && v.weights[1] > 0) {
             // SDEF applies the interpolated rotation about C, plus each joint's
@@ -990,17 +1008,27 @@ void MotionPlayer::Impl::deform(std::vector<render::PbrMeshVertex> &output,
             point = math::Rotate(rotation, p) + Vec3{offset.x, offset.y, offset.z};
             direction = math::Rotate(rotation, v.normal);
         } else {
-            float total = 0;
+            // BDEF uses the same weighted linear map for the point and normal.
+            // Accumulate three contiguous float4 rows and transform only once.
+            animation::SkinMatrix blend{};
+            bool weighted = false;
             for (unsigned j = 0; j < 4; ++j) {
                 const float w = v.weights[j];
                 if (w <= 0)
                     continue;
-                const auto &bone = skin[v.bones[j]];
-                point += (math::Rotate(bone.rotation, p) + bone.position) * w;
-                direction += math::Rotate(bone.rotation, v.normal) * w;
-                total += w;
+                const auto &rows = palette[v.bones[j]].rows;
+                for (unsigned k = 0; k < 3; ++k)
+                    blend.rows[k] += rows[k] * w;
+                weighted = true;
             }
-            if (total == 0) {
+            if (weighted) {
+                const math::Vec4 position{p.x, p.y, p.z, 1};
+                const math::Vec4 axis{v.normal.x, v.normal.y, v.normal.z, 0};
+                for (unsigned k = 0; k < 3; ++k) {
+                    point[k] = math::Dot(blend.rows[k], position);
+                    direction[k] = math::Dot(blend.rows[k], axis);
+                }
+            } else {
                 point = p;
                 direction = v.normal;
             }
@@ -1066,7 +1094,7 @@ std::shared_ptr<const animation::Skeleton> MotionPlayer::Impl::make_rig() {
 std::shared_ptr<const animation::Skeleton> MotionPlayer::bind_model(const PmxModel &model) {
     auto next = std::make_unique<Impl>();
     next->model = &model;
-    if (!next->prepare() || !(next->poseRig = next->make_rig()))
+    if (!next->prepare(false) || !(next->poseRig = next->make_rig()))
         return {};
     impl_ = std::move(next);
     return impl_->poseRig;
@@ -1349,8 +1377,10 @@ void MotionPlayer::skin_mesh(double seconds, std::vector<render::PbrMeshVertex> 
     output.resize(impl_->model->vertices.size());
     // Rig evaluation and constraint projection happen exactly once. Each
     // worker then reads the frozen pose and writes a disjoint vertex range.
-    constexpr std::size_t chunk = 8192;
-    if (workers && output.size()>=chunk*3) {
+    // parallel_for probes a chunk on the caller before waking the pool.
+    // Keep the probe and the last job small, without fanning out tiny meshes.
+    constexpr std::size_t chunk = 2048;
+    if (workers && output.size() >= 24 * 1024) {
         workers->parallel_for((output.size()+chunk-1)/chunk,1,[&](std::size_t block) {
             impl_->deform(output,block*chunk,std::min(output.size(),(block+1)*chunk));
         });

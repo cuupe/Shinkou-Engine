@@ -15,6 +15,86 @@
 #include <vector>
 
 namespace {
+bool check_buffer_exchange() {
+    using namespace shinkou::render;
+    using Bytes = std::vector<std::uint8_t>;
+    Renderer renderer(BackendApi::Null);
+    BufferDesc desc{64, 16, true, false, Bytes(64, 7)};
+    const auto handle = renderer.create_buffer(desc);
+    desc.retainCpuCopy = false;
+    const auto unretained = renderer.create_buffer(desc);
+    const auto empty = renderer.create_buffer({64, 16, true, false, {}});
+    if (!handle || !unretained || !empty)
+        return false;
+    const auto mirror = [&](ResourceHandle h) -> const Bytes & {
+        return std::get<BufferDesc>(*renderer.resource_description(h)).initialData;
+    };
+    // Stage before device initialization, then exchange again on a live backend.
+    BufferUpdate frame{handle, 0, Bytes(64, 9)};
+    const auto *original = mirror(handle).data();
+    const auto *replacement = frame.data.data();
+    if (!renderer.update_buffer_and_swap(frame) || frame.data.data() != original ||
+        mirror(handle).data() != replacement || frame.data != desc.initialData ||
+        !renderer.initialize() || mirror(handle) != Bytes(64, 9))
+        return false;
+
+    const auto rejects = [&](BufferUpdate invalid) {
+        const auto *before = invalid.data.data();
+        const auto copy = invalid.data;
+        return !renderer.update_buffer_and_swap(invalid) && invalid.data.data() == before &&
+               invalid.data == copy && mirror(handle).data() == replacement;
+    };
+    if (!rejects({handle, 0, Bytes(63)}) || !rejects({handle, 1, Bytes(63)}) ||
+        !rejects({{handle.id, ResourceKind::Texture2D}, 0, Bytes(64)}) ||
+        !rejects({unretained, 0, Bytes(64)}) || !rejects({empty, 0, Bytes(64)}) ||
+        mirror(unretained) != desc.initialData || !mirror(empty).empty())
+        return false;
+
+    // The original partial upload path must keep the caller's storage and patch
+    // the new recovery image rather than the vector returned to the streamer.
+    BufferUpdate patch{handle, 16, {2, 3}};
+    const auto *patchStorage = patch.data.data();
+    if (!renderer.update_buffer(patch) || patch.data.data() != patchStorage ||
+        patch.data != Bytes{2, 3} || frame.data != desc.initialData)
+        return false;
+    Bytes patched(64, 9);
+    patched[16] = 2;
+    patched[17] = 3;
+    frame.data[0] = 5;
+    if (!renderer.update_buffer_and_swap(frame) || frame.data.data() != replacement ||
+        frame.data != patched || mirror(handle).data() != original || !renderer.recover())
+        return false;
+    desc.initialData[0] = 5;
+    return mirror(handle) == desc.initialData;
+}
+
+int benchmark_buffer_exchange() {
+    using namespace shinkou::render;
+    Renderer renderer(BackendApi::Null);
+    if (!renderer.initialize())
+        return 1;
+    // Isolate the CPU recovery copy from vertex generation and driver costs.
+    constexpr std::size_t size = 65156 * 32, repeats = 240;
+    const auto handle = renderer.create_buffer({size, 32, true, false, std::vector<std::uint8_t>(size)});
+    BufferUpdate frame{handle, 0, std::vector<std::uint8_t>(size)};
+    for (bool exchange : {false, true}) {
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < repeats; ++i) {
+            frame.data.front() = static_cast<std::uint8_t>(i);
+            if (!(exchange ? renderer.update_buffer_and_swap(frame) : renderer.update_buffer(frame)))
+                return 1;
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (std::get<BufferDesc>(*renderer.resource_description(handle)).initialData.front() != repeats - 1)
+            return 1;
+        std::cout << "Null backend " << (exchange ? "swap" : "copy") << ", " << size
+                  << " bytes x " << repeats << ", "
+                  << std::chrono::duration<double, std::micro>(elapsed).count() / repeats
+                  << " us/update\n";
+    }
+    return 0;
+}
+
 int benchmark_scene_extract() {
     using namespace shinkou::render;
     Renderer renderer(BackendApi::Null);
@@ -115,8 +195,14 @@ bool check_scene_culling(const shinkou::render::Renderer &renderer,
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-buffer-swap") == 0)
+        return benchmark_buffer_exchange();
     if (argc == 2 && std::strcmp(argv[1], "--bench-scene-extract") == 0)
         return benchmark_scene_extract();
+    if (!check_buffer_exchange()) {
+        std::cerr << "streamed buffer exchange or CPU copy recovery failed\n";
+        return 131;
+    }
     {
         shinkou::render::BufferDesc source{4096,16,true,false,std::vector<std::uint8_t>(4096,7)};
         source.structuredBuffer=true;source.storageBuffer=true;source.uniformBuffer=true;

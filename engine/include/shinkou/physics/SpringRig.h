@@ -23,8 +23,17 @@ class SpringRig {
         CollisionFilter filter{};
         PhysicsMaterialDesc material{};
     };
+    // Compile static per-axis limits and compliance once, outside the five
+    // projection passes. A locked anchor never evaluates a spring.
+    struct Limits {
+        math::Vec3 low, high, divisor;
+        enum class Mode { Locked, Range, Spring } mode;
+        Limits(math::Vec3 lo, math::Vec3 hi, math::Vec3 spring, float inverseMass);
+        math::Vec3 error(math::Vec3 value) const;
+    };
     struct Constraint {
-        SpringJoint desc;
+        std::size_t a{}, b{};
+        Limits linear, angular;
         math::Vec3 armA{}, armB{};
         math::Quat frameA{}, frameB{};
     };
@@ -32,7 +41,12 @@ class SpringRig {
     std::vector<Particle> particles_;
     std::vector<Constraint> constraints_;
     std::vector<BodyState> states_;
-    std::vector<std::size_t> sweep_;
+    struct SweepEntry {
+        std::size_t index;
+        float lower;
+        CollisionFilter filter;
+    };
+    std::vector<SweepEntry> sweep_;
     unsigned contacts_{};
 
     void project(const Constraint &joint);

@@ -167,6 +167,36 @@ struct ObjectDraw {
     ResourceHandle objectBuffer{};
 };
 
+// A multi-material mesh often has many parts with the exact same model
+// matrix. Share the read-only object uniform, even across different alpha
+// tests. Scope the cache to a single build, never across graph generations.
+class DepthUniforms {
+    RenderGraph &graph_;
+    ObjectFrameData last_{};
+    ResourceHandle object_{};
+
+  public:
+    explicit DepthUniforms(RenderGraph &graph) : graph_(graph) {}
+
+    template <typename T> ResourceHandle create(const T &value) const {
+        BufferDesc desc;
+        desc.size = sizeof(value);
+        desc.stride = 16;
+        desc.uniformBuffer = true;
+        desc.initialData.resize(sizeof(value));
+        std::memcpy(desc.initialData.data(), &value, sizeof(value));
+        return graph_.create_buffer(desc);
+    }
+
+    ResourceHandle object(const math::Mat4 &model) {
+        if (!object_ || std::memcmp(&last_.model, &model, sizeof(model)) != 0) {
+            last_.model = model;
+            object_ = create(last_);
+        }
+        return object_;
+    }
+};
+
 // Both depth passes use the same coverage shader and the live material bindings.
 // The common opaque path needs only the frame and model uniforms.
 template <class AddAccess>
@@ -960,19 +990,11 @@ void ForwardRenderer::build_depth(Renderer &renderer, RenderGraph &graph, const 
     graph.import_resource(depth, description);
     if (const auto *resource = renderer.resource_description(pipeline))
         graph.import_resource(pipeline, *resource);
-    const auto uniform = [&](const auto &value) {
-        BufferDesc desc;
-        desc.size = sizeof(value);
-        desc.stride = 16;
-        desc.uniformBuffer = true;
-        desc.initialData.resize(sizeof(value));
-        std::memcpy(desc.initialData.data(), &value, sizeof(value));
-        return graph.create_buffer(desc);
-    };
+    DepthUniforms uniforms(graph);
     SceneFrameData frame;
     frame.viewProjection = view.viewProjection;
     frame.lightingParameters[1] = materialMipBias;
-    const auto camera = uniform(frame);
+    const auto camera = uniforms.create(frame);
     struct Draw {
         MeshDraw mesh;
         ResourceHandle material;
@@ -988,7 +1010,7 @@ void ForwardRenderer::build_depth(Renderer &renderer, RenderGraph &graph, const 
     for (const auto &mesh : scene.meshes()) {
         graph.import_resource(mesh.vertexBuffer, mesh.vertexDescription);
         graph.import_resource(mesh.indexBuffer, mesh.indexDescription);
-        const auto object = uniform(ObjectFrameData{mesh.transform});
+        const auto object = uniforms.object(mesh.transform);
         const auto material = depth_material(renderer, graph, materials, mesh.material, pipeline,
                                              camera, object, "depth_object", append);
         if (!material)
@@ -1145,15 +1167,7 @@ void ForwardRenderer::build_shadows(Renderer &renderer, const RenderScene &scene
     if (const auto *pipelineDescription = renderer.resource_description(shadowPipeline)) {
         graph.import_resource(shadowPipeline, *pipelineDescription);
     }
-    const auto make_uniform = [&](const auto &value) {
-        BufferDesc description;
-        description.size = sizeof(value);
-        description.stride = 16;
-        description.uniformBuffer = true;
-        description.initialData.resize(sizeof(value));
-        std::memcpy(description.initialData.data(), &value, sizeof(value));
-        return graph.create_buffer(description);
-    };
+    DepthUniforms uniforms(graph);
     ShadowFrameData shadowData;
     const auto forward =
         math::TransformVector(math::Rotation(scene.view().transform.rotation), {0, 0, 1});
@@ -1180,7 +1194,7 @@ void ForwardRenderer::build_shadows(Renderer &renderer, const RenderScene &scene
         if (light<32)
             shadowData.distances[light/4].w += float((slot+1u) << (4*(light%4)));
     }
-    shadowFrame_ = make_uniform(shadowData);
+    shadowFrame_ = uniforms.create(shadowData);
     shadowAtlas_ = shadowTarget;
     shadowGeneration_ = graph.generation();
     struct ShadowDraw {
@@ -1216,13 +1230,13 @@ void ForwardRenderer::build_shadows(Renderer &renderer, const RenderScene &scene
                 continue;
             }
         }
-        draws.push_back({draw, make_uniform(ObjectFrameData{draw.transform}),
+        draws.push_back({draw, uniforms.object(draw.transform),
                          scene.shadow_materials()[i]});
     }
     for (const auto &cascade : shadowCascades_) {
         SceneFrameData frame;
         frame.viewProjection = cascade.viewProjection;
-        const auto frameBuffer = make_uniform(frame);
+        const auto frameBuffer = uniforms.create(frame);
         struct BoundDraw {
             MeshDraw draw;
             ResourceHandle material;

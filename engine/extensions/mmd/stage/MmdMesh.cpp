@@ -531,7 +531,7 @@ bool MmdMesh::update(Renderer &renderer, const std::vector<PbrMeshVertex> &verti
         std::memcmp(current->initialData.data(), vertices.data(), vertices.size() * sizeof(PbrMeshVertex))) {
         pack_vertices(vertices, upload_.data);
         if (alternate_) std::swap(upload_.buffer, alternate_);
-        if (!renderer.update_buffer(upload_)) {
+        if (!renderer.update_buffer_and_swap(upload_)) {
             if (alternate_) std::swap(upload_.buffer, alternate_);
             return false;
         }

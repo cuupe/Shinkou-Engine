@@ -56,6 +56,7 @@ class Renderer {
     bool validate_material_bindings(const MaterialDesc &description, std::string &error);
     PersistentResource *find_persistent_resource(ResourceHandle handle) noexcept;
     const PersistentResource *find_persistent_resource(ResourceHandle handle) const noexcept;
+    BufferDesc *upload_buffer(const BufferUpdate &update, bool exchange);
     bool restore_persistent_state(IRenderBackend &backend);
     ResourceHandle cached_shader(const ShaderDesc &);
     ResourceHandle cached_pipeline(const PipelineDesc &);
@@ -130,6 +131,9 @@ class Renderer {
     const ResourceDesc *resource_description(ResourceHandle handle) const noexcept;
     void destroy_resource(ResourceHandle handle);
     bool update_buffer(const BufferUpdate &update);
+    // Full uploads only. Requires a complete retained CPU copy. On success
+    // update.data owns the previous bytes for reuse; failure leaves both intact.
+    bool update_buffer_and_swap(BufferUpdate &update);
     bool update_texture(const TextureUpdate &update);
     bool read_texture(const TextureReadbackRequest &request, TextureReadback &result);
     bool generate_mips(ResourceHandle texture);

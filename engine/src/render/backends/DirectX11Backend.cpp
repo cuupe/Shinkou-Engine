@@ -145,6 +145,12 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     std::unordered_map<std::uint32_t, ResourceRecord> resources_;
     std::unordered_map<ID3D11Resource *, ResourceUsage> resourceUsages_;
     std::vector<bool> submittedQueueBatches_;
+    // Immediate-context scratch. The resources own the COM references. Every
+    // slot passed to D3D is resolved again, including after a resource swap.
+    std::vector<ID3D11ShaderResourceView *> bindingSrvs_;
+    std::vector<ID3D11UnorderedAccessView *> bindingUavs_;
+    std::vector<ID3D11Buffer *> bindingBuffers_;
+    std::vector<ID3D11SamplerState *> bindingSamplers_;
     std::unique_ptr<IShaderCompiler> shaderCompiler_{create_shader_compiler()};
     ResourceRecord *boundPipeline_{nullptr};
     ResourceRecord *boundMaterial_{nullptr};
@@ -1864,117 +1870,63 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             }
         }
         for (const auto &binding : material->second.material.bindings) {
-            const std::vector<ResourceHandle> handles =
-                binding.resources.empty() ? std::vector<ResourceHandle>{binding.resource}
-                                          : binding.resources;
-            if (handles.empty() || (handles.size() == 1 && !handles.front()))
+            const bool scalar = binding.resources.empty();
+            const auto *handles = scalar ? &binding.resource : binding.resources.data();
+            const auto count = scalar ? std::size_t{1} : binding.resources.size();
+            if (count == 1 && !*handles)
                 continue;
-            if (binding.type == DescriptorType::Texture) {
-                std::vector<ID3D11ShaderResourceView *> views;
-                views.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    if (resource == resources_.end() || !resource->second.srv) {
-                        lastError_ = "D3D11 texture array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
+            const auto resolve = [&](auto &slots, auto get, const char *kind) {
+                if (slots.size() < count)
+                    slots.resize(count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto resource = resources_.find(handles[i].id);
+                    auto *value = resource == resources_.end() ? nullptr : get(resource->second);
+                    if (!value) {
+                        lastError_ = std::string("D3D11 ") + kind + " array binding '" +
+                                     binding.name + "' contains an invalid resource";
+                        return false;
                     }
-                    views.push_back(resource->second.srv);
+                    slots[i] = value;
                 }
-                context_->PSSetShaderResources(binding.slot, static_cast<UINT>(views.size()),
-                                               views.data());
-                context_->CSSetShaderResources(binding.slot, static_cast<UINT>(views.size()),
-                                               views.data());
-                ++stats_.descriptorBinds;
-            } else if (binding.type == DescriptorType::StorageTexture) {
-                std::vector<ID3D11UnorderedAccessView *> views;
-                views.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    if (resource == resources_.end() || !resource->second.uav) {
-                        lastError_ = "D3D11 storage texture array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
-                    }
-                    views.push_back(resource->second.uav);
-                }
-                context_->CSSetUnorderedAccessViews(binding.slot, static_cast<UINT>(views.size()),
-                                                    views.data(), nullptr);
-                ++stats_.descriptorBinds;
-            } else if (binding.type == DescriptorType::StorageBuffer) {
-                std::vector<ID3D11UnorderedAccessView *> views;
-                views.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    if (resource == resources_.end() || !resource->second.uav) {
-                        lastError_ = "D3D11 storage buffer array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
-                    }
-                    views.push_back(resource->second.uav);
-                }
-                context_->CSSetUnorderedAccessViews(binding.slot, static_cast<UINT>(views.size()),
-                                                    views.data(), nullptr);
-                ++stats_.descriptorBinds;
-            } else if (binding.type == DescriptorType::StructuredBuffer) {
-                std::vector<ID3D11ShaderResourceView *> views;
-                views.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    if (resource == resources_.end() || !resource->second.srv) {
-                        lastError_ = "D3D11 structured buffer array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
-                    }
-                    views.push_back(resource->second.srv);
-                }
-                context_->VSSetShaderResources(binding.slot, static_cast<UINT>(views.size()),
-                                               views.data());
-                context_->PSSetShaderResources(binding.slot, static_cast<UINT>(views.size()),
-                                               views.data());
-                context_->CSSetShaderResources(binding.slot, static_cast<UINT>(views.size()),
-                                               views.data());
-                ++stats_.descriptorBinds;
-            } else if (binding.type == DescriptorType::UniformBuffer) {
-                std::vector<ID3D11Buffer *> buffers;
-                buffers.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    auto *buffer = resource == resources_.end()
-                                       ? nullptr
-                                       : static_cast<ID3D11Buffer *>(resource->second.resource);
-                    if (!buffer) {
-                        lastError_ = "D3D11 uniform buffer array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
-                    }
-                    buffers.push_back(buffer);
-                }
-                context_->VSSetConstantBuffers(binding.slot, static_cast<UINT>(buffers.size()),
-                                               buffers.data());
-                context_->PSSetConstantBuffers(binding.slot, static_cast<UINT>(buffers.size()),
-                                               buffers.data());
-                context_->CSSetConstantBuffers(binding.slot, static_cast<UINT>(buffers.size()),
-                                               buffers.data());
-                ++stats_.descriptorBinds;
-            } else if (binding.type == DescriptorType::Sampler) {
-                std::vector<ID3D11SamplerState *> samplers;
-                samplers.reserve(handles.size());
-                for (const auto handle : handles) {
-                    const auto resource = resources_.find(handle.id);
-                    if (resource == resources_.end() || !resource->second.sampler) {
-                        lastError_ = "D3D11 sampler array binding '" + binding.name +
-                                     "' contains an invalid resource";
-                        return;
-                    }
-                    samplers.push_back(resource->second.sampler);
-                }
-                context_->PSSetSamplers(binding.slot, static_cast<UINT>(samplers.size()),
-                                        samplers.data());
-                context_->CSSetSamplers(binding.slot, static_cast<UINT>(samplers.size()),
-                                        samplers.data());
-                ++stats_.descriptorBinds;
+                return true;
+            };
+            const auto length = static_cast<UINT>(count);
+            const auto type = binding.type;
+            if (type == DescriptorType::Texture || type == DescriptorType::StructuredBuffer) {
+                const bool structured = type == DescriptorType::StructuredBuffer;
+                if (!resolve(bindingSrvs_, [](const auto &r) { return r.srv; },
+                             structured ? "structured buffer" : "texture"))
+                    return;
+                if (structured)
+                    context_->VSSetShaderResources(binding.slot, length, bindingSrvs_.data());
+                context_->PSSetShaderResources(binding.slot, length, bindingSrvs_.data());
+                context_->CSSetShaderResources(binding.slot, length, bindingSrvs_.data());
+            } else if (type == DescriptorType::StorageTexture ||
+                       type == DescriptorType::StorageBuffer) {
+                const bool texture = type == DescriptorType::StorageTexture;
+                if (!resolve(bindingUavs_, [](const auto &r) { return r.uav; },
+                             texture ? "storage texture" : "storage buffer"))
+                    return;
+                context_->CSSetUnorderedAccessViews(binding.slot, length, bindingUavs_.data(),
+                                                    nullptr);
+            } else if (type == DescriptorType::UniformBuffer) {
+                const auto buffer = [](const auto &r) {
+                    return static_cast<ID3D11Buffer *>(r.resource);
+                };
+                if (!resolve(bindingBuffers_, buffer, "uniform buffer"))
+                    return;
+                context_->VSSetConstantBuffers(binding.slot, length, bindingBuffers_.data());
+                context_->PSSetConstantBuffers(binding.slot, length, bindingBuffers_.data());
+                context_->CSSetConstantBuffers(binding.slot, length, bindingBuffers_.data());
+            } else if (type == DescriptorType::Sampler) {
+                if (!resolve(bindingSamplers_, [](const auto &r) { return r.sampler; }, "sampler"))
+                    return;
+                context_->PSSetSamplers(binding.slot, length, bindingSamplers_.data());
+                context_->CSSetSamplers(binding.slot, length, bindingSamplers_.data());
+            } else {
+                continue;
             }
+            ++stats_.descriptorBinds;
         }
     }
     bool update_material(ResourceHandle handle, const MaterialDesc &description) override {

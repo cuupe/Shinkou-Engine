@@ -8,6 +8,7 @@
 #include "shinkou/jobs/JobSystem.h"
 #include "shinkou/mmd/Motion.h"
 #include "shinkou/platform/Window.h"
+#include "shinkou/ui/Performance.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -24,11 +25,15 @@ using Clock = std::chrono::steady_clock;
 struct Settings {
     fs::path model{DefaultModel};
     fs::path motion{DefaultMotions};
-    fs::path probe;
-    bool dynamics{true};
+    fs::path probe, trace;
+    bool dynamics{true}, benchmark{};
     void parse(int argc, wchar_t **args) {
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = args[i];
+            if (arg == L"--benchmark") {
+                benchmark = true;
+                continue;
+            }
             if (arg == L"--no-physics") {
                 dynamics = false;
                 continue;
@@ -41,6 +46,8 @@ struct Settings {
                 motion = args[i];
             else if (arg == L"--probe")
                 probe = args[i];
+            else if (arg == L"--trace")
+                trace = args[i];
             else
                 throw std::runtime_error("Unknown option");
         }
@@ -122,9 +129,15 @@ struct Scene {
         width = w;
         height = h;
     }
-    void update(float dt) {
+    void deform() {
         if (!skin.deform_pose(actor->player().pose(), actor->clock(), vertices, &workers))
             throw std::runtime_error("Invalid FK pose");
+    }
+    void update(float dt) {
+        deform();
+        update_mesh(dt);
+    }
+    void update_mesh(float dt) {
         auto transform = actor->transform();
         // Exact first-order follow for a target travelling at uniform velocity
         // between frames. Simple lerp to the end point shimmers at uneven FPS.
@@ -166,6 +179,10 @@ struct Scene {
             throw std::runtime_error("Mesh update: " + renderer.last_error());
     }
     void draw(float dt) {
+        build(dt);
+        submit();
+    }
+    void build(float dt) {
         const float aspect = float(width) / height;
         CameraComponent lens;
         lens.nearPlane = .8f;
@@ -177,6 +194,8 @@ struct Scene {
         renderer.begin_graph();
         if (!pipeline.build_world(renderer, world, texture, dt, &view))
             throw std::runtime_error("Frame: " + pipeline.last_error() + renderer.last_error());
+    }
+    void submit() {
         renderer.submit();
         pipeline.complete_frame(renderer.last_error().empty());
         if (!renderer.last_error().empty())
@@ -190,6 +209,106 @@ struct Scene {
         mmd::save_live_check(path, pixels);
     }
 };
+
+// Use the same CPU timings in the offscreen replay and, on request, during
+// normal vsynced play. Samples are bounded and written only after rendering.
+class FrameTrace {
+    struct Sample {
+        Action action;
+        double frame, animation, dynamics, skin, upload, graph, submit, present;
+        size_t steps;
+        double interval;
+    };
+    std::vector<Sample> samples;
+    size_t next{};
+
+    static double ms(Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+
+  public:
+    explicit FrameTrace(size_t capacity) : samples(capacity) {
+    }
+    bool enabled() const {
+        return !samples.empty();
+    }
+
+    void render(Scene &scene, float dt, Clock::time_point start, double interval) {
+        const auto animated = Clock::now();
+        scene.deform();
+        const auto deformed = Clock::now();
+        scene.update_mesh(dt);
+        const auto uploaded = Clock::now();
+        scene.build(dt);
+        const auto built = Clock::now();
+        scene.submit();
+        const auto end = Clock::now();
+        const auto physics = scene.skin.physics_stats();
+        const double present = ui::ui_performance().current(ui::UiStage::Present);
+        samples[next % samples.size()] = {scene.actor->action(),
+                                          ms(start, end),
+                                          ms(start, animated),
+                                          physics.milliseconds,
+                                          ms(animated, deformed) - physics.milliseconds,
+                                          ms(deformed, uploaded),
+                                          ms(uploaded, built),
+                                          ms(built, end) - present,
+                                          present,
+                                          physics.steps,
+                                          interval};
+        ++next;
+    }
+
+    void save(const fs::path &folder) const {
+        fs::create_directories(folder);
+        std::ofstream out(folder / "frames.csv");
+        out << "frame,action,total_ms,animation_ms,physics_ms,skin_ms,mesh_ms,build_ms,submit_ms,"
+               "present_ms,steps,interval_ms\n";
+        for (size_t i = next - std::min(next, samples.size()); i < next; ++i) {
+            const auto &s = samples[i % samples.size()];
+            out << i << ',' << info(s.action).file << ',' << s.frame << ',' << s.animation << ','
+                << s.dynamics << ',' << s.skin << ',' << s.upload << ',' << s.graph << ','
+                << s.submit << ',' << s.present << ',' << s.steps << ',' << s.interval << '\n';
+        }
+        if (!out.flush())
+            throw std::runtime_error("Cannot write frame trace");
+    }
+};
+
+void benchmark(Scene &scene, const fs::path &folder, platform::Window &window) {
+    constexpr float dt = 1.f / 60;
+    constexpr int warmup = 90, count = 720;
+    FrameTrace trace(count);
+    auto last = Clock::now();
+    for (int frame = -warmup; frame < count; ++frame) {
+        window.process_events();
+        if (!window.is_open())
+            throw std::runtime_error("Benchmark interrupted");
+        Keys keys;
+        const int phase = frame < 0 ? 0 : frame % 360;
+        keys.w = phase < 100 || (phase >= 260 && phase < 310);
+        keys.s = phase >= 100 && phase < 185;
+        keys.run = phase < 160;
+        keys.evade = phase == 260;
+        keys.attack = phase >= 310;
+        ui::ui_performance().begin_frame();
+        const auto start = Clock::now();
+        scene.orbit.rotate(.003f, 0);
+        scene.orbit.update(dt);
+        keys.cameraYaw = scene.orbit.yaw();
+        scene.actor->tick(keys, dt);
+        if (frame < 0) {
+            scene.update(dt);
+            scene.draw(dt);
+        } else {
+            trace.render(scene, dt, start,
+                         std::chrono::duration<double, std::milli>(start - last).count());
+        }
+        last = start;
+    }
+    scene.renderer.wait_idle();
+    trace.save(folder);
+}
 
 // The probe follows the same input, skinning and World path, without showing the window.
 void verify(Scene &scene, const fs::path &folder) {
@@ -269,7 +388,10 @@ void run(const Settings &settings) {
         SendMessageW(hwnd, WM_KEYUP, 'W', 0xc0000001);
         if (!input.read(0).w)
             throw std::runtime_error("Missed short press");
-        verify(scene, settings.probe);
+        if (settings.benchmark)
+            benchmark(scene, settings.probe, window);
+        else
+            verify(scene, settings.probe);
         return;
     }
     auto &actor = *scene.actor;
@@ -283,6 +405,7 @@ void run(const Settings &settings) {
     scene.update(0);
     scene.draw(0);
     title();
+    FrameTrace trace(settings.trace.empty() ? 0 : 16384);
     ShowWindow(hwnd, SW_SHOWNORMAL);
     auto last = Clock::now();
     while (window.is_open()) {
@@ -295,8 +418,11 @@ void run(const Settings &settings) {
             last = Clock::now();
             continue;
         }
+        if (trace.enabled())
+            ui::ui_performance().begin_frame();
         auto now = Clock::now();
-        float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.f, .1f);
+        const auto elapsed = std::chrono::duration<double>(now - last).count();
+        float dt = std::clamp(float(elapsed), 0.f, .1f);
         last = now;
         auto action = actor.action();
         bool paused = actor.paused();
@@ -316,10 +442,17 @@ void run(const Settings &settings) {
             Sleep(12);
             continue;
         }
-        if (!actor.paused())
+        if (actor.paused()) {
+            scene.draw(0);
+        } else if (trace.enabled()) {
+            trace.render(scene, dt, now, elapsed * 1000);
+        } else {
             scene.update(dt);
-        scene.draw(actor.paused() ? 0 : dt);
+            scene.draw(dt);
+        }
     }
+    if (trace.enabled())
+        trace.save(settings.trace);
 }
 } // namespace
 } // namespace shinkou::locomotion
@@ -334,6 +467,9 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     int status = 0;
     try {
         settings.parse(argc, args);
+        if ((settings.benchmark && settings.probe.empty()) ||
+            (!settings.trace.empty() && !settings.probe.empty()))
+            throw std::runtime_error("Use --probe <directory> --benchmark or --trace <directory>");
         if (!settings.probe.empty())
             std::filesystem::create_directories(settings.probe);
         run(settings);

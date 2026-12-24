@@ -59,3 +59,30 @@ ctest --test-dir $build -R '^shinkou_locomotion_tests$' --output-on-failure
 & "$build/shinkou_locomotion_tests.exe" --assets
 & "$build/shinkou_locomotion.exe" --probe out/locomotion-preview | Out-String
 ```
+
+## 排查间歇性卡顿
+
+在上面的 Release 构建目录中，可用以下两种方式输出 `frames.csv`。以下命令从仓库根目录执行。目录中的同名文件会被替换。普通双击运行时没有逐帧记录。
+
+```powershell
+# 隐藏窗口，固定动作与镜头输入，适合比较不同版本
+& "$build/shinkou_locomotion.exe" --probe out/locomotion-bench --benchmark | Out-String
+
+# 前台实玩，按 Esc 正常退出后写出最近 16384 帧
+& "$build/shinkou_locomotion.exe" --trace out/locomotion-live | Out-String
+```
+
+离屏基准预热 90 帧，随后记录 720 帧。固定模拟步长为 1/60 秒，渲染分辨率为 1280 × 720，关闭垂直同步，保留正常画质、物理和阴影。测试包括连续跑动、折返、松键收步、闪避与连击。没有逐帧回读或写盘。比较版本时应在相同供电和后台负载下分多轮运行，比较中位数、P95、P99 和超出目标帧预算的次数。
+
+| 列 | 读法 |
+| --- | --- |
+| `frame`、`action` | 采样序号和当帧动作 |
+| `interval_ms` | 本帧开始距上帧开始的实际时间。排查交互卡顿时先找长间隔，再看上一帧各阶段 |
+| `total_ms` | 本帧从输入更新到提交完成的 CPU 墙钟耗时，含呈现，不含启动、事件轮询及最后等待 GPU 空闲 |
+| `animation_ms` | 镜头、输入、动作状态和动画采样。前台模式还可能包含调整窗口尺寸的开销 |
+| `physics_ms`、`steps` | 角色刚体模拟开销及本帧的 60 Hz 物理步数 |
+| `skin_ms`、`mesh_ms` | 除物理外的姿态计算和蒙皮，以及镜头跟随、网格处理与上传 |
+| `build_ms`、`submit_ms` | 构造渲染图及执行提交，提交列已扣除呈现 |
+| `present_ms` | DirectX 11 的 Present 调用时间，可能包括同步等待 |
+
+这些时间反映 CPU 侧耗时。前台模式保留垂直同步，离屏数字无法直接换算为屏幕显示帧率。

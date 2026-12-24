@@ -5,10 +5,13 @@
 #include "shinkou/mmd/Motion.h"
 #include "shinkou/mmd/Pmx.h"
 #include "shinkou/render/PbrRenderPipeline.h"
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 using namespace shinkou;
 using namespace shinkou::locomotion;
 namespace {
@@ -315,6 +318,124 @@ void pmx() {
     check(!player.deform_pose(p, 0, vertices) && near(vertices[0].position, {1, 3, 3}),
           "reject invalid pose");
 }
+// Independent reference: the original BDEF algorithm rotates both vectors per
+// influence. Use it to catch errors shared by the serial and parallel paths.
+render::PbrMeshVertex reference_bdef(const mmd::PmxVertex &vertex,
+                                     const std::array<math::Transform, 4> &joints) {
+    math::Vec3 point{}, normal{};
+    float total = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const float weight = vertex.weights[i];
+        if (weight <= 0)
+            continue;
+        const auto &bone = joints[vertex.bones[i]];
+        point += (math::Rotate(bone.rotation, vertex.position) + bone.position) * weight;
+        normal += math::Rotate(bone.rotation, vertex.normal) * weight;
+        total += weight;
+    }
+    if (!total) {
+        point = vertex.position;
+        normal = vertex.normal;
+    }
+    const float n = math::LengthSquared(normal);
+    return {point, vertex.uv, n > 1.e-20f ? normal * (1.f / std::sqrt(n)) : vertex.normal};
+}
+
+void skin_palette() {
+    mmd::PmxModel model;
+    model.bones.resize(4);
+    for (int j = 0; j < 4; ++j) {
+        model.bones[j].name = std::to_string(j);
+        model.bones[j].position = {float(j), 3.f - j, -.5f * j};
+    }
+    mmd::MotionPlayer skin;
+    auto rig = skin.bind_model(model);
+    check(bool(rig), "bind empty geometry");
+    animation::Pose pose;
+    pose.reset_to_bind_pose(*rig);
+    std::vector<render::PbrMeshVertex> serial(1), parallel;
+    check(skin.deform_pose(pose, 0, serial) && serial.empty(), "empty geometry");
+    skin = mmd::MotionPlayer{};
+
+    // Include a partial final job and sparse slots with invalid, zero-weight indices.
+    model.vertices.resize(24 * 1024 + 17);
+    for (size_t i = 0; i < model.vertices.size(); ++i) {
+        auto &v = model.vertices[i];
+        v.position = {.125f * float(i % 27), 3.f, -float(i % 19)};
+        v.normal = {1, .25f, .5f};
+        v.uv = {.5f, .75f};
+        v.bones = {0, 1, 2, 3};
+        switch (i % 8) {
+        case 0:
+            break; // No influences.
+        case 1:
+            v.weights = {1};
+            break;
+        case 2:
+            v.deform = 1;
+            v.weights = {.5f, .5f};
+            v.normal = {1, 0, 0}; // Opposing rotations cancel exactly.
+            break;
+        case 3:
+            v.deform = 2;
+            v.bones[1] = -1;
+            v.weights = {.2f, 0, .3f, .5f};
+            break;
+        case 4:
+            v.deform = 2;
+            v.weights = {.1f, .2f, .3f, .4f};
+            break;
+        // Two identical SDEF joints or one QDEF joint reduce to rigid BDEF.
+        case 5:
+            v.deform = 3;
+            v.bones[0] = v.bones[1] = 2;
+            v.weights = {.25f, .75f};
+            break;
+        case 6:
+            v.deform = 4;
+            v.weights = {0, 0, 0, 1};
+            break;
+        case 7:
+            v.deform = 1;
+            v.bones = {2, 3, -1, -1};
+            v.weights = {.35f, .65f};
+            break;
+        }
+    }
+    model.morphs.resize(1);
+    model.morphs[0].vertices.push_back({15, {1, 0, 0}});
+    rig = skin.bind_model(model);
+    check(bool(rig), "bind weighted geometry with unused morph");
+    pose.reset_to_bind_pose(*rig);
+    pose.local[1].rotation = {0, 0, 1, 0};
+    pose.local[2].rotation = math::FromAxisAngle({1, 2, 3}, .74f);
+    pose.local[3].rotation = math::FromAxisAngle({-3, 4, 1}, -1.4f);
+    pose.local[3].position += math::Vec3{1.5f, -3, 8};
+    jobs::JobSystem jobs(2);
+    check(skin.deform_pose(pose, 0, serial) && skin.deform_pose(pose, 0, parallel, &jobs) &&
+              serial.size() == model.vertices.size() && parallel.size() == serial.size(),
+          "BDEF serial and parallel");
+    std::array<math::Transform, 4> joints;
+    for (size_t i = 0; i < joints.size(); ++i) {
+        const auto &b = model.bones[i];
+        auto &joint = joints[i];
+        check(skin.bone_rotation(b.name.c_str(), joint.rotation) &&
+                  skin.bone_position(b.name.c_str(), joint.position),
+              "BDEF joint");
+        joint.position -= math::Rotate(joint.rotation, b.position);
+    }
+    for (size_t i = 0; i < serial.size(); ++i) {
+        const auto ref = reference_bdef(model.vertices[i], joints);
+        for (const auto *v : {&serial[i], &parallel[i]})
+            check(near(v->position, ref.position) && near(v->normal, ref.normal) &&
+                      v->uv.x == ref.uv.x && v->uv.y == ref.uv.y,
+                  "BDEF quaternion reference");
+    }
+    skin = mmd::MotionPlayer{};
+    model.vertices.back().weights[0] = NAN;
+    check(!skin.bind_model(model), "reject non-finite skin weight");
+}
+
 void real() {
     mmd::PmxModel model;
     std::string error;
@@ -398,15 +519,19 @@ void real() {
     frames(player, keys, 30);
     using Clock = std::chrono::steady_clock;
     double elapsed = 0;
-    for (int i = 0; i < 120; ++i) {
+    std::array<double, 120> samples{};
+    for (auto &ms : samples) {
         auto start = Clock::now();
         frames(player, keys, 1);
         check(skin.deform_pose(player.player().pose(), player.clock(), vertices, &jobs), "bench");
-        elapsed += std::chrono::duration<double>(Clock::now() - start).count();
+        ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        elapsed += ms;
     }
     check(player.transform().position.z > 200, "run travel");
-    std::cout << "120 run updates with CPU skinning, 2 workers: " << elapsed * 1000 / 120
-              << " ms/update\n";
+    std::sort(samples.begin(), samples.end());
+    std::cout << samples.size() << " run updates with CPU skinning, 2 workers: "
+              << elapsed / samples.size() << " ms/update, p95 " << samples[samples.size() * 95 / 100 - 1]
+              << " ms, max " << samples.back() << " ms\n";
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -414,6 +539,7 @@ int main(int argc, char **argv) try {
     movement(synthetic());
     actions(synthetic());
     pmx();
+    skin_palette();
     if (argc == 2 && std::string_view(argv[1]) == "--assets")
         real();
     std::cout << "Locomotion tests passed\n";

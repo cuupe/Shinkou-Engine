@@ -1216,28 +1216,44 @@ void Renderer::destroy_resource(ResourceHandle handle) {
     }
 }
 
-bool Renderer::update_buffer(const BufferUpdate &update) {
+BufferDesc *Renderer::upload_buffer(const BufferUpdate &update, bool exchange) {
     auto *found = find_persistent_resource(update.buffer);
     if (!found || update.buffer.kind != ResourceKind::Buffer) {
         lastError_ = "buffer update references an unknown persistent buffer";
-        return false;
+        return nullptr;
     }
     auto *buffer = std::get_if<BufferDesc>(&found->description);
     if (!buffer || update.offset > buffer->size || update.data.empty() ||
         update.data.size() > buffer->size - update.offset) {
         lastError_ = "buffer update exceeds persistent buffer description";
-        return false;
+        return nullptr;
     }
-    if (!initialized_ || !backend_) {
-        retain_buffer_update(*buffer, update);
-        return true;
+    if (exchange && (update.offset || update.data.size() != buffer->size ||
+                     !buffer->retainCpuCopy || buffer->initialData.size() != buffer->size)) {
+        lastError_ = "buffer exchange requires a full update and a complete retained CPU copy";
+        return nullptr;
     }
-    const bool success = backend_->update_buffer(update);
-    if (!success)
+    if (initialized_ && backend_ && !backend_->update_buffer(update)) {
         lastError_ = backend_->last_error();
-    else
-        retain_buffer_update(*buffer, update);
-    return success;
+        return nullptr;
+    }
+    return buffer;
+}
+
+bool Renderer::update_buffer(const BufferUpdate &update) {
+    auto *buffer = upload_buffer(update, false);
+    if (!buffer)
+        return false;
+    retain_buffer_update(*buffer, update);
+    return true;
+}
+
+bool Renderer::update_buffer_and_swap(BufferUpdate &update) {
+    auto *buffer = upload_buffer(update, true);
+    if (!buffer)
+        return false;
+    buffer->initialData.swap(update.data);
+    return true;
 }
 
 bool Renderer::update_texture(const TextureUpdate &update) {
