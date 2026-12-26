@@ -1,6 +1,8 @@
 #pragma once
 
 #include "shinkou/physics/SimplePhysicsWorld.h"
+#include <array>
+#include <cstddef>
 
 namespace shinkou::physics {
 
@@ -20,7 +22,6 @@ class SpringRig {
         float linearDrag{}, angularDrag{}, weight{}, inertia{}, radius{}, length{}, bound{};
         math::Vec3 axis{}, segment{}, before{};
         math::Quat orientation{};
-        CollisionFilter filter{};
         PhysicsMaterialDesc material{};
     };
     // Compile static per-axis limits and compliance once, outside the five
@@ -37,15 +38,55 @@ class SpringRig {
         math::Vec3 armA{}, armB{};
         math::Quat frameA{}, frameB{};
     };
+    // Static structure-of-arrays data for four disjoint joints. Keep native
+    // vector types out of the header so every target has the same layout.
+    using Lanes = std::array<float, 4>;
+    struct alignas(16) PackedLimits {
+        Lanes low[3], high[3], divisor[3];
+    };
+    struct LimitFlags {
+        bool locked{}, compliant{};
+    };
+    struct alignas(16) Batch {
+        struct Side {
+            std::size_t index[4];
+            Lanes weight, inertia, arm[3], frame[4];
+        } a, b;
+        PackedLimits linear, angular;
+        // Keep both flags after the vectors so angular lanes stay aligned
+        // without a separate padding gap between the two limit blocks.
+        LimitFlags linearFlags, angularFlags;
+    };
+    static_assert(sizeof(Lanes) == 16 && sizeof(PackedLimits) == 9 * sizeof(Lanes));
+    static_assert(offsetof(Batch::Side, weight) % 16 == 0 && sizeof(Batch::Side) % 16 == 0);
+    static_assert(alignof(Batch) == 16 && offsetof(Batch, linear) % 16 == 0 &&
+                  offsetof(Batch, angular) % 16 == 0);
+    // Eight body indices, 36 vectors and one 16-byte tail on both 32- and 64-bit targets.
+    static_assert(sizeof(Batch) == 8 * sizeof(std::size_t) + 37 * sizeof(Lanes));
+    struct Work {
+        std::size_t index;
+        bool packed;
+    };
+    std::vector<Batch> batches_;
+    std::vector<Work> schedule_;
+    void prepare_batches();
+    void project_batch(const Batch &);
+    void project_joints();
+
     SimplePhysicsWorld world_;
     std::vector<Particle> particles_;
     std::vector<Constraint> constraints_;
     std::vector<BodyState> states_;
-    struct SweepEntry {
-        std::size_t index;
+    // Two candidates per 64-byte line. Slots fit in the same range as
+    // BodyId, while the sweep retains its own zero-based indexing.
+    struct alignas(32) SweepEntry {
+        std::uint32_t index;
         float lower;
         CollisionFilter filter;
+        float bound;
+        math::Vec3 center;
     };
+    static_assert(sizeof(SweepEntry) == 32);
     std::vector<SweepEntry> sweep_;
     unsigned contacts_{};
 
@@ -55,6 +96,8 @@ class SpringRig {
   public:
     static constexpr float stepSeconds = 1.f / 60;
     explicit SpringRig(math::Vec3 gravity = {0,-9.81f,0});
+    // A centered sphere, capsule, or box. Local rotation orients the capsule
+    // (or the box's inscribed rod). Disabled shapes still integrate and solve joints.
     bool add_body(BodyDesc body);
     bool add_joint(const SpringJoint &joint);
     void teleport(std::size_t index, math::Vec3 position, math::Quat rotation);

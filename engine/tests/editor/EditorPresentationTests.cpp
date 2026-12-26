@@ -1,5 +1,8 @@
 #include "../../src/editor/view/EditorProfiler.h"
 #include "shinkou/World.h"
+#include "shinkou/components/AnimationComponents.h"
+#include "shinkou/components/GameUiComponents.h"
+#include "shinkou/components/MotionComponents.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/input/InputSystem.h"
 #if defined(SHINKOU_TEST_GAME_DEBUG)
@@ -7,6 +10,8 @@
 #endif
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 using namespace shinkou;
@@ -48,6 +53,8 @@ int main() {
             std::filesystem::temp_directory_path() /
             ("shinkou-editor-view-" +
              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(project / "assets");
+        std::ofstream(project / "assets/clip.txt") << "asset drop fixture";
         World world;
         const auto root = world.create_object("Selected object").id();
         render::Renderer renderer;
@@ -99,11 +106,23 @@ int main() {
         require(x.x + x.width <= y.x && y.x + y.width <= z.x, "XYZ fields overlap");
         require(!renderer.imgui_ready() && editor.ui_labeled_control_count() > 0,
                 "editor should paint its own text");
+        auto &hud = world.create_object("Game HUD", ObjectStorage::Ecs);
+        auto *rect = hud.add_component<components::GameUiRectTransform>();
+        rect->anchorMin = rect->anchorMax = rect->pivot = {.5f, .5f};
+        auto *button = hud.add_component<components::GameUiButton>();
         click("tab:game");
         require(editor.ui_interaction_regions().count("game.surface") &&
                     !editor.ui_interaction_regions().count("viewport.surface"),
                 "game tab did not replace the scene view");
+        click("game.surface");
+        require(button->consume_click() && !button->consume_click(),
+                "game surface should route one click to the HUD button");
+        button->set_enabled(false);
+        tick();
+        click("game.surface");
+        require(!button->consume_click(), "disabled HUD received input");
         click("tab:viewport");
+        hud.destroy();
         click("transform:position:X");
         input::InputEvent change;
         change.type = input::InputEventType::TextInput;
@@ -123,6 +142,59 @@ int main() {
         require(position() == 0, "axis edit did not undo");
         click("toolbar.redo");
         require(position() == 2.5f, "axis edit did not redo");
+        // Exercise real Inspector hit targets, including the popup overlay.
+        auto &owner = *world.find_object(root);
+        auto &target = owner.create_child("Aim target");
+        auto *aim = owner.add_component<components::LookAtConstraintComponent>();
+        const auto aimId = std::to_string(aim->id());
+        tick();
+        require(!editor.ui_interaction_regions().count(
+                    "component.remove:" + std::to_string(owner.transform_component()->id())),
+                "required transform has a remove control");
+        click("field:" + aimId + ":mode");
+        click("choice.option:1");
+        require(aim->mode == components::LookAtConstraintComponent::Mode::PlanarXY,
+                "enum popup did not commit a typed choice");
+        std::size_t targetIndex = 0, index = 0;
+        world.each_game_object([&](const GameObject &object) {
+            ++index;
+            if (&object == &target)
+                targetIndex = index;
+        });
+        click("field:" + aimId + ":target");
+        click("choice.option:" + std::to_string(targetIndex));
+        require(aim->target.id == target.id(), "reference popup selected the wrong target");
+        click("component.remove:" + aimId);
+        require(!owner.has_component<components::LookAtConstraintComponent>(),
+                "component removal control missed its instance");
+        auto *animator = owner.add_component<components::AnimatorComponent>();
+        const auto assetField = "field:" + std::to_string(animator->id()) + ":asset";
+        tick();
+        for (int attempt = 0; attempt < 100 &&
+             !editor.ui_interaction_regions().count("asset:assets/clip.txt"); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            tick();
+        }
+        const auto point = [&](const std::string &key) {
+            const auto &regions = editor.ui_interaction_regions();
+            require(regions.count(key) != 0, ("missing region " + key).c_str());
+            const auto r = regions.at(key);
+            return math::Vec2{r.x + r.width * .5f, r.y + r.height * .5f} * editor.ui_dpi_scale();
+        };
+        input::InputEvent drop;
+        drop.control = "mouse:left";
+        drop.position = point("asset:assets/clip.txt");
+        drop.type = input::InputEventType::MouseButtonDown;
+        source->queue.push_back(drop);
+        tick();
+        drop.position = point(assetField);
+        drop.type = input::InputEventType::MouseMove;
+        source->queue.push_back(drop);
+        tick();
+        drop.type = input::InputEventType::MouseButtonUp;
+        source->queue.push_back(drop);
+        tick();
+        require(animator->asset == "assets/clip.txt", "asset drag did not reach the URI field");
         click("toolbar.play");
         require(editor.consume_simulation_step(),
                 "play button did not dispatch the controller command");

@@ -59,6 +59,7 @@ endif()
 if(SHINKOU_BUILD_TESTS AND BUILD_TESTING)
     include(ShinkouTests)
 endif()
+add_subdirectory(engine/src/components shinkou_components)
 
 install(TARGETS shinkou_render shinkou_physics shinkou_engine shinkou_assets shinkou_asset_readers shinkou_coroutine_runtime shinkou_logging
     ARCHIVE DESTINATION lib

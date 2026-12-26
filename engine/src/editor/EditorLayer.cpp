@@ -71,6 +71,33 @@ std::string remap_project_path(std::string_view path, std::string_view from, std
     return normalizedTo + normalizedPath.substr(normalizedFrom.size());
 }
 
+// File renames affect project paths only. Other schemes are resolved by the
+// asset provider. Never guess whether an ordinary string is a path.
+bool remap_asset_fields(PropertyValue &value, std::string_view from, std::string_view to) {
+    const auto rewrite = [&](AssetRef &asset) {
+        constexpr std::string_view prefix = "project://";
+        std::string_view path = asset.uri;
+        const bool project = path.substr(0, prefix.size()) == prefix;
+        if (project)
+            path.remove_prefix(prefix.size());
+        else if (path.find("://") != std::string_view::npos)
+            return false;
+        if (!path_is_or_below(path, from))
+            return false;
+        auto next = remap_project_path(path, from, to);
+        asset.uri = project ? std::string(prefix) + next : std::move(next);
+        return true;
+    };
+    if (auto *asset = std::get_if<AssetRef>(&value))
+        return rewrite(*asset);
+    bool changed = false;
+    if (auto *items = std::get_if<PropertyArray>(&value))
+        for (auto &item : items->values)
+            if (auto *asset = std::get_if<AssetRef>(&item))
+                changed |= rewrite(*asset);
+    return changed;
+}
+
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 enum NativeEditorMenuId : UINT {
     kNativeNewScene = 41001,
@@ -1325,19 +1352,31 @@ bool EditorLayer::dispatch_audio_source_transport(EditorCommand command, std::st
     constexpr std::string_view prefix{"audio-source:"};
     if (target.rfind(prefix, 0) != 0)
         return false;
-    const std::string payload(target.substr(prefix.size()));
+    target.remove_prefix(prefix.size());
+    constexpr std::string_view componentPrefix{"component:"};
+    const bool byComponent = target.rfind(componentPrefix, 0) == 0;
+    if (byComponent)
+        target.remove_prefix(componentPrefix.size());
+    const std::string payload(target);
     const auto separator = payload.find(':');
     const auto idText = payload.substr(0, separator);
-    ObjectId objectId = 0;
-    try {
-        std::size_t consumed = 0;
-        objectId = static_cast<ObjectId>(std::stoull(idText, &consumed));
-        if (consumed != idText.size())
-            throw std::invalid_argument("object id");
-    } catch (...) {
+    std::uint64_t id{};
+    const auto parsed = std::from_chars(idText.data(), idText.data() + idText.size(), id);
+    if (parsed.ec != std::errc{} || parsed.ptr != idText.data() + idText.size() || !id) {
         lastStatus_ = "Audio source target is invalid";
         return true;
     }
+    // Legacy audio-source:<object> commands address the first attached source.
+    components::AudioSourceComponent *source = nullptr;
+    if (byComponent)
+        source = dynamic_cast<components::AudioSourceComponent *>(world.find_component(id));
+    else if (auto *owner = world.find_object(id))
+        source = owner->get_component<components::AudioSourceComponent>();
+    if (!source || source->game_object().destroy_requested()) {
+        lastStatus_ = "Audio source was not found";
+        return true;
+    }
+    const audio::AudioSourceId sourceId{source->id()};
     if (!audioSceneSystem_ || !audioSystem_ || !audioSystem_->initialized()) {
         lastStatus_ = "Audio scene transport is unavailable";
         push_console(lastStatus_);
@@ -1372,40 +1411,36 @@ bool EditorLayer::dispatch_audio_source_transport(EditorCommand command, std::st
             lastStatus_ = "Audio source seek target is invalid";
             break;
         }
-        if (!audioSceneSystem_->supports_cursor(objectId, *audioSystem_)) {
+        if (!audioSceneSystem_->supports_cursor(sourceId, *audioSystem_)) {
             lastStatus_ = "Audio source cursor is unavailable";
             break;
         }
-        const auto duration = audioSceneSystem_->has_duration(objectId)
-                                  ? audioSceneSystem_->duration_seconds(objectId)
+        const auto duration = audioSceneSystem_->has_duration(sourceId)
+                                  ? audioSceneSystem_->duration_seconds(sourceId)
                                   : 7.0 * 24.0 * 60.0 * 60.0;
         const auto next = std::clamp(
-            relative ? audioSceneSystem_->cursor_seconds(objectId, *audioSystem_) + requested
+            relative ? audioSceneSystem_->cursor_seconds(sourceId, *audioSystem_) + requested
                      : requested,
             0.0, duration);
-        changed = audioSceneSystem_->seek(objectId, next, *audioSystem_);
+        changed = audioSceneSystem_->seek(sourceId, next, *audioSystem_);
         std::ostringstream status;
         status << "Audio source seeked to " << std::fixed << std::setprecision(2) << next << " s";
         lastStatus_ = changed ? status.str() : "Audio source seek failed";
         break;
     }
     case EditorCommand::MediaPlay:
-        changed = audioSceneSystem_->transport_state(objectId, *audioSystem_) == "Paused"
-                      ? audioSceneSystem_->resume(objectId, *audioSystem_)
-                      : audioSceneSystem_->play(world, objectId, *audioSystem_, assetSystem_);
+        changed = audioSceneSystem_->transport_state(sourceId, *audioSystem_) == "Paused"
+                      ? audioSceneSystem_->resume(sourceId, *audioSystem_)
+                      : audioSceneSystem_->play(world, sourceId, *audioSystem_, assetSystem_);
         lastStatus_ = changed ? "Audio source playing" : "Audio source could not play";
         break;
     case EditorCommand::MediaPause:
-        changed = audioSceneSystem_->pause(objectId, *audioSystem_);
+        changed = audioSceneSystem_->pause(sourceId, *audioSystem_);
         lastStatus_ = changed ? "Audio source paused" : "Audio source is not playing";
         break;
     case EditorCommand::MediaStop:
-        if (world.find_object(objectId) &&
-            world.find_object(objectId)->get_component<components::AudioSourceComponent>()) {
-            audioSceneSystem_->stop(objectId, *audioSystem_);
-            changed = true;
-        }
-        lastStatus_ = changed ? "Audio source stopped" : "Audio source was not found";
+        audioSceneSystem_->stop(sourceId, *audioSystem_);
+        lastStatus_ = "Audio source stopped";
         break;
     default:
         return false;
@@ -1548,11 +1583,21 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
     }
     case EditorCommand::CreateUiObject: {
         const auto type = target.empty() ? std::string_view("GameUI.Text") : target;
-        if (type != "GameUI.Text" && type != "GameUI.Meter" && type != "GameUI.ImGui")
+        if (!components::is_game_ui_type(type))
             break;
         if (!checkpoint(world))
             break;
         auto &object = world.create_object(std::string(type));
+        if (type == "GameUI.Button" || type == "GameUI.Slider" || type == "GameUI.Image" ||
+            type == "GameUI.Panel" || type == "GameUI.LayoutGroup") {
+            auto *rect = static_cast<components::GameUiRectTransform *>(
+                object.add_component("GameUI.RectTransform"));
+            rect->anchorMin = rect->anchorMax = rect->pivot = {.5f, .5f};
+            if (type == "GameUI.Image")
+                rect->size = {128, 128};
+            else if (type == "GameUI.Panel" || type == "GameUI.LayoutGroup")
+                rect->size = {320, 240};
+        }
         object.add_component(type);
         layout_.selectedObject = object.id();
         uiModel_.select_object(object.id());
@@ -1987,6 +2032,31 @@ void EditorLayer::dispatch_command(EditorCommand command, std::string_view targe
         lastStatus_ = "Added " + std::string(target);
         break;
     }
+    case EditorCommand::RemoveComponent: {
+        auto *object = world.find_object(layout_.selectedObject);
+        ComponentId id{};
+        if (!object || object->destroy_requested() || target.empty())
+            break;
+        const auto parsed = std::from_chars(target.data(), target.data() + target.size(), id);
+        auto *instance = world.find_component(id);
+        if (parsed.ec != std::errc{} || parsed.ptr != target.data() + target.size() ||
+            !instance || instance->try_game_object() != object || instance == object->transform_component()) {
+            lastStatus_ = "Component is unavailable or required";
+            break;
+        }
+        EditorDocument snapshot;
+        std::string error;
+        if (!EditorDocument::capture(world, object->id(), snapshot, error)) {
+            lastStatus_ = error;
+            break;
+        }
+        if (!object->remove_component(id))
+            break;
+        record_scene_checkpoint(std::move(snapshot));
+        document_changed();
+        lastStatus_ = "Removed component (Undo to restore)";
+        break;
+    }
     case EditorCommand::DeleteObject: {
         auto *object = world.find_object(layout_.selectedObject);
         if (object && checkpoint(world)) {
@@ -2242,23 +2312,43 @@ std::size_t EditorLayer::remap_live_asset_references(std::string_view from, std:
         return 0;
 
     std::size_t changed = 0;
-    activeWorld_->each_object([&](GameObject &object) {
-        if (auto *reference = object.get_component<AssetReferenceComponent>()) {
-            if (path_is_or_below(reference->path(), normalizedFrom)) {
-                const auto next =
-                    remap_project_path(reference->path(), normalizedFrom, normalizedTo);
-                if (reference->set_path(next))
+    activeWorld_->each_component<AssetReferenceComponent>([&](auto &reference) {
+        if (reference.game_object().destroy_requested())
+            return;
+        if (path_is_or_below(reference.path(), normalizedFrom)) {
+            const auto next =
+                remap_project_path(reference.path(), normalizedFrom, normalizedTo);
+            if (reference.set_path(next))
+                ++changed;
+        }
+    });
+    activeWorld_->each_component<components::AudioSourceComponent>([&](auto &audioSource) {
+        if (audioSource.game_object().destroy_requested())
+            return;
+        if (path_is_or_below(audioSource.clipPath, normalizedFrom)) {
+            audioSource.clipPath =
+                remap_project_path(audioSource.clipPath, normalizedFrom, normalizedTo);
+            audioSource.assetId = 0;
+            ++changed;
+        }
+    });
+    // Reflection is needed on rename only. Include child objects, disabled
+    // instances and user-defined lists, but skip the built-in transform.
+    activeWorld_->each_game_object([&](GameObject &object) {
+        object.each_component([&](Component &component) {
+            if (&component == object.transform_component())
+                return;
+            for (auto &field : component.properties()) {
+                if (!field.editable() || !field.get ||
+                    (field.type != PropertyType::AssetRef && field.type != PropertyType::Array) ||
+                    !has_flag(field.flags, PropertyFlags::Serialized) ||
+                    has_flag(field.flags, PropertyFlags::RuntimeOnly))
+                    continue;
+                auto value = field.get();
+                if (remap_asset_fields(value, normalizedFrom, normalizedTo) && field.set(value))
                     ++changed;
             }
-        }
-        if (auto *audioSource = object.get_component<components::AudioSourceComponent>()) {
-            if (path_is_or_below(audioSource->clipPath, normalizedFrom)) {
-                audioSource->clipPath =
-                    remap_project_path(audioSource->clipPath, normalizedFrom, normalizedTo);
-                audioSource->assetId = 0;
-                ++changed;
-            }
-        }
+        });
     });
     if (changed == 0)
         return 0;
@@ -2283,19 +2373,21 @@ std::size_t EditorLayer::invalidate_live_asset_references(std::string_view path)
         return 0;
 
     std::size_t changed = 0;
-    activeWorld_->each_object([&](GameObject &object) {
-        if (auto *reference = object.get_component<AssetReferenceComponent>()) {
-            if (path_is_or_below(reference->path(), normalizedPath) && reference->asset_id() != 0) {
-                reference->set_asset_id(0);
-                ++changed;
-            }
+    activeWorld_->each_component<AssetReferenceComponent>([&](auto &reference) {
+        if (reference.game_object().destroy_requested())
+            return;
+        if (path_is_or_below(reference.path(), normalizedPath) && reference.asset_id() != 0) {
+            reference.set_asset_id(0);
+            ++changed;
         }
-        if (auto *audioSource = object.get_component<components::AudioSourceComponent>()) {
-            if (path_is_or_below(audioSource->clipPath, normalizedPath) &&
-                audioSource->assetId != 0) {
-                audioSource->assetId = 0;
-                ++changed;
-            }
+    });
+    activeWorld_->each_component<components::AudioSourceComponent>([&](auto &audioSource) {
+        if (audioSource.game_object().destroy_requested())
+            return;
+        if (path_is_or_below(audioSource.clipPath, normalizedPath) &&
+            audioSource.assetId != 0) {
+            audioSource.assetId = 0;
+            ++changed;
         }
     });
     if (changed == 0)
@@ -2393,6 +2485,22 @@ EditorLayer::migrate_asset_documents(std::string_view from, std::string_view to,
                     ++changed;
                 else if (component.type == "AudioSource" && rewrite_property(component, "clipPath"))
                     ++changed;
+                if (invalidateIdentity)
+                    continue;
+                for (auto &field : component.properties) {
+                    auto type = static_cast<PropertyType>(field.type);
+                    if (type == PropertyType::String && component.type == "Animator" &&
+                        field.name == "asset")
+                        type = PropertyType::AssetRef;
+                    if (type != PropertyType::AssetRef && type != PropertyType::Array)
+                        continue;
+                    PropertyValue value;
+                    if (parse_property_text(type, field.value, value) &&
+                        remap_asset_fields(value, normalizedFrom, normalizedTo)) {
+                        field.value = property_text(value);
+                        ++changed;
+                    }
+                }
             }
         }
         if (changed == 0)
@@ -2430,22 +2538,24 @@ std::size_t EditorLayer::rebind_asset_references_from_manifest() {
     };
 
     std::size_t changed = 0;
-    activeWorld_->each_object([&](GameObject &object) {
-        if (auto *reference = object.get_component<AssetReferenceComponent>()) {
-            const auto *entry = find_entry(reference->path());
-            const auto nextId = entry ? entry->id : 0;
-            if (reference->asset_id() != nextId) {
-                reference->set_asset_id(nextId);
-                ++changed;
-            }
+    activeWorld_->each_component<AssetReferenceComponent>([&](auto &reference) {
+        if (reference.game_object().destroy_requested())
+            return;
+        const auto *entry = find_entry(reference.path());
+        const auto nextId = entry ? entry->id : 0;
+        if (reference.asset_id() != nextId) {
+            reference.set_asset_id(nextId);
+            ++changed;
         }
-        if (auto *audioSource = object.get_component<components::AudioSourceComponent>()) {
-            const auto *entry = find_entry(audioSource->clipPath);
-            const auto nextId = entry && entry->key.type == "audio" ? entry->id : 0;
-            if (audioSource->assetId != nextId) {
-                audioSource->assetId = nextId;
-                ++changed;
-            }
+    });
+    activeWorld_->each_component<components::AudioSourceComponent>([&](auto &audioSource) {
+        if (audioSource.game_object().destroy_requested())
+            return;
+        const auto *entry = find_entry(audioSource.clipPath);
+        const auto nextId = entry && entry->key.type == "audio" ? entry->id : 0;
+        if (audioSource.assetId != nextId) {
+            audioSource.assetId = nextId;
+            ++changed;
         }
     });
     if (changed != 0) {
@@ -2473,31 +2583,33 @@ void EditorLayer::apply_pending_asset_reference_refreshes() {
     std::size_t rebound = 0;
     std::size_t unresolved = 0;
     for (const auto &refresh : pendingAssetReferenceRefreshes_) {
-        activeWorld_->each_object([&](GameObject &object) {
-            if (auto *reference = object.get_component<AssetReferenceComponent>()) {
-                if (path_is_or_below(reference->path(), refresh.destinationPrefix)) {
-                    const auto *entry = find_entry(reference->path());
-                    const auto nextId = entry ? entry->id : 0;
-                    if (reference->asset_id() != nextId) {
-                        reference->set_asset_id(nextId);
-                        if (nextId != 0)
-                            ++rebound;
-                        else
-                            ++unresolved;
-                    }
+        activeWorld_->each_component<AssetReferenceComponent>([&](auto &reference) {
+            if (reference.game_object().destroy_requested())
+                return;
+            if (path_is_or_below(reference.path(), refresh.destinationPrefix)) {
+                const auto *entry = find_entry(reference.path());
+                const auto nextId = entry ? entry->id : 0;
+                if (reference.asset_id() != nextId) {
+                    reference.set_asset_id(nextId);
+                    if (nextId != 0)
+                        ++rebound;
+                    else
+                        ++unresolved;
                 }
             }
-            if (auto *audioSource = object.get_component<components::AudioSourceComponent>()) {
-                if (path_is_or_below(audioSource->clipPath, refresh.destinationPrefix)) {
-                    const auto *entry = find_entry(audioSource->clipPath);
-                    const auto nextId = entry && entry->key.type == "audio" ? entry->id : 0;
-                    if (audioSource->assetId != nextId) {
-                        audioSource->assetId = nextId;
-                        if (nextId != 0)
-                            ++rebound;
-                        else
-                            ++unresolved;
-                    }
+        });
+        activeWorld_->each_component<components::AudioSourceComponent>([&](auto &audioSource) {
+            if (audioSource.game_object().destroy_requested())
+                return;
+            if (path_is_or_below(audioSource.clipPath, refresh.destinationPrefix)) {
+                const auto *entry = find_entry(audioSource.clipPath);
+                const auto nextId = entry && entry->key.type == "audio" ? entry->id : 0;
+                if (audioSource.assetId != nextId) {
+                    audioSource.assetId = nextId;
+                    if (nextId != 0)
+                        ++rebound;
+                    else
+                        ++unresolved;
                 }
             }
         });
@@ -3820,9 +3932,7 @@ void EditorLayer::index_scene_objects(const World &world) {
     referenceOwners_.clear();
     gameUiOwners_.clear();
     world.each_game_object([this](const GameObject &object) {
-        if (object.has_component<components::GameUiText>() ||
-            object.has_component<components::GameUiMeter>() ||
-            object.has_component<components::ImGuiDebugComponent>())
+        if (components::has_game_ui(object))
             gameUiOwners_.push_back(object.id());
         if (object.has_component<components::PrimitiveMeshComponent>())
             primitiveOwners_.push_back(object.id());
@@ -5409,50 +5519,43 @@ void EditorLayer::draw(render::Renderer &renderer, World &world, Seconds dt, Fra
     uiModel_.set_audio_asset_choices(audioInspectorChoices_);
     uiModel_.set_audio_asset_status(assetManifestStatus_);
     ComponentId audioTransportComponent = 0;
-    std::string audioTransportState = "Unavailable";
-    double audioTransportCursor = 0.0;
-    bool audioTransportCursorSupported = false;
-    double audioTransportDuration = 0.0;
-    bool audioTransportDurationKnown = false;
+    EditorAudioTransport primaryTransport;
+    std::unordered_map<ComponentId, EditorAudioTransport> extraTransports;
     std::shared_ptr<const EditorAudioPreviewSnapshot> audioTransportPreview;
     if (auto *selected = world.find_object(layout_.selectedObject)) {
-        selected->each_component([&](Component &component) {
-            if (audioTransportComponent != 0)
-                return;
-            if (auto *audioSource = dynamic_cast<components::AudioSourceComponent *>(&component)) {
-                audioTransportComponent = component.id();
-                audioTransportState =
-                    audioSceneSystem_ && audioSystem_
-                        ? audioSceneSystem_->transport_state(selected->id(), *audioSystem_)
-                        : "Unavailable";
-                audioTransportCursorSupported =
-                    audioSceneSystem_ && audioSystem_ &&
-                    audioSceneSystem_->supports_cursor(selected->id(), *audioSystem_);
-                if (audioTransportCursorSupported)
-                    audioTransportCursor =
-                        audioSceneSystem_->cursor_seconds(selected->id(), *audioSystem_);
-                audioTransportDurationKnown =
-                    audioSceneSystem_ && audioSceneSystem_->has_duration(selected->id());
-                if (audioTransportDurationKnown)
-                    audioTransportDuration = audioSceneSystem_->duration_seconds(selected->id());
-                if (!audioSource->clipPath.empty() && assetIndex_) {
-                    if (const auto *indexed = assetIndex_->find(audioSource->clipPath))
-                        request_audio_preview_for_path(audioSource->clipPath, *indexed);
-                }
-                if (audioPreviewSnapshot_ && audioPreviewSnapshot_->valid() &&
-                    audioPreviewSourcePath_ == audioSource->clipPath)
-                    audioTransportPreview = audioPreviewSnapshot_;
+        selected->each_component<components::AudioSourceComponent>([&](const auto &source) {
+            const audio::AudioSourceId id{source.id()};
+            auto &transport = audioTransportComponent ? extraTransports[source.id()] : primaryTransport;
+            if (audioSceneSystem_ && audioSystem_) {
+                transport.state = audioSceneSystem_->transport_state(id, *audioSystem_);
+                transport.cursorSupported = audioSceneSystem_->supports_cursor(id, *audioSystem_);
+                if (transport.cursorSupported)
+                    transport.cursor = audioSceneSystem_->cursor_seconds(id, *audioSystem_);
+                transport.durationKnown = audioSceneSystem_->has_duration(id);
+                if (transport.durationKnown)
+                    transport.duration = audioSceneSystem_->duration_seconds(id);
             }
+            // The shared waveform preview follows the primary source only.
+            if (audioTransportComponent)
+                return;
+            audioTransportComponent = source.id();
+            if (!source.clipPath.empty() && assetIndex_) {
+                if (const auto *indexed = assetIndex_->find(source.clipPath))
+                    request_audio_preview_for_path(source.clipPath, *indexed);
+            }
+            if (audioPreviewSnapshot_ && audioPreviewSnapshot_->valid() &&
+                audioPreviewSourcePath_ == source.clipPath)
+                audioTransportPreview = audioPreviewSnapshot_;
         });
     }
-    uiModel_.set_audio_transport_state(audioTransportComponent, std::move(audioTransportState));
-    uiModel_.set_audio_transport_cursor(audioTransportComponent, audioTransportCursor,
-                                        audioTransportCursorSupported, audioTransportDuration,
-                                        audioTransportDurationKnown);
+    uiModel_.set_audio_transport_state(audioTransportComponent, std::move(primaryTransport.state));
+    uiModel_.set_audio_transport_cursor(audioTransportComponent, primaryTransport.cursor,
+                                        primaryTransport.cursorSupported, primaryTransport.duration,
+                                        primaryTransport.durationKnown);
     uiModel_.set_audio_transport_preview(std::move(audioTransportPreview));
     {
         ui::UiTimer timer(ui::UiStage::Model);
-        uiModel_.sync(world);
+        uiModel_.sync(world, extraTransports);
     }
     mediaPanel_.update(dt * (mediaPanel_.description().kind == ui::MediaKind::Video
                                  ? assetSettings_.videoRate

@@ -104,6 +104,10 @@ public abstract class SceneObject
     }
 }
 
+/// <summary>Allows several instances of this exact script type on one game object.</summary>
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
+public sealed class AllowMultipleComponentsAttribute : Attribute { }
+
 public abstract class ScriptComponent
 {
     private GameObject? gameObject;
@@ -113,7 +117,10 @@ public abstract class ScriptComponent
     public GameObject GameObject => gameObject ?? throw new InvalidOperationException("The component is not attached to a game object.");
     public World World => GameObject.World;
     public LifecycleState LifecycleState => state;
+    public bool IsActiveAndEnabled => enabled && state == LifecycleState.Alive &&
+        gameObject is { ActiveInHierarchy: true, DestroyRequested: false };
     internal bool IsAttached => gameObject is not null;
+    internal ScriptComponent? NextOfType { get; set; }
     public bool Enabled
     {
         get => enabled;
@@ -123,7 +130,7 @@ public abstract class ScriptComponent
                 return;
 
             enabled = value;
-            if (GameObject.ActiveInHierarchy)
+            if (state == LifecycleState.Alive && gameObject?.ActiveInHierarchy == true)
             {
                 if (enabled) OnEnable();
                 else OnDisable();
@@ -143,10 +150,12 @@ public abstract class ScriptComponent
     internal void Attach(GameObject owner)
     {
         gameObject = owner;
-        state = LifecycleState.Alive;
+        state = owner.ActiveInHierarchy ? LifecycleState.Alive : LifecycleState.Inactive;
         OnAttach();
+        if (state is LifecycleState.DestroyRequested or LifecycleState.Destroyed)
+            return;
         OnCreate();
-        if (owner.ActiveInHierarchy && enabled)
+        if (IsActiveAndEnabled)
             OnEnable();
     }
 
@@ -174,8 +183,11 @@ public abstract class ScriptComponent
         if (state is LifecycleState.DestroyRequested or LifecycleState.Destroyed)
             return;
 
+        var wasActive = state == LifecycleState.Alive && enabled;
         state = LifecycleState.DestroyRequested;
         OnDestroyRequested();
+        if (wasActive)
+            OnDisable();
     }
 
     internal void Dispose()
@@ -192,6 +204,7 @@ public abstract class ScriptComponent
         OnDestroy();
         state = LifecycleState.Destroyed;
         gameObject = null;
+        NextOfType = null;
     }
 }
 

@@ -1,6 +1,7 @@
 #include "shinkou/World.h"
 #include "shinkou/assets/AssetSystem.h"
 #include "shinkou/audio/AudioSceneSystem.h"
+#include "shinkou/components/AudioListenerComponent.h"
 #include "shinkou/editor/EditorDocument.h"
 #include "shinkou/render/RenderScene.h"
 
@@ -119,6 +120,136 @@ public:
         return result;
     }
 };
+
+void test_multiple_sources(shinkou::audio::AudioSystem &audio) {
+    using namespace shinkou;
+    using namespace shinkou::audio;
+    using Source = components::AudioSourceComponent;
+
+    World world;
+    auto &root = world.create_object("Root");
+    auto &owner = root.create_child("Layered audio", ObjectStorage::Ecs);
+    auto *first = owner.add_component<Source>();
+    auto *second = owner.add_component<Source>();
+    assert(first && second && first != second);
+    first->clipPath = second->clipPath = "audio/loop.wav";
+    first->playOnStart = second->playOnStart = true;
+    const AudioSourceId a{first->id()}, b{second->id()};
+    AudioSceneSystem scene;
+    world.update(0.0f);
+    assert(scene.play(world, b, audio));
+    assert(scene.transport_state(owner.id(), audio) == "Stopped");
+    scene.sync(world, audio);
+    assert(scene.source_count() == 2 && scene.diagnostics().playingSources == 2);
+    assert(scene.clip_count() == 1 && audio.asset_count() == 1);
+    assert(scene.pause(owner.id(), audio));
+    assert(scene.transport_state(a, audio) == "Paused");
+    assert(scene.transport_state(b, audio) == "Playing");
+    assert(scene.seek(b, 7.5, audio));
+    assert(scene.cursor_seconds(a, audio) == 0.0);
+    assert(scene.cursor_seconds(b, audio) == 7.5);
+    assert(scene.resume(a, audio));
+
+    assert(owner.set_storage(ObjectStorage::Regular));
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(scene.cursor_seconds(b, audio) == 7.5);
+    first->set_enabled(false);
+    scene.sync(world, audio);
+    assert(!scene.play(world, owner.id(), audio));
+    assert(scene.transport_state(owner.id(), audio) == "Stopped");
+    assert(scene.transport_state(b, audio) == "Playing");
+    assert(scene.clip_count() == 1 && audio.asset_count() == 1);
+    first->set_enabled(true);
+    first->clipPath = "audio/other.wav";
+    scene.sync(world, audio);
+    assert(scene.clip_count() == 2 && scene.diagnostics().playingSources == 2);
+    assert(owner.remove_component(a.component));
+    scene.sync(world, audio);
+    assert(scene.source_count() == 1 && scene.clip_count() == 1);
+    assert(!scene.play(world, a, audio));
+    assert(scene.cursor_seconds(owner.id(), audio) == 7.5);
+    scene.stop(b, audio);
+    scene.sync(world, audio);
+    assert(scene.clip_count() == 0 && audio.asset_count() == 0);
+    assert(scene.play(world, owner.id(), audio));
+    root.set_active(false);
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(scene.clip_count() == 0 && scene.diagnostics().playingSources == 0);
+    root.set_active(true);
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(scene.transport_state(b, audio) == "Playing");
+
+    // Same component id in another world must not inherit the old voice.
+    World next;
+    auto &anotherRoot = next.create_object("Next root");
+    auto &anotherOwner = anotherRoot.create_child("Next owner");
+    anotherOwner.add_component<Source>();
+    auto *silent = anotherOwner.add_component<Source>();
+    assert(silent && silent->id() == b.component);
+    silent->clipPath = second->clipPath;
+    silent->playOnStart = false;
+    next.update(0.0f);
+    scene.sync(next, audio);
+    assert(scene.source_count() == 2 && scene.clip_count() == 0 && audio.asset_count() == 0);
+    assert(scene.transport_state(b, audio) == "Stopped");
+    scene.shutdown(audio);
+}
+
+void test_listeners(shinkou::audio::AudioSystem &audio, const RecordingBackend &backend) {
+    using namespace shinkou;
+    using Listener = components::AudioListenerComponent;
+    using Transform = components::TransformComponent;
+    World world;
+    audio::AudioSceneSystem scene;
+    const auto camera = world.ecs().create();
+    render::CameraComponent cameraComponent;
+    cameraComponent.active = true;
+    world.ecs().emplace<render::CameraComponent>(camera, cameraComponent);
+    render::TransformComponent cameraTransform;
+    cameraTransform.local.position = {99.0f, 0.0f, 0.0f};
+    world.ecs().emplace<render::TransformComponent>(camera, cameraTransform);
+
+    auto &fallback = world.create_object("Fallback");
+    auto *low = fallback.add_component<Listener>();
+    auto &root = world.create_object("Player");
+    root.get_component<Transform>()->set_position({3.0f, 0.0f, 0.0f});
+    auto &ears = root.create_child("Ears", ObjectStorage::Ecs);
+    ears.get_component<Transform>()->set_position({2.0f, 0.0f, 0.0f});
+    auto *high = ears.add_component<Listener>();
+    auto &rig = world.create_object("Rig", ObjectStorage::Ecs);
+    rig.get_component<Transform>()->set_rotation(math::FromAxisAngle({0, 1, 0}, math::Pi * 0.5f));
+    rig.get_component<Transform>()->set_scale({3.0f, 2.0f, 0.25f});
+    auto &target = rig.create_child("View");
+    target.get_component<Transform>()->set_rotation(math::FromAxisAngle({0, 0, 1}, math::Pi * 0.5f));
+    assert(low && high);
+    assert(high->set_property("orientationTarget", ObjectRef{target.id()}));
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(scene.diagnostics().listenerObject == fallback.id());
+    high->priority = 10;
+    scene.sync(world, audio);
+    assert(scene.diagnostics().listenerObject == ears.id());
+    assert(std::abs(backend.last_listener().position.x - 5.0f) < 0.001f);
+    assert(std::abs(backend.last_listener().forward.x - 1.0f) < 0.001f);
+    assert(std::abs(backend.last_listener().up.z - 1.0f) < 0.001f);
+    world.destroy_object(target);
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(std::abs(backend.last_listener().forward.z - 1.0f) < 0.001f);
+    assert(scene.diagnostics().listenerObject == ears.id());
+    root.set_active(false);
+    world.update(0.0f);
+    scene.sync(world, audio);
+    assert(scene.diagnostics().listenerObject == fallback.id());
+    low->set_enabled(false);
+    scene.sync(world, audio);
+    assert(scene.diagnostics().listenerBound && scene.diagnostics().listenerObject == 0);
+    assert(backend.last_listener().position.x == 99.0f);
+    scene.shutdown(audio);
+}
 }
 
 int main() {
@@ -297,6 +428,11 @@ int main() {
 
     editor::EditorDocument document;
     std::string error;
+    // Live playback sanitizes invalid spatial settings without rewriting the
+    // authoring object. A document must not accept an unreadable NaN value.
+    assert(!editor::EditorDocument::capture(world, first.id(), document, error));
+    assert(error.find("AudioSource.rolloff") != std::string::npos);
+    firstSource->rolloff = 1.0f;
     assert(editor::EditorDocument::capture(world, first.id(), document, error));
     std::string json;
     assert(document.to_json(json, error));
@@ -341,6 +477,8 @@ int main() {
     assert(scene.clip_count() == 1 && audio.asset_count() == 1);
     scene.shutdown(audio);
     assert(scene.source_count() == 0 && scene.clip_count() == 0 && audio.asset_count() == 0);
+    test_multiple_sources(audio);
+    test_listeners(audio, *backendSpy);
     audio.shutdown();
     assetSystem.shutdown();
     std::error_code cleanupError;

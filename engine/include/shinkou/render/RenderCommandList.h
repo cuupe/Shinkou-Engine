@@ -4,6 +4,7 @@
 #include <variant>
 
 namespace shinkou::render {
+class RenderGraph;
 // Worker recording can only append value commands. It cannot create/update
 // resources, access a native device, or submit GPU work.
 class RenderCommandList {
@@ -16,6 +17,8 @@ class RenderCommandList {
     struct BindUniform {
         ResourceHandle resource;
         std::uint32_t slot, space;
+        std::uint32_t offset{}, size{};
+        bool ranged{};
     };
     struct Viewport {
         float x, y, width, height, minDepth, maxDepth;
@@ -30,6 +33,9 @@ class RenderCommandList {
     std::vector<Command> commands_;
 
   public:
+    void reserve(std::size_t count) {
+        commands_.reserve(count);
+    }
     void bind_pipeline(ResourceHandle resource) {
         commands_.push_back(BindPipeline{resource});
     }
@@ -38,6 +44,10 @@ class RenderCommandList {
     }
     void bind_uniform_buffer(ResourceHandle resource, std::uint32_t slot, std::uint32_t space = 0) {
         commands_.push_back(BindUniform{resource, slot, space});
+    }
+    void bind_uniform_range(ResourceHandle resource, std::uint32_t slot, std::uint32_t space,
+                            std::uint32_t offset, std::uint32_t size) {
+        commands_.push_back(BindUniform{resource, slot, space, offset, size, true});
     }
     void set_viewport(float x, float y, float width, float height, float minDepth = 0,
                       float maxDepth = 1) {
@@ -62,7 +72,8 @@ class RenderCommandList {
     std::size_t size() const noexcept {
         return commands_.size();
     }
-    bool validate(const RenderPassContext &pass, std::string &error) const;
+    bool validate(const RenderPassContext &pass, std::string &error,
+                  const RenderGraph *graph = nullptr) const;
     bool replay(IRenderBackend &backend, std::string &error) const;
 };
 } // namespace shinkou::render

@@ -1,8 +1,122 @@
 #include "shinkou/physics/PhysicsWorld.h"
 #include "shinkou/physics/SpringRig.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <vector>
+
+namespace {
+using namespace shinkou::physics;
+using namespace shinkou::math;
+
+bool equivalent(const BodyState &a, const BodyState &b) {
+    // Velocity is reconstructed from consecutive poses divided by the fixed step.
+    constexpr float tolerance = 64 * std::numeric_limits<float>::epsilon();
+    auto near = [tolerance](Vec3 x, Vec3 y, float unit) {
+        const float scale = std::max(unit, Length(y));
+        return Length(x - y) <= tolerance * scale;
+    };
+    return near(a.position, b.position, 1.f) &&
+           std::abs(LengthSquared(a.rotation) - 1.f) <= tolerance &&
+           LengthSquared(a.rotation - b.rotation) <= tolerance * tolerance &&
+           near(a.linearVelocity, b.linearVelocity, 1.f / SpringRig::stepSeconds) &&
+           near(a.angularVelocity, b.angularVelocity, 2.f / SpringRig::stepSeconds);
+}
+
+bool check_joint_batches() {
+    // Seven independent chains leave a three-joint tail at each full level.
+    // Each reference rig has at most three joints and always projects serially.
+    constexpr std::size_t count = 7;
+    SpringRig combined;
+    std::array<SpringRig, count> scalar;
+    std::array<std::array<std::size_t, 4>, count> slots{};
+    std::size_t next = 0;
+    combined.step();
+    BodyDesc invalid;
+    invalid.shapes = {ShapeDesc::sphere(.1f)};
+    invalid.rotation.w = std::numeric_limits<float>::infinity();
+    if (combined.add_body(invalid) || combined.add_joint({}) || combined.contacts())
+        return false;
+
+    auto body = [&](std::size_t chain, std::size_t node) {
+        BodyDesc desc;
+        desc.filter.mask = 0;
+        desc.kinematic = node == 0;
+        desc.mass = 1.f + .2f * float(chain);
+        desc.position = {node == 1 ? .06f : 0.f, -.4f * float(node), 0};
+        desc.shapes = {ShapeDesc::capsule(.12f, .16f)};
+        desc.rotation = node == 0 ? Quat{0, 0, 0, 0} : Quat{0, .03f * float(chain), 0, 2};
+        slots[chain][node] = next++;
+        return scalar[chain].add_body(desc) && combined.add_body(desc);
+    };
+    auto joint = [&](std::size_t chain, std::size_t a, std::size_t b) {
+        SpringJoint j;
+        // Swap the shared endpoint between sides. Either side may be kinematic.
+        j.a = chain % 2 ? b : a;
+        j.b = chain % 2 ? a : b;
+        j.position = (scalar[chain].state(a).position + scalar[chain].state(b).position) * .5f;
+        j.rotation = FromAxisAngle({1, 2, -1}, .06f * float(chain));
+        if (a == 0 && chain != 0) {
+            // Locked X, limited Y and reversed (unbounded) Z in a single joint.
+            j.linearMin = {0, -.008f, 1};
+            j.linearMax = {0, .008f, -1};
+            if (chain % 2 == 0)
+                j.linearSpring = {0, 300, 600};
+        }
+        if (chain != 1) {
+            j.angularMin = {-.2f, 1, 0};
+            j.angularMax = {.2f, -1, 0};
+            j.angularSpring = {3, 2, 0};
+        }
+        if (!scalar[chain].add_joint(j))
+            return false;
+        j.a = slots[chain][j.a];
+        j.b = slots[chain][j.b];
+        return combined.add_joint(j);
+    };
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!body(i, 0) || !body(i, 1) || !body(i, 2) || !joint(i, 0, 1) || !joint(i, 1, 2))
+            return false;
+    }
+    if (!joint(0, 2, 0)) // A triangle closes over both earlier constraints.
+        return false;
+
+    for (int frame = 0; frame < 48; ++frame) {
+        // Force a rebuild with new indices after the existing schedule has run.
+        if (frame == 16) {
+            for (std::size_t i = 1; i < count; ++i)
+                if (!body(i, 3) || !joint(i, 2, 3))
+                    return false;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const float t = .12f * float(frame) + .3f * float(i);
+            const Vec3 p{.08f * std::sin(t), 0, .03f * std::cos(t)};
+            auto q = FromAxisAngle({1, -1, 2}, .35f * std::sin(t));
+            if (i % 2)
+                q = -q;
+            combined.teleport(slots[i][0], p, q);
+            scalar[i].teleport(0, p, q);
+            scalar[i].step();
+        }
+        combined.step();
+        if (combined.contacts() || combined.joints() != (frame < 16 ? 15u : 21u))
+            return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            const std::size_t nodes = (i == 0 || frame < 16) ? 3 : 4;
+            for (std::size_t node = 0; node < nodes; ++node) {
+                if (!equivalent(combined.state(slots[i][node]), scalar[i].state(node))) {
+                    std::cerr << "Spring projection mismatch at step " << frame << ", chain " << i
+                              << ", body " << node << '\n';
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+} // namespace
 
 int main() {
     using namespace shinkou::physics;
@@ -175,6 +289,7 @@ int main() {
         chain.step();
         if (chain.state(2).position.y < 3.74f || chain.contacts() < 2) return 37;
     }
+    if (!check_joint_batches()) return 38;
     std::cout << "physics world tests passed (" << automaticBackend << ")\n";
     return 0;
 }

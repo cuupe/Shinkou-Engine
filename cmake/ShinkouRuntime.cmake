@@ -1,13 +1,19 @@
 add_library(shinkou_engine STATIC)
 include("${SHINKOU_ENGINE_ROOT}/src/Sources.cmake")
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # EditorLayer's debug template instantiations exceed the COFF section limit.
+    set_property(SOURCE engine/src/editor/EditorLayer.cpp APPEND PROPERTY
+        COMPILE_OPTIONS -Wa,-mbig-obj)
+endif()
 if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Keep debug symbols and assertions, but include the CPU side of frame
     # construction and command playback in the real-time profiling configuration.
-    set_property(SOURCE engine/src/jobs/JobSystem.cpp
+    set_property(SOURCE
         engine/src/render/Renderer.cpp engine/src/render/RenderCommandList.cpp
-        engine/src/render/RenderScene.cpp engine/src/render/RenderGraph.cpp
+        engine/src/render/RenderScene.cpp engine/src/render/StaticMeshPage.cpp engine/src/render/RenderGraph.cpp
         engine/src/render/RenderGraphScheduler.cpp engine/src/render/RenderFeatureGraphBuilder.cpp
         engine/src/render/StandardRenderPipeline.cpp engine/src/render/BuiltinRenderFeatures.cpp
+        engine/src/render/ScreenEffects.cpp
         engine/src/render/PbrRenderPipeline.cpp engine/src/render/LightingPipeline.cpp
         engine/src/render/backends/DirectX11Backend.cpp engine/src/render/backends/DxrLighting.cpp
         APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")

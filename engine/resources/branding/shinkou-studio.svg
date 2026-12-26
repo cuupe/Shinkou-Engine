@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="studio-sun" x1="30%" y1="0%" x2="68%" y2="100%">
+      <stop stop-color="#FFDB52"/>
+      <stop offset=".5" stop-color="#FFAB17"/>
+      <stop offset="1" stop-color="#FF8105"/>
+    </linearGradient>
+    <linearGradient id="studio-fold" x1="45%" y1="0%" x2="52%" y2="100%">
+      <stop stop-color="#2335B6"/>
+      <stop offset="1" stop-color="#10206E"/>
+    </linearGradient>
+    <linearGradient id="studio-edge" x1="65%" y1="2%" x2="47%" y2="96%">
+      <stop stop-color="#67E4FF"/>
+      <stop offset=".5" stop-color="#25A4FF"/>
+      <stop offset="1" stop-color="#1954F7"/>
+    </linearGradient>
+    <linearGradient id="studio-face" x1="25%" y1="3%" x2="63%" y2="95%">
+      <stop stop-color="#396FFF"/>
+      <stop offset=".5" stop-color="#2A4DF4"/>
+      <stop offset="1" stop-color="#232ABF"/>
+    </linearGradient>
+    <g id="studio-wing">
+      <path fill="url(#studio-fold)"
+            d="M14 220 79.183 84.637 A53 53 0 0 0 120 116.393 Q118 164 100 199 Q52 201 14 220Z"/>
+      <path fill="url(#studio-edge)"
+            d="M14 220 79.183 84.637 A53 53 0 0 0 120 116.393 Q78 134 14 220Z"/>
+      <path fill="url(#studio-face)"
+            d="M14 220 Q84 173 120 116.393 Q118 164 100 199 Q52 201 14 220Z"/>
+    </g>
+  </defs>
+  <g transform="translate(0 3)">
+    <circle cx="128" cy="64" r="40" fill="url(#studio-sun)"/>
+    <path fill="#FFF" transform="translate(128 64)"
+          d="M0-30 C3-10 7-5 25 0 C7 5 3 10 0 30 C-3 10-7 5-25 0 C-7-5-3-10 0-30Z"/>
+    <use xlink:href="#studio-wing"/>
+    <use xlink:href="#studio-wing" transform="translate(256 0) scale(-1 1)"/>
+  </g>
+</svg>

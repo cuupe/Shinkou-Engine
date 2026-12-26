@@ -64,6 +64,34 @@ std::shared_ptr<const std::vector<EditorInspectorChoice>> audio_bus_choices() {
     return choices;
 }
 
+using Choices = std::vector<EditorInspectorChoice>;
+std::shared_ptr<const Choices> object_choices(World &world) {
+    auto choices = std::make_shared<Choices>();
+    choices->push_back({"0", "None"});
+    // The hierarchy's search filter must not hide potential reference targets.
+    world.each_game_object([&](const GameObject &object) {
+        auto id = std::to_string(object.id());
+        choices->push_back({id, std::string(object.name()) + " (#" + id + ")"});
+    });
+    return choices;
+}
+
+std::shared_ptr<const Choices> enum_choices(const std::vector<EnumOption> &options,
+                                            const std::shared_ptr<const Choices> &previous) {
+    if (previous && previous->size() == options.size() &&
+        std::equal(previous->begin(), previous->end(), options.begin(),
+                   [](const auto &choice, const auto &option) {
+                       return choice.value == std::to_string(option.value) &&
+                              choice.label == option.label;
+                   }))
+        return previous;
+    auto choices = std::make_shared<Choices>();
+    choices->reserve(options.size());
+    for (const auto &option : options)
+        choices->push_back({std::to_string(option.value), option.label});
+    return choices;
+}
+
 std::string
 audio_source_status(const components::AudioSourceComponent &source,
                     const std::shared_ptr<const std::vector<EditorInspectorChoice>> &choices,
@@ -320,6 +348,16 @@ void EditorUiModel::build_default_menus() {
              item("create-ui", "GameUI.Text", EditorCommand::CreateUiObject, {}, "GameUI.Text"),
              item("create-meter", "GameUI.Meter", EditorCommand::CreateUiObject, {},
                   "GameUI.Meter"),
+             item("create-ui-button", "GameUI.Button", EditorCommand::CreateUiObject, {},
+                  "GameUI.Button"),
+             item("create-ui-slider", "GameUI.Slider", EditorCommand::CreateUiObject, {},
+                  "GameUI.Slider"),
+             item("create-ui-panel", "GameUI.Panel", EditorCommand::CreateUiObject, {},
+                  "GameUI.Panel"),
+             item("create-ui-image", "GameUI.Image", EditorCommand::CreateUiObject, {},
+                  "GameUI.Image"),
+             item("create-ui-layout", "GameUI.LayoutGroup", EditorCommand::CreateUiObject, {},
+                  "GameUI.LayoutGroup"),
 #if defined(SHINKOU_WITH_IMGUI)
              item("create-debug-ui", "GameUI.ImGui", EditorCommand::CreateUiObject, {},
                   "GameUI.ImGui"),
@@ -392,11 +430,14 @@ EditorObjectTreeNode EditorUiModel::make_tree_node(const GameObject &object,
     return node;
 }
 
-void EditorUiModel::sync(World &world) {
+void EditorUiModel::sync(
+    World &world, const std::unordered_map<ComponentId, EditorAudioTransport> &extraTransports) {
     SHINKOU_PROFILE_SCOPE("Editor.UI.ModelSync");
     const bool worldChanged = syncedWorld_ != &world || syncedWorldId_ != world.instance_id();
-    if (worldChanged || syncedHierarchyRevision_ != world.hierarchy_revision())
+    if (worldChanged || syncedHierarchyRevision_ != world.hierarchy_revision()) {
         treeDirty_ = true;
+        objectChoices_.reset();
+    }
     if (worldChanged || syncedComponentTypesRevision_ != world.component_types_revision()) {
         componentTypes_ = world.component_types();
 #if !defined(SHINKOU_WITH_IMGUI)
@@ -414,24 +455,32 @@ void EditorUiModel::sync(World &world) {
         fields[0].data = std::string(object->name());
         fields[1].type = PropertyType::Bool;
         fields[1].data = object->active_self();
+        std::unordered_map<std::string_view, std::size_t> instances;
         object->each_component([&](Component &component) {
             fields.push_back({"enabled:" + std::to_string(component.id()),
                               std::string(component.registered_type_name()) + " enabled",
                               component.enabled() ? "true" : "false", true, true});
             fields.back().type = PropertyType::Bool;
             fields.back().data = component.enabled();
+            if (world.allows_multiple(component.registered_type_name()))
+                fields.back().instanceNumber = ++instances[component.registered_type_name()];
             const auto first = fields.size() - 1;
             auto *audioSource = dynamic_cast<components::AudioSourceComponent *>(&component);
-            if (audioSource)
+            const EditorAudioTransport *transport = nullptr;
+            if (audioSource) {
+                if (audioTransportComponent_ == component.id())
+                    transport = &primaryTransport_;
+                else if (auto it = extraTransports.find(component.id()); it != extraTransports.end())
+                    transport = &it->second;
                 fields.push_back(
                     {std::to_string(component.id()) + ":audioStatus", "Resource",
                      audio_source_status(*audioSource, audioAssetChoices_, audioAssetStatus_),
                      false, false});
-            if (audioSource)
                 fields.push_back(
                     {std::to_string(component.id()) + ":audioTransport", "Playback",
-                     audioTransportComponent_ == component.id() ? audioTransportState_ : "Stopped",
+                     transport ? transport->state : "Stopped",
                      false, false});
+            }
             for (auto &p : component.properties()) {
                 if (!p.get || has_flag(p.flags, PropertyFlags::Hidden))
                     continue;
@@ -447,6 +496,18 @@ void EditorUiModel::sync(World &world) {
                 field.minimum = p.minimum;
                 field.maximum = p.maximum;
                 field.step = p.step;
+                if (p.type == PropertyType::Enum && !p.enumOptions.empty()) {
+                    const auto index = fields.size();
+                    field.choices = enum_choices(
+                        p.enumOptions, index < inspectorFields_.size() &&
+                                               inspectorFields_[index].id == field.id
+                                           ? inspectorFields_[index].choices
+                                           : nullptr);
+                } else if (p.type == PropertyType::ObjectRef) {
+                    if (!objectChoices_)
+                        objectChoices_ = object_choices(world);
+                    field.choices = objectChoices_;
+                }
                 if (component.registered_type_name() == "PrimitiveMesh" && p.name == "shape") {
                     static const auto shapes =
                         std::make_shared<const std::vector<EditorInspectorChoice>>(
@@ -462,11 +523,11 @@ void EditorUiModel::sync(World &world) {
             }
             if (audioSource) {
                 std::string cursor = "Unavailable";
-                if (audioTransportComponent_ == component.id() && audioTransportCursorSupported_) {
+                if (transport && transport->cursorSupported) {
                     std::ostringstream out;
-                    out << std::fixed << std::setprecision(2) << audioTransportCursor_;
-                    if (audioTransportDurationKnown_ && audioTransportDuration_ > 0.0)
-                        out << " / " << audioTransportDuration_;
+                    out << std::fixed << std::setprecision(2) << transport->cursor;
+                    if (transport->durationKnown && transport->duration > 0.0)
+                        out << " / " << transport->duration;
                     out << " s";
                     cursor = out.str();
                 }
@@ -482,7 +543,13 @@ void EditorUiModel::sync(World &world) {
     std::string signature;
     for (const auto &f : fields)
         signature += f.id + "\n" + f.label + "\n" + f.value + "\n" + property_text(f.data) + "\n";
-    if (signature != inspectorSignature_) {
+    const bool choicesChanged = fields.size() != inspectorFields_.size() ||
+        !std::equal(fields.begin(), fields.end(), inspectorFields_.begin(),
+                    [](const auto &a, const auto &b) {
+                        return a.choices == b.choices && a.instanceNumber == b.instanceNumber &&
+                               a.type == b.type && a.editable == b.editable;
+                    });
+    if (signature != inspectorSignature_ || choicesChanged) {
         inspectorSignature_ = std::move(signature);
         inspectorFields_ = std::move(fields);
         ++revision_;
@@ -610,10 +677,10 @@ void EditorUiModel::set_audio_asset_status(std::string status) {
 void EditorUiModel::set_audio_transport_state(ComponentId component, std::string state) {
     if (state.size() > 32)
         state.resize(32);
-    if (audioTransportComponent_ == component && audioTransportState_ == state)
+    if (audioTransportComponent_ == component && primaryTransport_.state == state)
         return;
     audioTransportComponent_ = component;
-    audioTransportState_ = std::move(state);
+    primaryTransport_.state = std::move(state);
     ++revision_;
 }
 
@@ -629,15 +696,16 @@ void EditorUiModel::set_audio_transport_cursor(ComponentId component, double sec
                          boundedDuration > 0.0 ? boundedDuration : 7.0 * 24.0 * 60.0 * 60.0)
             : 0.0;
     const auto normalizedDurationKnown = boundedDuration > 0.0;
-    if (audioTransportComponent_ == component && audioTransportCursor_ == bounded &&
-        audioTransportCursorSupported_ == supported && audioTransportDuration_ == boundedDuration &&
-        audioTransportDurationKnown_ == normalizedDurationKnown)
+    if (audioTransportComponent_ == component && primaryTransport_.cursor == bounded &&
+        primaryTransport_.cursorSupported == supported &&
+        primaryTransport_.duration == boundedDuration &&
+        primaryTransport_.durationKnown == normalizedDurationKnown)
         return;
     audioTransportComponent_ = component;
-    audioTransportCursor_ = bounded;
-    audioTransportCursorSupported_ = supported;
-    audioTransportDuration_ = boundedDuration;
-    audioTransportDurationKnown_ = normalizedDurationKnown;
+    primaryTransport_.cursor = bounded;
+    primaryTransport_.cursorSupported = supported;
+    primaryTransport_.duration = boundedDuration;
+    primaryTransport_.durationKnown = normalizedDurationKnown;
     ++revision_;
 }
 

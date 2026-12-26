@@ -2,6 +2,7 @@
 
 #include "shinkou/Math.h"
 #include "shinkou/Types.h"
+#include "shinkou/ecs/ComponentType.h"
 #include <cassert>
 #include <cmath>
 #include <functional>
@@ -21,10 +22,7 @@ class GameObject;
 class World;
 class Component;
 
-using PropertyValue =
-    std::variant<std::monostate, bool, std::int64_t, std::uint64_t, double, std::string, math::Vec2,
-                 math::Vec3, math::Quat, math::Transform>;
-
+// Scene files persist these numbers. Append new types without renumbering.
 enum class PropertyType {
     Unknown,
     Bool,
@@ -35,8 +33,54 @@ enum class PropertyType {
     Vec2,
     Vec3,
     Quaternion,
-    Transform
+    Transform,
+    Vec4,
+    Color,
+    Enum,
+    ObjectRef,
+    AssetRef,
+    Array
 };
+
+struct Color {
+    float r{1}, g{1}, b{1}, a{1};
+    bool operator==(const Color &other) const noexcept {
+        return r == other.r && g == other.g && b == other.b && a == other.a;
+    }
+};
+struct EnumValue {
+    std::int64_t value{};
+    bool operator==(EnumValue other) const noexcept { return value == other.value; }
+};
+struct EnumOption {
+    std::int64_t value{};
+    std::string label;
+};
+// Runtime ids are relative to the owning World. The scene codec translates
+// them to document-local indices. Zero always means no target.
+struct ObjectRef {
+    ObjectId id{};
+    bool operator==(ObjectRef other) const noexcept { return id == other.id; }
+};
+struct AssetRef {
+    std::string uri;
+    bool operator==(const AssetRef &other) const noexcept { return uri == other.uri; }
+};
+
+template <class... Extra>
+using PropertyVariant = std::variant<std::monostate, bool, std::int64_t, std::uint64_t, double,
+                                     std::string, math::Vec2, math::Vec3, math::Quat,
+                                     math::Transform, math::Vec4, Color, EnumValue, ObjectRef,
+                                     AssetRef, Extra...>;
+using PropertyElement = PropertyVariant<>;
+inline constexpr std::size_t MaxPropertyArraySize = 100000;
+struct PropertyArray {
+    std::vector<PropertyElement> values;
+};
+using PropertyValue = PropertyVariant<PropertyArray>;
+bool valid_property_value(const PropertyValue &) noexcept;
+PropertyValue property_from_element(const PropertyElement &);
+PropertyElement property_to_element(const PropertyValue &);
 
 enum class PropertyFlags : std::uint32_t {
     None = 0,
@@ -68,6 +112,7 @@ struct PropertyDescriptor {
     PropertyPresentation presentation{PropertyPresentation::Default};
     std::function<PropertyValue()> editorGet;
     std::function<bool(const PropertyValue &)> editorSet;
+    std::vector<EnumOption> enumOptions;
 
     bool editable() const noexcept {
         return !has_flag(flags, PropertyFlags::ReadOnly) && static_cast<bool>(set);
@@ -113,6 +158,24 @@ template <> struct property_traits<math::Quat> {
 template <> struct property_traits<math::Transform> {
     static constexpr PropertyType type = PropertyType::Transform;
 };
+template <> struct property_traits<math::Vec4> {
+    static constexpr PropertyType type = PropertyType::Vec4;
+};
+template <> struct property_traits<Color> {
+    static constexpr PropertyType type = PropertyType::Color;
+};
+template <> struct property_traits<EnumValue> {
+    static constexpr PropertyType type = PropertyType::Enum;
+};
+template <> struct property_traits<ObjectRef> {
+    static constexpr PropertyType type = PropertyType::ObjectRef;
+};
+template <> struct property_traits<AssetRef> {
+    static constexpr PropertyType type = PropertyType::AssetRef;
+};
+template <> struct property_traits<PropertyArray> {
+    static constexpr PropertyType type = PropertyType::Array;
+};
 
 template <class T> PropertyValue make_property_value(const T &value) {
     if constexpr (std::is_same_v<T, bool>)
@@ -128,25 +191,31 @@ template <class T> PropertyValue make_property_value(const T &value) {
 }
 
 template <class T> bool assign_property_value(T &target, const PropertyValue &value) {
-    if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, std::string> ||
-                  std::is_same_v<T, math::Vec2> || std::is_same_v<T, math::Vec3> ||
-                  std::is_same_v<T, math::Quat> || std::is_same_v<T, math::Transform>) {
+    if (!valid_property_value(value))
+        return false;
+    if constexpr (std::is_same_v<T, bool> || !std::is_arithmetic_v<T>) {
         if (const auto *exact = std::get_if<T>(&value)) {
             target = *exact;
             return true;
         }
     } else if constexpr (std::is_floating_point_v<T>) {
         if (const auto *number = std::get_if<double>(&value)) {
+            if (std::abs(*number) > std::numeric_limits<T>::max())
+                return false;
             target = static_cast<T>(*number);
             return true;
         }
     } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
         if (const auto *number = std::get_if<std::int64_t>(&value)) {
+            if (*number < std::numeric_limits<T>::lowest() || *number > std::numeric_limits<T>::max())
+                return false;
             target = static_cast<T>(*number);
             return true;
         }
     } else if constexpr (std::is_integral_v<T> && std::is_unsigned_v<T>) {
         if (const auto *number = std::get_if<std::uint64_t>(&value)) {
+            if (*number > std::numeric_limits<T>::max())
+                return false;
             target = static_cast<T>(*number);
             return true;
         }
@@ -158,6 +227,72 @@ class PropertyBuilder {
     std::vector<PropertyDescriptor> properties_;
 
   public:
+    // Also accepts legacy string values from pre-AssetRef documents.
+    void add_asset(std::string name, std::string *uri,
+                   PropertyFlags flags = PropertyFlags::Serialized);
+
+    template <class T>
+    void add_enum(std::string name, T *value, std::vector<EnumOption> options,
+                  PropertyFlags flags = PropertyFlags::Serialized) {
+        static_assert(std::is_enum_v<T>, "use an enum type for a choice property");
+        if (!value || options.empty())
+            return;
+        add_custom(std::move(name), PropertyType::Enum,
+                   [value] { return PropertyValue{EnumValue{static_cast<std::int64_t>(*value)}}; },
+                   [value, options](const PropertyValue &v) {
+                       std::int64_t n{};
+                       if (const auto *item = std::get_if<EnumValue>(&v))
+                           n = item->value;
+                       else if (const auto *old = std::get_if<std::uint64_t>(&v);
+                                old && *old <= INT64_MAX)
+                           n = static_cast<std::int64_t>(*old);
+                       else
+                           return false;
+                       for (const auto &option : options) {
+                           if (option.value == n) {
+                               const auto result = static_cast<T>(n);
+                               if (static_cast<std::int64_t>(result) != n)
+                                   return false;
+                               *value = result;
+                               return true;
+                           }
+                       }
+                       return false;
+                   }, flags);
+        properties_.back().enumOptions = std::move(options);
+    }
+
+    // Homogeneous vectors convert all elements before committing the edit.
+    template <class T>
+    void add_list(std::string name, std::vector<T> *items,
+                  PropertyFlags flags = PropertyFlags::Serialized) {
+        static_assert(property_traits<T>::type != PropertyType::Unknown &&
+                      property_traits<T>::type != PropertyType::Array);
+        if (!items)
+            return;
+        add_custom(std::move(name), PropertyType::Array, [items] {
+            PropertyArray data;
+            data.values.reserve(items->size());
+            for (const T &item : *items)
+                data.values.push_back(property_to_element(make_property_value(item)));
+            return PropertyValue{std::move(data)};
+        }, [items](const PropertyValue &v) {
+            const auto *array = std::get_if<PropertyArray>(&v);
+            if (!array || array->values.size() > MaxPropertyArraySize)
+                return false;
+            std::vector<T> result;
+            result.reserve(array->values.size());
+            for (const auto &element : array->values) {
+                T item{};
+                if (!assign_property_value(item, property_from_element(element)))
+                    return false;
+                result.push_back(std::move(item));
+            }
+            *items = std::move(result);
+            return true;
+        }, flags);
+    }
+
     template <class T>
     void add(std::string name, T *value, PropertyFlags flags = PropertyFlags::Serialized,
              double minimum = 0.0, double maximum = 0.0, double step = 0.0,
@@ -256,7 +391,9 @@ struct ComponentHandle {
 
 class Component {
     GameObject *owner_{nullptr};
+    Component *nextOfType_{nullptr};
     ComponentId id_{0};
+    std::size_t typeIndex_{0};
     std::string registeredName_;
     bool enabled_{true};
     LifecycleState state_{LifecycleState::Constructing};
@@ -268,6 +405,9 @@ class Component {
     void notify_active_state(bool active) noexcept;
 
   public:
+    // Opt in per concrete type. Existing engine and project components remain
+    // unique unless their consumers explicitly support multiple instances.
+    static constexpr bool allowMultiple = false;
     virtual ~Component() = default;
 
     GameObject &game_object() noexcept;
@@ -282,6 +422,7 @@ class Component {
     bool enabled() const noexcept {
         return enabled_;
     }
+    bool is_active_and_enabled() const noexcept;
     void set_enabled(bool enabled) noexcept;
     ComponentId id() const noexcept {
         return id_;
@@ -335,9 +476,13 @@ class TransformComponent final : public Component {
     math::Transform evaluatedLocal_{};
     mutable math::Quat editorRotation_{};
     mutable math::Vec3 editorEuler_{};
-    bool dirty_{true};
+    // The identity pose and its matrices already agree on construction.
+    bool dirty_{false};
 
     friend class ::shinkou::GameObject;
+    friend class ::shinkou::World;
+    bool import_local(const math::Transform &pose) noexcept;
+    void evaluate_world(const math::Mat4 &parentWorld, const math::Transform &pose) noexcept;
 
   public:
     math::Transform local{};
@@ -426,6 +571,9 @@ class TagComponent final : public Component {
     const std::vector<std::string> &tags() const noexcept {
         return tags_;
     }
+
+  protected:
+    void define_properties(PropertyBuilder &) override;
 };
 
 class LifetimeComponent final : public Component {
@@ -449,6 +597,7 @@ class LifetimeComponent final : public Component {
 // state and releases it when the object, clip or audio device disappears.
 class AudioSourceComponent final : public Component {
   public:
+    static constexpr bool allowMultiple = true;
     std::string clipPath{};
     std::uint64_t assetId{0};
     std::uint32_t bus{2}; // AudioBus::Sfx without coupling GameObject.h to the audio backend.
@@ -510,7 +659,10 @@ class GameObject {
     // Authoring Components are always owned here.  Runtime POD data for this
     // object lives in the ECS chunk store and is reached through ecsEntity_,
     // never through a cached Component pointer.
-    std::unordered_map<std::type_index, Component *> componentLookup_;
+    struct ComponentGroup {
+        Component *first{}, *last{};
+    };
+    std::unordered_map<std::type_index, ComponentGroup> componentLookup_;
     std::vector<std::unique_ptr<GameObject>> children_;
     Entity ecsEntity_{};
     components::TransformComponent *transform_{nullptr};
@@ -519,6 +671,7 @@ class GameObject {
     bool transformQueued_{false};
     std::size_t objectOrderIndex_{0};
     std::size_t storageOrderIndex_{0};
+    FrameIndex lastComponentFrame_{std::numeric_limits<FrameIndex>::max()};
 
     friend class World;
     friend class Component;
@@ -535,8 +688,7 @@ class GameObject {
     void request_destroy_recursive() noexcept;
     void update_world_transform() noexcept;
     void update_hierarchy_depth(std::uint32_t depth) noexcept;
-    void attach_component(Component &component, std::string_view registeredTypeName);
-    void remove_component(Component &component) noexcept;
+    bool attach_component(Component &component, std::string_view registeredTypeName);
     void initialize() noexcept;
 
     template <class T, class... Args>
@@ -644,25 +796,44 @@ class GameObject {
     template <class T> T *get_component() noexcept {
         static_assert(std::is_base_of_v<Component, T>, "T must derive from shinkou::Component");
         const auto it = componentLookup_.find(std::type_index(typeid(T)));
-        return it == componentLookup_.end() ? nullptr : static_cast<T *>(it->second);
+        return it == componentLookup_.end() ? nullptr : static_cast<T *>(it->second.first);
     }
 
     template <class T> const T *get_component() const noexcept {
         static_assert(std::is_base_of_v<Component, T>, "T must derive from shinkou::Component");
         const auto it = componentLookup_.find(std::type_index(typeid(T)));
-        return it == componentLookup_.end() ? nullptr : static_cast<const T *>(it->second);
+        return it == componentLookup_.end() ? nullptr : static_cast<const T *>(it->second.first);
     }
 
     template <class T> bool has_component() const noexcept {
         return get_component<T>() != nullptr;
     }
 
+    // Attachment order, including disabled instances. No allocation during
+    // traversal. Use handles for structural edits after the traversal.
+    template <class T, class Fn> void each_component(Fn &&fn) {
+        for (auto *c = get_component<T>(); c; c = static_cast<T *>(c->nextOfType_))
+            fn(*c);
+    }
+    template <class T, class Fn> void each_component(Fn &&fn) const {
+        for (const auto *c = get_component<T>(); c; c = static_cast<const T *>(c->nextOfType_))
+            fn(*c);
+    }
+    template <class T> std::vector<T *> get_components() {
+        std::vector<T *> result;
+        each_component<T>([&](T &c) { result.push_back(&c); });
+        return result;
+    }
+    template <class T> std::vector<const T *> get_components() const {
+        std::vector<const T *> result;
+        each_component<T>([&](const T &c) { result.push_back(&c); });
+        return result;
+    }
+    bool remove_component(ComponentId id) noexcept;
+    bool remove_component(Component &component) noexcept;
     template <class T> bool remove_component() noexcept {
-        const auto it = componentLookup_.find(std::type_index(typeid(T)));
-        if (it == componentLookup_.end())
-            return false;
-        remove_component(*it->second);
-        return true;
+        auto *first = get_component<T>();
+        return first && remove_component(*first);
     }
 
     bool has_ecs_entity() const noexcept {
@@ -674,13 +845,18 @@ class GameObject {
     Entity enable_ecs();
     void disable_ecs() noexcept;
 
-    template <class T, class... Args> T &add_ecs_component(Args &&...args);
+    template <class T, class... Args> ecs::ComponentAccess<T> &add_ecs_component(Args &&...args);
 
-    template <class T> T *get_ecs_component() noexcept;
+    template <class T> ecs::ComponentAccess<T> *get_ecs_component() noexcept;
 
     template <class T> const T *get_ecs_component() const noexcept;
 
     template <class T> void remove_ecs_component() noexcept;
 };
+
+inline bool Component::is_active_and_enabled() const noexcept {
+    return enabled_ && owner_ && owner_->active_in_hierarchy() && !owner_->destroy_requested() &&
+           state_ == LifecycleState::Alive;
+}
 
 } // namespace shinkou

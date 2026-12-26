@@ -1,10 +1,11 @@
 #pragma once
-#include "../../../dlss/DlssApi.h"
+#include "../../../dlss/DlssApiV2.h"
 #include "shinkou/render/RenderBackend.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <utility>
+#include <type_traits>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -21,6 +22,8 @@ namespace shinkou::render {
 class DlssRuntime {
     void *module_{}, *context_{};
     const ngx::Interface *api_{};
+    const ngx::InterfaceV2 *advanced_{};
+    unsigned pending_{};
     inline static std::atomic<unsigned> retiring_{0};
 
   public:
@@ -55,6 +58,12 @@ class DlssRuntime {
             auto function = GetProcAddress(library, "shinkou_dlss_v1");
             static_assert(sizeof(entry) == sizeof(function));
             std::memcpy(&entry, &function, sizeof(entry));
+            auto optional=GetProcAddress(library,"shinkou_dlss_v2");
+            ngx::GetInterfaceV2 v2{};
+            std::memcpy(&v2,&optional,sizeof(v2));
+            const auto *table=v2 ? v2() : nullptr;
+            if (table && table->version==2 && table->size>=sizeof(ngx::InterfaceV2))
+                advanced_=table;
         }
 #elif defined(__linux__) && defined(__x86_64__)
         std::error_code error;
@@ -91,6 +100,37 @@ class DlssRuntime {
         if (load())
             context_ = api_->create(api, device, instance, gpu, &available);
         return context_ && available;
+    }
+    unsigned features() const noexcept {
+        return context_ && advanced_ && advanced_->base==api_ ? advanced_->capabilities(context_) : 0u;
+    }
+    bool reconstruction_size(unsigned quality,unsigned w,unsigned h,unsigned &iw,unsigned &ih) {
+        return (features() & unsigned(ngx::Feature::Reconstruction)) &&
+               advanced_->reconstructionResolution(context_,quality,w,h,&iw,&ih);
+    }
+    template<class Frame> ngx::Result record(const Frame &frame) {
+        constexpr bool generate=std::is_same_v<Frame,ngx::GenerationFrame>;
+        constexpr auto feature=generate ? ngx::Feature::Generation : ngx::Feature::Reconstruction;
+        if (!(features() & unsigned(feature))) return ngx::Result::Unsupported;
+        if (pending_ & unsigned(feature)) return ngx::Result::Busy;
+        ngx::Result result;
+        if constexpr (generate) result=advanced_->generate(context_,&frame);
+        else result=advanced_->reconstruct(context_,&frame);
+        if (result==ngx::Result::Recorded) pending_|=unsigned(feature);
+        return result;
+    }
+    bool release_effect(ngx::Feature feature) noexcept {
+        if (!(features() & unsigned(feature))) return true;
+        return !(pending_ & unsigned(feature)) && advanced_->release(context_,feature);
+    }
+    bool complete_effects(void *fence,std::uint64_t value) noexcept {
+        if (!pending_) return true;
+        for (auto feature : {ngx::Feature::Generation,ngx::Feature::Reconstruction})
+            if (pending_ & unsigned(feature)) {
+                if (!advanced_->complete(context_,feature,fence,value)) return false;
+                pending_&=~unsigned(feature);
+            }
+        return true;
     }
     template <class ReleaseDevice> void shutdown(ReleaseDevice releaseDevice) noexcept {
         if (!context_) {

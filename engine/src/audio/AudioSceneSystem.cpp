@@ -3,6 +3,7 @@
 #include "shinkou/GameObject.h"
 #include "shinkou/World.h"
 #include "shinkou/assets/AssetSystem.h"
+#include "shinkou/components/AudioListenerComponent.h"
 #include "shinkou/render/RenderScene.h"
 
 #include <algorithm>
@@ -41,6 +42,17 @@ float normalized_rolloff(float value) noexcept {
 math::Vec3 finite_vec3(math::Vec3 value) noexcept {
     return {math::IsFinite(value.x) ? value.x : 0.0f, math::IsFinite(value.y) ? value.y : 0.0f,
             math::IsFinite(value.z) ? value.z : 0.0f};
+}
+
+// Compose rotation separately so non-uniform or negative scales in a camera
+// rig cannot shear or mirror the listener's axes.
+math::Quat world_rotation(const GameObject &object) noexcept {
+    math::Quat rotation{};
+    for (auto *node = &object; node; node = node->parent()) {
+        if (const auto *transform = node->get_component<components::TransformComponent>())
+            rotation = math::Normalize(transform->local.rotation) * rotation;
+    }
+    return math::Normalize(rotation);
 }
 
 bool valid_project_path(std::string_view value, std::filesystem::path &normalized) {
@@ -153,6 +165,34 @@ void AudioSceneSystem::stop_source(AudioSystem &audio, SourceBinding &binding) {
 
 void AudioSceneSystem::sync_listener(World &world, AudioSystem &audio) {
     AudioListener listener{};
+    const components::AudioListenerComponent *selected = nullptr;
+    world.each_component<components::AudioListenerComponent>(
+        [&](const components::AudioListenerComponent &candidate) {
+            if (!candidate.is_active_and_enabled() ||
+                !candidate.game_object().get_component<components::TransformComponent>())
+                return;
+            if (!selected || candidate.priority > selected->priority ||
+                (candidate.priority == selected->priority && candidate.id() < selected->id()))
+                selected = &candidate;
+        });
+    if (selected) {
+        const auto &object = selected->game_object();
+        const auto *transform = object.get_component<components::TransformComponent>();
+        const auto *target = world.find_object(selected->orientationTarget.id);
+        if (!target || !target->active_in_hierarchy() || target->destroy_requested() ||
+            !target->get_component<components::TransformComponent>())
+            target = &object;
+        const auto rotation = world_rotation(*target);
+        listener.position = finite_vec3(math::TransformPoint(transform->world_matrix(), {}));
+        listener.forward = math::Rotate(rotation, {0.0f, 0.0f, 1.0f});
+        listener.up = math::Rotate(rotation, {0.0f, 1.0f, 0.0f});
+        diagnostics_.listenerObject = object.id();
+        diagnostics_.listenerBound = true;
+        audio.set_listener(listener);
+        return;
+    }
+
+    // Preserve the camera fallback for worlds with no active listener.
     bool bound = false;
     world.ecs().each<render::CameraComponent, render::TransformComponent>(
         [&](Entity entity, const render::CameraComponent &camera,
@@ -178,6 +218,8 @@ void AudioSceneSystem::sync_listener(World &world, AudioSystem &audio) {
 bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceComponent &source,
                                     SourceBinding &binding, AudioSystem &audio,
                                     const assets::AssetSystem *assetSystem) {
+    binding.configuredPath = source.clipPath;
+    binding.streaming = source.streaming;
     binding.assetId = source.assetId;
     binding.manifestRevision = assetSystem ? assetSystem->manifest_revision() : 0;
     std::filesystem::path normalized;
@@ -187,15 +229,14 @@ bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceC
         binding.started = true;
         return false;
     }
-    binding.path = normalized.generic_u8string();
+    const auto path = normalized.generic_u8string();
     binding.bus = std::min(source.bus, kLastBus);
-    binding.streaming = source.streaming;
     binding.loop = source.loop;
     binding.spatialized = source.spatialized;
     binding.volume = source.volume;
     binding.pitch = source.pitch;
     binding.pending = false;
-    const auto identity = validate_asset_identity(source, binding.path, assetSystem);
+    const auto identity = validate_asset_identity(source, path, assetSystem);
     if (identity.state != AssetIdentityState::Valid) {
         diagnostics_.lastError = identity.error;
         if (identity.state == AssetIdentityState::Pending) {
@@ -206,7 +247,7 @@ bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceC
         binding.started = true;
         return false;
     }
-    binding.asset = acquire_clip(audio, binding.path, source.streaming);
+    binding.asset = acquire_clip(audio, path, source.streaming);
     if (binding.asset == 0) {
         diagnostics_.lastError = audio.last_error().empty() ? "AudioSource clip could not be loaded"
                                                             : audio.last_error();
@@ -232,39 +273,72 @@ bool AudioSceneSystem::start_source(GameObject &object, components::AudioSourceC
     return true;
 }
 
+AudioSourceId AudioSceneSystem::primary_source(ObjectId object) const noexcept {
+    const auto found = primarySources_.find(object);
+    return found == primarySources_.end() ? AudioSourceId{} : found->second;
+}
+
+void AudioSceneSystem::refresh_sources(World &world, AudioSystem &audio) {
+    if (worldId_ != world.instance_id()) {
+        // Component ids are local to a World. A reused scene bridge must not
+        // carry voices or play-on-start state into a new World.
+        shutdown(audio);
+        worldId_ = world.instance_id();
+    }
+    if (compositionRevision_ == world.composition_revision())
+        return;
+    compositionRevision_ = world.composition_revision();
+
+    // Retire deleted voices before allocating replacements at the voice cap.
+    for (auto it = sources_.begin(); it != sources_.end();) {
+        if (world.find_component(it->first)) {
+            ++it;
+            continue;
+        }
+        stop_source(audio, it->second);
+        it = sources_.erase(it);
+    }
+    for (auto it = primarySources_.begin(); it != primarySources_.end();) {
+        if (world.find_component(it->second.component))
+            ++it;
+        else
+            it = primarySources_.erase(it);
+    }
+    // The World type index uses swap removal. Read attachment order from
+    // the owner to keep object-based controls stable across unrelated edits.
+    world.each_component<components::AudioSourceComponent>(
+        [&](const components::AudioSourceComponent &source) {
+            const auto &object = source.game_object();
+            if (object.get_component<components::AudioSourceComponent>() == &source)
+                primarySources_.insert_or_assign(object.id(), AudioSourceId{source.id()});
+        });
+}
+
 void AudioSceneSystem::sync(World &world, AudioSystem &audio,
                             const assets::AssetSystem *assetSystem) {
     diagnostics_ = {};
-    ++revision_;
     if (!audio.initialized()) {
-        diagnostics_.lastError = "AudioSystem is not connected";
         shutdown(audio);
         diagnostics_.lastError = "AudioSystem is not connected";
         return;
     }
 
+    refresh_sources(world, audio);
     sync_listener(world, audio);
 
-    world.each_object([&](GameObject &object) {
-        auto *source = object.get_component<components::AudioSourceComponent>();
-        if (!source)
-            return;
+    using Source = components::AudioSourceComponent;
+    world.each_component<Source>([&](Source &source) {
+        auto &object = source.game_object();
         ++diagnostics_.activeSources;
-        auto &binding = sources_[object.id()];
-        binding.lastSeenRevision = revision_;
-
-        const auto desiredPath = [&] {
-            std::filesystem::path normalized;
-            return valid_project_path(source->clipPath, normalized) ? normalized.generic_u8string()
-                                                                    : std::string{};
-        }();
+        auto &binding = sources_[source.id()];
+        // Normalizing a path allocates. Do that only when starting a voice.
         const bool pathChanged =
-            binding.path != desiredPath || binding.streaming != source->streaming;
-        const bool identityChanged = binding.assetId != source->assetId;
+            binding.configuredPath != source.clipPath || binding.streaming != source.streaming;
+        const bool identityChanged = binding.assetId != source.assetId;
         const auto manifestRevision = assetSystem ? assetSystem->manifest_revision() : 0;
-        const bool manifestChanged = source->assetId != 0 && !binding.pending &&
+        const bool manifestChanged = source.assetId != 0 && !binding.pending &&
                                      binding.manifestRevision != manifestRevision;
-        const bool routeChanged = binding.bus != std::min(source->bus, kLastBus);
+        const bool routeChanged = binding.bus != std::min(source.bus, kLastBus);
         if (pathChanged || identityChanged || manifestChanged ||
             (routeChanged && binding.voice != 0)) {
             if (manifestChanged) {
@@ -273,14 +347,14 @@ void AudioSceneSystem::sync(World &world, AudioSystem &audio,
                     "AudioSource binding invalidated by AssetSystem manifest revision";
             }
             stop_source(audio, binding);
-            binding.path = desiredPath;
-            binding.streaming = source->streaming;
-            binding.assetId = source->assetId;
+            binding.configuredPath = source.clipPath;
+            binding.streaming = source.streaming;
+            binding.assetId = source.assetId;
             binding.manifestRevision = manifestRevision;
             binding.started = false;
             binding.pending = false;
         }
-        if (!object.active_in_hierarchy() || !source->enabled() || source->clipPath.empty()) {
+        if (!source.is_active_and_enabled() || source.clipPath.empty()) {
             if (binding.voice != 0 || binding.asset != 0)
                 stop_source(audio, binding);
             binding.started = false;
@@ -298,13 +372,13 @@ void AudioSceneSystem::sync(World &world, AudioSystem &audio,
                 binding.started = true;
             }
         }
-        if (source->playOnStart && !binding.started) {
-            start_source(object, *source, binding, audio, assetSystem);
+        if (source.playOnStart && !binding.started) {
+            start_source(object, source, binding, audio, assetSystem);
             if (binding.pending)
                 ++diagnostics_.pendingSources;
         }
         if (binding.voice != 0) {
-            const auto params = play_params(*source, object);
+            const auto params = play_params(source, object);
             if (binding.volume != params.volume)
                 audio.set_volume(binding.voice, params.volume);
             if (binding.pitch != params.pitch)
@@ -322,36 +396,36 @@ void AudioSceneSystem::sync(World &world, AudioSystem &audio,
             ++diagnostics_.playingSources;
     });
 
-    for (auto it = sources_.begin(); it != sources_.end();) {
-        if (it->second.lastSeenRevision == revision_) {
-            ++it;
-            continue;
-        }
-        stop_source(audio, it->second);
-        it = sources_.erase(it);
-    }
     diagnostics_.loadedClips = clips_.size();
 }
 
 bool AudioSceneSystem::play(World &world, ObjectId objectId, AudioSystem &audio,
                             const assets::AssetSystem *assetSystem) {
-    auto *object = world.find_object(objectId);
-    if (!object)
+    if (!audio.initialized())
         return false;
-    auto *source = object->get_component<components::AudioSourceComponent>();
-    if (!source || !audio.initialized() || !object->active_in_hierarchy() || !source->enabled())
-        return false;
-    auto &binding = sources_[objectId];
-    if (binding.voice != 0 || binding.asset != 0)
-        stop_source(audio, binding);
-    binding.path.clear();
-    binding.started = false;
-    binding.pending = false;
-    return start_source(*object, *source, binding, audio, assetSystem);
+    refresh_sources(world, audio);
+    return play(world, primary_source(objectId), audio, assetSystem);
 }
 
-bool AudioSceneSystem::pause(ObjectId objectId, AudioSystem &audio) {
-    const auto found = sources_.find(objectId);
+bool AudioSceneSystem::play(World &world, AudioSourceId sourceId, AudioSystem &audio,
+                            const assets::AssetSystem *assetSystem) {
+    if (!audio.initialized())
+        return false;
+    refresh_sources(world, audio);
+    auto *source = dynamic_cast<components::AudioSourceComponent *>(
+        world.find_component(sourceId.component));
+    if (!source || !source->is_active_and_enabled())
+        return false;
+    auto &binding = sources_[sourceId.component];
+    if (binding.voice != 0 || binding.asset != 0)
+        stop_source(audio, binding);
+    binding.started = false;
+    binding.pending = false;
+    return start_source(source->game_object(), *source, binding, audio, assetSystem);
+}
+
+bool AudioSceneSystem::pause(AudioSourceId sourceId, AudioSystem &audio) {
+    const auto found = sources_.find(sourceId.component);
     if (found == sources_.end() || found->second.voice == 0 ||
         audio.state(found->second.voice) != AudioVoiceState::Playing)
         return false;
@@ -359,8 +433,8 @@ bool AudioSceneSystem::pause(ObjectId objectId, AudioSystem &audio) {
     return audio.state(found->second.voice) == AudioVoiceState::Paused;
 }
 
-bool AudioSceneSystem::resume(ObjectId objectId, AudioSystem &audio) {
-    const auto found = sources_.find(objectId);
+bool AudioSceneSystem::resume(AudioSourceId sourceId, AudioSystem &audio) {
+    const auto found = sources_.find(sourceId.component);
     if (found == sources_.end() || found->second.voice == 0 ||
         audio.state(found->second.voice) != AudioVoiceState::Paused)
         return false;
@@ -368,18 +442,18 @@ bool AudioSceneSystem::resume(ObjectId objectId, AudioSystem &audio) {
     return audio.state(found->second.voice) == AudioVoiceState::Playing;
 }
 
-void AudioSceneSystem::stop(ObjectId objectId, AudioSystem &audio) {
-    const auto found = sources_.find(objectId);
+void AudioSceneSystem::stop(AudioSourceId sourceId, AudioSystem &audio) {
+    const auto found = sources_.find(sourceId.component);
     if (found == sources_.end())
         return;
     stop_source(audio, found->second);
     found->second.started = true;
 }
 
-std::string AudioSceneSystem::transport_state(ObjectId objectId, const AudioSystem &audio) const {
+std::string AudioSceneSystem::transport_state(AudioSourceId sourceId, const AudioSystem &audio) const {
     if (!audio.initialized())
         return "Unavailable";
-    const auto found = sources_.find(objectId);
+    const auto found = sources_.find(sourceId.component);
     if (found == sources_.end())
         return "Stopped";
     const auto &binding = found->second;
@@ -402,8 +476,8 @@ std::string AudioSceneSystem::transport_state(ObjectId objectId, const AudioSyst
     return "Unavailable";
 }
 
-bool AudioSceneSystem::supports_cursor(ObjectId objectId, const AudioSystem &audio) const {
-    const auto found = sources_.find(objectId);
+bool AudioSceneSystem::supports_cursor(AudioSourceId sourceId, const AudioSystem &audio) const {
+    const auto found = sources_.find(sourceId.component);
     if (!audio.initialized() || !audio.supports_cursor() || found == sources_.end() ||
         found->second.voice == 0 || !found->second.info.seekable)
         return false;
@@ -411,31 +485,31 @@ bool AudioSceneSystem::supports_cursor(ObjectId objectId, const AudioSystem &aud
     return state == AudioVoiceState::Playing || state == AudioVoiceState::Paused;
 }
 
-double AudioSceneSystem::cursor_seconds(ObjectId objectId, const AudioSystem &audio) const {
-    if (!supports_cursor(objectId, audio))
+double AudioSceneSystem::cursor_seconds(AudioSourceId sourceId, const AudioSystem &audio) const {
+    if (!supports_cursor(sourceId, audio))
         return 0.0;
-    const auto &binding = sources_.at(objectId);
+    const auto &binding = sources_.at(sourceId.component);
     const auto limit =
         binding.info.durationKnown ? binding.info.durationSeconds : kMaxTransportSeconds;
     return std::clamp(audio.cursor_seconds(binding.voice), 0.0, limit);
 }
 
-bool AudioSceneSystem::has_duration(ObjectId objectId) const {
-    const auto found = sources_.find(objectId);
+bool AudioSceneSystem::has_duration(AudioSourceId sourceId) const {
+    const auto found = sources_.find(sourceId.component);
     return found != sources_.end() && found->second.info.durationKnown;
 }
 
-double AudioSceneSystem::duration_seconds(ObjectId objectId) const {
-    const auto found = sources_.find(objectId);
+double AudioSceneSystem::duration_seconds(AudioSourceId sourceId) const {
+    const auto found = sources_.find(sourceId.component);
     return found == sources_.end() || !found->second.info.durationKnown
                ? 0.0
                : found->second.info.durationSeconds;
 }
 
-bool AudioSceneSystem::seek(ObjectId objectId, double seconds, AudioSystem &audio) {
-    if (!std::isfinite(seconds) || seconds < 0.0 || !supports_cursor(objectId, audio))
+bool AudioSceneSystem::seek(AudioSourceId sourceId, double seconds, AudioSystem &audio) {
+    if (!std::isfinite(seconds) || seconds < 0.0 || !supports_cursor(sourceId, audio))
         return false;
-    const auto found = sources_.find(objectId);
+    const auto found = sources_.find(sourceId.component);
     if (found == sources_.end() || found->second.voice == 0)
         return false;
     const auto limit = found->second.info.durationKnown ? found->second.info.durationSeconds
@@ -450,6 +524,9 @@ void AudioSceneSystem::shutdown(AudioSystem &audio) {
         stop_source(audio, binding);
     }
     sources_.clear();
+    primarySources_.clear();
+    worldId_ = 0;
+    compositionRevision_ = 0;
     for (const auto &entry : clips_)
         audio.unload(entry.first);
     clips_.clear();

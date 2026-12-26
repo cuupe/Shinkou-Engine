@@ -1,7 +1,5 @@
 #pragma once
-#include "shinkou/World.h"
-#include "shinkou/ui/Render.h"
-#include <algorithm>
+#include "shinkou/components/GameUiComponents.h"
 
 namespace shinkou::components {
 // These document components contain no backend handles or callbacks. The game
@@ -49,31 +47,11 @@ inline void register_game_ui(World &world) {
     world.register_component_type<GameUiMeter>("GameUI.Meter");
     world.register_component_type<ImGuiDebugComponent>("GameUI.ImGui");
 }
-struct GameUiState {
-    bool debug{}, collapsed{true};
-};
+// Compatibility entry point for draw-only loops. Interactive hosts should
+// retain their own GameUiRuntime so each viewport has independent capture.
 inline GameUiState render_game_ui(const World &world, const std::vector<ObjectId> &owners,
                                   ui::UiRenderList &list, ui::Rect box) {
-    GameUiState state;
-    for (auto id : owners) {
-        const auto *o = world.find_object(id);
-        if (!o || !o->active_in_hierarchy())
-            continue;
-        if (auto *t = o->get_component<GameUiText>(); t && t->enabled()) {
-            ui::Rect bounds{box.x + t->x, box.y + t->y, std::max(0.f, box.width - t->x),
-                            t->size * 1.6f};
-            list.text(bounds, t->text, {1, 1, 1, 1}, t->size);
-        }
-        if (auto *m = o->get_component<GameUiMeter>(); m && m->enabled()) {
-            ui::Rect bounds{box.x + m->x, box.y + m->y, m->width, m->height};
-            list.rect(bounds, {.04f, .06f, .1f, .9f}, 2);
-            bounds.width *= m->value;
-            if (bounds.width > 0)
-                list.rect(bounds, {.17f, .8f, .79f, 1}, 2);
-        }
-        if (auto *g = o->get_component<ImGuiDebugComponent>(); g && g->enabled() && !state.debug)
-            state = {true, g->startCollapsed};
-    }
-    return state;
+    static thread_local GameUiRuntime runtime;
+    return runtime.render(world, owners, list, box);
 }
 } // namespace shinkou::components

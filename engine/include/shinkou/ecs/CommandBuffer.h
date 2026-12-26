@@ -47,6 +47,17 @@ class CommandBuffer {
         add_component<T>(entity, value);
     }
 
+    template <class T> void set_enabled(Entity entity, bool enabled) {
+        static_assert(is_enableable_v<T>);
+        commands_.push_back(Command{
+            Kind::Add, entity, nullptr,
+            enabled ? +[](EntityStore &store, Entity target, const void *) {
+                store.set_enabled<T>(target, true);
+            } : +[](EntityStore &store, Entity target, const void *) {
+                store.set_enabled<T>(target, false);
+            }, nullptr});
+    }
+
     template <class T> void remove_component(Entity entity) {
         commands_.push_back(Command{
             Kind::Remove, entity, nullptr,

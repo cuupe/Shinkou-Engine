@@ -1,7 +1,6 @@
 #include "shinkou/mmd/Motion.h"
 #include "SkinnedCloth.h"
 #include "shinkou/animation/RigTake.h"
-#include "shinkou/animation/Skinning.h"
 #include "shinkou/jobs/JobSystem.h"
 #include "shinkou/mmd/Pmx.h"
 #include "shinkou/physics/SpringRig.h"
@@ -305,6 +304,10 @@ struct Dynamics {
         const auto start = std::chrono::steady_clock::now();
         stats.steps = stats.contacts = stats.movedBones = 0;
         stats.maxAngle = 0;
+        stats.clothCcd = {};
+        stats.clothLayers = {};
+        stats.clothSelfCandidates = stats.clothSelfContacts = 0;
+        stats.clothSelfDepth = 0;
         constexpr double dt = 1./60;
         // Absolute times arrive as floats. At minute-long offsets adjacent
         // 60 Hz samples can differ by several microseconds. Keep the signed
@@ -413,7 +416,16 @@ struct MotionPlayer::Impl {
     std::vector<std::vector<IkKey>> switches;
     std::vector<int> boneOrder, morphOrder, ikOrder;
     std::vector<Transform> animated, local, world, skin;
-    std::vector<animation::SkinMatrix> palette;
+    // CPU-only affine columns. Each multiply accumulates all three output
+    // coordinates together, independently of the renderer's row upload format.
+    using Columns = std::array<math::Vec4, 4>;
+    // One joint's four columns fit in one cache line even for random
+    // influences. Keep the public math and GPU vertex layouts unchanged.
+    struct alignas(64) Joint {
+        Columns columns;
+    };
+    static_assert(sizeof(Joint) == sizeof(Columns));
+    std::vector<Joint> palette;
     std::vector<Vec3> offsets;
     std::vector<float> weights;
 
@@ -438,7 +450,14 @@ struct MotionPlayer::Impl {
     std::shared_ptr<const animation::Skeleton> make_rig();
     void skin_transforms();
     void bind_skirt();
-    void clear_thighs(std::vector<render::PbrMeshVertex> &output) const;
+    struct ThighFrame {
+        Quat rotation{}, inverse{};
+        Vec3 origin{};
+        float bends[2]{};
+    };
+    ThighFrame thigh_frame() const;
+    void clear_thighs(const ThighFrame &frame, std::vector<render::PbrMeshVertex> &output,
+                      std::size_t first, std::size_t end) const;
     bool read(Input &in);
     void forward();
     void solve(int goal);
@@ -725,25 +744,39 @@ void MotionPlayer::Impl::solve_cloth(double seconds,std::vector<render::PbrMeshV
         std::chrono::steady_clock::now()-start).count();
 }
 
-void MotionPlayer::Impl::clear_thighs(std::vector<render::PbrMeshVertex> &output) const {
+MotionPlayer::Impl::ThighFrame MotionPlayer::Impl::thigh_frame() const {
+    ThighFrame frame;
     if (panel.empty())
-        return;
+        return frame;
     // Work in pelvis space so leaning and turning preserve the cloth's front side.
-    const auto rotation = world[pelvis].rotation;
-    const auto inverse = math::Conjugate(rotation);
-    const auto origin = (world[hips[0]].position + world[hips[1]].position) * .5f;
-    float bends[2]{};
+    frame.rotation = world[pelvis].rotation;
+    frame.inverse = math::Conjugate(frame.rotation);
+    frame.origin = (world[hips[0]].position + world[hips[1]].position) * .5f;
     for (int k = 0; k < 2; ++k) {
-        const auto d = math::Rotate(inverse,world[knees[k]].position-world[hips[k]].position);
-        if (d.z<0) bends[k]=std::clamp(std::atan2(-d.z,-d.y),0.f,1.85f);
+        const auto d = math::Rotate(frame.inverse, world[knees[k]].position - world[hips[k]].position);
+        if (d.z < 0)
+            frame.bends[k] = std::clamp(std::atan2(-d.z, -d.y), 0.f, 1.85f);
     }
-    if (bends[0]==0 && bends[1]==0) return;
+    return frame;
+}
 
+void MotionPlayer::Impl::clear_thighs(const ThighFrame &frame,
+                                       std::vector<render::PbrMeshVertex> &output,
+                                       std::size_t first, std::size_t end) const {
+    const auto &[rotation, inverse, origin, bends] = frame;
+    if ((bends[0] == 0 && bends[1] == 0) || panel.empty() || end <= panel.front().vertex ||
+        first > panel.back().vertex)
+        return;
+    // bind_skirt appends at most one point per vertex in increasing order.
+    // Each task corrects only the positions and normals it just produced.
+    auto it = std::lower_bound(panel.begin(), panel.end(), first,
+                               [](const PanelPoint &p, std::size_t i) { return p.vertex < i; });
     // In the sagittal plane the thigh is a ray with a rounded contact
     // radius. A point already in front of the tangent needs no rotation.
     // Measure from the hip, not the waistband: swinging the upper panel
     // around a second pivot amplifies the motion already supplied by PMX.
-    for (const auto &point : panel) {
+    for (; it != panel.end() && it->vertex < end; ++it) {
+        const auto &point = *it;
         auto &v = output[point.vertex];
         const auto p = math::Rotate(inverse,v.position-origin);
         if (p.y>=0) continue;
@@ -962,10 +995,8 @@ void MotionPlayer::Impl::skin_transforms() {
         const Vec3 y = math::Rotate(q, {0, 1, 0});
         const Vec3 z = math::Rotate(q, {0, 0, 1});
         const auto &p = skin[i].position;
-        auto &rows = palette[i].rows;
-        rows[0] = {x.x, y.x, z.x, p.x};
-        rows[1] = {x.y, y.y, z.y, p.y};
-        rows[2] = {x.z, y.z, z.z, p.z};
+        palette[i].columns = {{{x.x, x.y, x.z, 0}, {y.x, y.y, y.z, 0},
+                               {z.x, z.y, z.z, 0}, {p.x, p.y, p.z, 1}}};
     }
 }
 
@@ -1008,26 +1039,35 @@ void MotionPlayer::Impl::deform(std::vector<render::PbrMeshVertex> &output,
             point = math::Rotate(rotation, p) + Vec3{offset.x, offset.y, offset.z};
             direction = math::Rotate(rotation, v.normal);
         } else {
-            // BDEF uses the same weighted linear map for the point and normal.
-            // Accumulate three contiguous float4 rows and transform only once.
-            animation::SkinMatrix blend{};
-            bool weighted = false;
-            for (unsigned j = 0; j < 4; ++j) {
-                const float w = v.weights[j];
-                if (w <= 0)
-                    continue;
-                const auto &rows = palette[v.bones[j]].rows;
-                for (unsigned k = 0; k < 3; ++k)
-                    blend.rows[k] += rows[k] * w;
-                weighted = true;
+            // Preserve the authored influence order and the x, y, z, w
+            // reduction order of the scalar dot products.
+            Columns blend{};
+            // Inspect the actual slots, since a nominal BDEF1 can still be
+            // sparse or carry extra influences in a programmatically built mesh.
+            const bool single = v.weights[0] == 1.f && v.weights[1] == 0.f &&
+                                v.weights[2] == 0.f && v.weights[3] == 0.f;
+            bool weighted = single;
+            if (single) {
+                blend = palette[v.bones[0]].columns;
+            } else {
+                for (unsigned j = 0; j < 4; ++j) {
+                    const float w = v.weights[j];
+                    if (w <= 0)
+                        continue;
+                    const auto &columns = palette[v.bones[j]].columns;
+                    for (unsigned k = 0; k < 4; ++k)
+                        blend[k] += columns[k] * w;
+                    weighted = true;
+                }
             }
             if (weighted) {
-                const math::Vec4 position{p.x, p.y, p.z, 1};
-                const math::Vec4 axis{v.normal.x, v.normal.y, v.normal.z, 0};
-                for (unsigned k = 0; k < 3; ++k) {
-                    point[k] = math::Dot(blend.rows[k], position);
-                    direction[k] = math::Dot(blend.rows[k], axis);
-                }
+                const auto apply = [&](Vec3 value, float w) {
+                    const auto r = blend[0] * value.x + blend[1] * value.y +
+                                   blend[2] * value.z + blend[3] * w;
+                    return Vec3{r.x, r.y, r.z};
+                };
+                point = apply(p, 1);
+                direction = apply(v.normal, 0);
             } else {
                 point = p;
                 direction = v.normal;
@@ -1338,6 +1378,42 @@ void MotionPlayer::set_cloth_enabled(bool enabled) noexcept {
     if (!impl_ || impl_->clothEnabled==enabled) return;
     impl_->clothEnabled=enabled;
     impl_->cloth.reset();
+    if (impl_->dynamics) {
+        impl_->dynamics->stats.clothCcd = {};
+        impl_->dynamics->stats.clothLayers = {};
+    }
+}
+
+void MotionPlayer::set_cloth_contact_refinement_enabled(bool enabled, unsigned passes,
+                                                         float tolerance) noexcept {
+    if (!impl_)
+        return;
+    impl_->cloth.set_contact_refinement_enabled(enabled, passes, tolerance);
+    if (impl_->dynamics)
+        impl_->dynamics->stats.clothLayers = {};
+}
+
+void MotionPlayer::set_cloth_continuous_collision_enabled(bool enabled) noexcept {
+    if (!impl_ || !impl_->cloth.set_continuous_collision_enabled(enabled))
+        return;
+    if (impl_->dynamics) {
+        impl_->dynamics->stats.clothCcd = {};
+        impl_->dynamics->stats.clothLayers = {};
+    }
+}
+
+void MotionPlayer::set_cloth_self_collision_enabled(bool enabled, bool includeEdges) noexcept {
+    if (!impl_ || !impl_->cloth.set_self_collision_enabled(enabled, enabled && includeEdges))
+        return;
+    if (impl_->dynamics) {
+        auto &stats = impl_->dynamics->stats;
+        stats.clothCcd = {};
+        stats.clothLayers = {};
+        stats.clothSelfCandidates = stats.clothSelfContacts = 0;
+        stats.clothSelfDepth = 0;
+        stats.clothSelfEdgeCandidates = stats.clothSelfEdgeContacts = 0;
+        stats.clothSelfEdgeDepth = 0;
+    }
 }
 
 MotionPhysicsStats MotionPlayer::physics_stats() const noexcept {
@@ -1347,6 +1423,10 @@ MotionPhysicsStats MotionPlayer::physics_stats() const noexcept {
     else {
         stats.clothMilliseconds=0;
         stats.clothInsideBefore=stats.clothInsideAfter=stats.clothContacts=0;
+        stats.clothSelfCandidates = stats.clothSelfContacts = 0;
+        stats.clothSelfDepth = 0;
+        stats.clothSelfEdgeCandidates = stats.clothSelfEdgeContacts = 0;
+        stats.clothSelfEdgeDepth = 0;
         stats.penetrationBefore=stats.penetrationAfter=0;
     }
     return stats;
@@ -1375,21 +1455,24 @@ void MotionPlayer::sample(float seconds, std::vector<render::PbrMeshVertex> &out
 void MotionPlayer::skin_mesh(double seconds, std::vector<render::PbrMeshVertex> &output,
                              jobs::JobSystem *workers) {
     output.resize(impl_->model->vertices.size());
-    // Rig evaluation and constraint projection happen exactly once. Each
-    // worker then reads the frozen pose and writes a disjoint vertex range.
-    // parallel_for probes a chunk on the caller before waking the pool.
-    // Keep the probe and the last job small, without fanning out tiny meshes.
-    constexpr std::size_t chunk = 2048;
+    // Snapshot the pose-dependent part once. The independent point contacts
+    // run on the same ranges as skinning, before the shared cloth solve.
+    const auto frame = skirtCollision_ ? impl_->thigh_frame() : Impl::ThighFrame{};
+    const auto range = [&](std::size_t first, std::size_t end) {
+        impl_->deform(output, first, end);
+        impl_->clear_thighs(frame, output, first, end);
+    };
+    // Short ranges keep the final worker from holding up a frame when a
+    // region has more influences, nonlinear deformation or contacts.
+    constexpr std::size_t chunk = 512;
     if (workers && output.size() >= 24 * 1024) {
-        workers->parallel_for((output.size()+chunk-1)/chunk,1,[&](std::size_t block) {
-            impl_->deform(output,block*chunk,std::min(output.size(),(block+1)*chunk));
+        workers->parallel_for((output.size() + chunk - 1) / chunk, 1, [&](std::size_t block) {
+            range(block * chunk, std::min(output.size(), (block + 1) * chunk));
         });
     } else {
-        impl_->deform(output,0,output.size());
+        range(0, output.size());
     }
-    if (skirtCollision_)
-        impl_->clear_thighs(output);
-    impl_->solve_cloth(seconds,output);
+    impl_->solve_cloth(seconds, output);
 }
 
 bool MotionPlayer::bone_position(const char *utf8Name, Vec3 &result) const noexcept {

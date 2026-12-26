@@ -1,12 +1,24 @@
 #include "shinkou/render/StandardRenderPipeline.h"
+#include "shinkou/render/Particles3D.h"
+#include "ShadowAtlasCache.h"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
 namespace shinkou::render {
 namespace {
 using Stage = RenderFeatureGraphStage;
+struct BuildTimer {
+    using Clock = std::chrono::steady_clock;
+    double &duration;
+    Clock::time_point begin = Clock::now();
+    ~BuildTimer() {
+        duration += std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
+    }
+};
 float halton(std::uint32_t index, std::uint32_t base) {
     float value = 0, fraction = 1;
     while (index) {
@@ -31,7 +43,126 @@ PostProcessStageDesc &configure(std::vector<PostProcessStageDesc> &stages,
     }
     return *found;
 }
+std::vector<RenderPipelineStage> default_stages(const StandardRenderPipelineDesc &d,
+                                                bool msaa, bool dlss, AntiAliasing vendor) {
+    const bool upscale = dlss || vendor != AntiAliasing::Off;
+    auto stages = RenderFeatureGraphBuilder::default_stages();
+    for (auto &node : stages) {
+        if (node.stage == Stage::TAA && upscale) {
+            node.name = dlss ? "dlss" : to_string(vendor);
+            node.stage = dlss ? Stage::Dlss : Stage::Upscale;
+        }
+        if (node.stage == Stage::DepthPrepass)
+            node.enabled = d.depthPrepass && !msaa;
+        if (node.stage == Stage::ClusterCulling)
+            node.enabled = false;
+    }
+    if (d.sky.enabled && !msaa) {
+        const auto opaque = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
+            return node.stage == Stage::Opaque;
+        });
+        RenderPipelineStage sky;
+        sky.name = "sky";
+        sky.stage = Stage::Sky;
+        stages.insert(std::next(opaque), std::move(sky));
+    }
+    const auto position = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
+        return node.stage == Stage::SSAO;
+    });
+    if (d.motionVectors &&
+        (d.taa || upscale || d.motionBlur)) {
+        RenderPipelineStage motion;
+        motion.name = "motion_vectors";
+        motion.stage = Stage::MotionVectors;
+        stages.insert(position, std::move(motion));
+    }
+    if (d.motionBlur) {
+        const auto bloom = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
+            return node.stage == Stage::Bloom;
+        });
+        RenderPipelineStage blur;
+        blur.name = "motion_blur";
+        blur.stage = Stage::MotionBlur;
+        stages.insert(bloom, std::move(blur));
+    }
+    return stages;
+}
+
+bool needs_full_scene(const StandardRenderPipelineDesc &d,
+                      const std::vector<RenderPipelineStage> &stages,
+                      bool rayReflections) noexcept {
+    if (d.stages.empty() && d.executors.empty()) return false;
+    using Need = SceneRequirement;
+    const auto selected = [&](Stage stage, std::string_view name) {
+        const RenderFeatureGraphExecutor *fallback = nullptr;
+        for (const auto &e : d.executors) {
+            if (e.stage != stage) continue;
+            if (e.name == name) return &e;
+            if (e.name.empty()) fallback = &e;
+        }
+        return fallback;
+    };
+    const auto enabled = [&](Stage stage) {
+        switch (stage) {
+        case Stage::ShadowCascades: return d.shadows.enabled;
+        case Stage::ClusterCulling: return false; // the standard pipeline uses tiles
+        case Stage::SSAO: return d.ssao;
+        case Stage::SSR: return d.ssr && !rayReflections;
+        case Stage::TAA: return d.taa;
+        case Stage::Bloom: return d.bloom;
+        case Stage::Exposure: return d.exposure;
+        case Stage::Sky: return d.sky.enabled;
+        default: return true;
+        }
+    };
+    for (const auto &node : stages) {
+        if (!node.enabled || !enabled(node.stage)) continue;
+        // Mirror the named-before-kind lookup used by RenderFeatureGraphBuilder.
+        const auto *executor = selected(node.stage, node.name);
+        const auto stageNeed = node.sceneRequirement;
+        const auto execNeed = executor ? executor->sceneRequirement : Need::Automatic;
+        if (stageNeed == Need::Full || execNeed == Need::Full) return true;
+        // Built-in graphs only widen extraction for an explicit Full request.
+        if (d.stages.empty() || stageNeed != Need::Automatic || execNeed != Need::Automatic ||
+            d.rasterOnlyCustomStages)
+            continue;
+        if (node.stage != Stage::Custom) {
+            if (executor) return true;
+            continue;
+        }
+        // A default-constructed custom descriptor alone says nothing about
+        // geometry captured by prepare(). Require an explicit image contract.
+        const bool recordOnly = executor && executor->record && !executor->prepare;
+        if (!node.producesImage || (node.source.empty() && node.inputs.empty()) ||
+            (!recordOnly && node.inputs.empty() && node.source == "$color" && !node.output &&
+             node.outputDomain == RenderImageDomain::Inherit))
+            return true;
+        for (const auto &input : node.inputs)
+            if (input.usage != ResourceUsage::ShaderRead) return true;
+        if (executor)
+            for (const auto &access : executor->accesses)
+                if (access.resource.kind != ResourceKind::Texture2D &&
+                    access.resource.kind != ResourceKind::DepthStencil &&
+                    access.resource.kind != ResourceKind::Sampler &&
+                    !(access.resource.kind == ResourceKind::Buffer &&
+                      access.usage == ResourceUsage::UniformBuffer))
+                    return true;
+    }
+    return false;
+}
 } // namespace
+
+bool StandardRenderPipelineDesc::requires_full_scene() const {
+    if (!stages.empty()) return needs_full_scene(*this, stages, rayLighting.reflections);
+    if (executors.empty()) return false;
+    const auto aa = antiAliasing.mode;
+    const bool ngx = aa == AntiAliasing::DLSS || aa == AntiAliasing::DLAA ||
+                     (aa == AntiAliasing::Default && dlss != DlssMode::Off &&
+                      dlss != DlssMode::DLSS5Reserved);
+    const auto vendor = aa == AntiAliasing::FSR || aa == AntiAliasing::XeSS ? aa : AntiAliasing::Off;
+    return needs_full_scene(*this, default_stages(*this, aa == AntiAliasing::MSAA, ngx, vendor),
+                            rayLighting.reflections);
+}
 
 StandardRenderPipelineDesc quality_preset(QualityPreset preset) {
     StandardRenderPipelineDesc result;
@@ -58,6 +189,9 @@ StandardRenderPipelineDesc quality_preset(QualityPreset preset) {
         add(PostProcessStageKind::Bloom, BloomStageParameters{1, 0.5f, 0.8f, 3});
     } else if (preset == QualityPreset::Ultra) {
         result.shadows.atlasSize = 4096;
+        result.hierarchicalReflections = true;
+        result.tileMotionBlur = true;
+        result.film.layeredDof = true;
         add(PostProcessStageKind::SSAO, SsaoStageParameters{0.5f, 1, 0.025f, 32});
         add(PostProcessStageKind::SSR, SsrStageParameters{75, 0.1f, 0.75f, 128});
         add(PostProcessStageKind::Bloom, BloomStageParameters{1, 0.5f, 0.8f, 6});
@@ -114,11 +248,15 @@ bool StandardRenderPipeline::initialize(Renderer &renderer,
             if (auto *exposure = std::get_if<ExposureStageParameters>(&stage.parameters))
                 exposure->metering = ExposureMetering::LogAverage;
     }
+    if (!description.film.valid()) {
+        error_ = "invalid camera film settings";
+        return false;
+    }
     if (!validate_sky_settings(description.sky, error_))
         return false;
     const auto &shadows = description.shadows;
     if (shadows.enabled &&
-        (!shadows.atlasSize || shadows.cascadeCount < 1 || shadows.cascadeCount > 8 ||
+        (!shadows.atlasSize || !shadows.maxTiles || shadows.maxTiles > MaxShadowTiles || shadows.cascadeCount < 1 || shadows.cascadeCount > 8 ||
          !std::isfinite(shadows.maxDistance) || shadows.maxDistance <= 0 ||
          !std::isfinite(shadows.bias) || shadows.bias < 0)) {
         error_ = "invalid standard pipeline shadow settings";
@@ -381,10 +519,29 @@ ResourceHandle StandardRenderPipeline::create_material(Renderer &renderer,
                                                        const PbrMaterialDesc &material,
                                                        const ForwardMaterialProgram &program) {
     const auto handle = materials_.create_material(renderer, material, program);
+    if (handle && description_.ssr && description_.hierarchicalReflections && aa_.samples == 1 &&
+        material.blend == SurfaceBlend::Opaque && !program.fragment)
+        materials_.prepare_surface(renderer, handle);
     error_ = materials_.last_error();
-    if (handle && description_.rayLighting.enabled())
-        lighting_.set_material(handle, material);
+    if (handle && (description_.rayLighting.enabled() || description_.retainOfflineMaterials)) {
+        auto rayMaterial=material;
+        if (material.blend!=SurfaceBlend::Opaque) rayMaterial.visibleInRays=false;
+        lighting_.set_material(handle, rayMaterial);
+    }
     return handle;
+}
+
+bool StandardRenderPipeline::ensure_targets(Renderer &renderer) {
+    if (targetsDirty_ || deviceGeneration_ != renderer.device_generation() ||
+        (dlssActive_ && !renderer.capabilities().supportsDlss))
+        return resize(renderer, description_.width, description_.height);
+    return true;
+}
+
+std::vector<RenderPipelineStage> StandardRenderPipeline::frame_stages() const {
+    if (!description_.stages.empty()) return description_.stages;
+    return default_stages(description_, aa_.samples > 1, dlssActive_,
+                          vendorActive_ ? aa_.active : AntiAliasing::Off);
 }
 
 bool StandardRenderPipeline::build_world(Renderer &renderer, const World &world,
@@ -395,24 +552,59 @@ bool StandardRenderPipeline::build_world(Renderer &renderer, const World &world,
         return false;
     }
     const float aspect = static_cast<float>(description_.width) / description_.height;
-    // Custom stages and ray lighting may consume geometry outside the camera.
-    const bool includeOffscreen = description_.shadows.enabled || description_.rayLighting.enabled() ||
-                                  !description_.stages.empty();
-    if (!skinning_.extract(renderer, world, worldScene_, aspect, overrideView, includeOffscreen)) {
+    if (!ensure_targets(renderer)) return false;
+    auto stages = frame_stages();
+    const bool fullScene = needs_full_scene(description_, stages,
+                                            rayLightingActive_ && description_.rayLighting.reflections);
+    const bool splitRays = !fullScene && description_.rayLighting.enabled() && rayLightingActive_;
+    RasterExtraction raster{description_.shadows, description_.width, description_.height,
+                            occluders_.empty() ? nullptr : &occluders_,
+                            splitRays ? &rayScene_ : nullptr};
+    raster.compactCasters = splitRays && description_.stages.empty() && description_.executors.empty();
+    if (!contains(stages, Stage::ShadowCascades))
+        raster.shadows.enabled = false;
+    const bool includeOffscreen = raster.shadows.enabled || splitRays || fullScene;
+    const auto beforeExtraction = BuildTimer::Clock::now();
+    if (!skinning_.extract(renderer, world, worldScene_, aspect, overrideView, includeOffscreen,
+                           fullScene ? nullptr : &raster)) {
         error_ = skinning_.last_error();
         return false;
     }
-    if (build(renderer, worldScene_, presentationTarget, deltaSeconds))
+    const auto extracted = BuildTimer::Clock::now();
+    if (build_frame(renderer, worldScene_, presentationTarget, deltaSeconds, raster.rayScene, std::move(stages))) {
+        buildTimes_.extractionMs = std::chrono::duration<double,std::milli>(extracted-beforeExtraction).count();
         return true;
+    }
     skinning_.complete_frame(false);
     return false;
 }
 
-const math::Mat4 *StandardRenderPipeline::previous_transform(const MeshRenderItem &mesh) const noexcept {
-    const auto found = previousObjects_.find(mesh.entity);
-    if (found == previousObjects_.end())
-        return nullptr;
-    const auto &last = found->second;
+std::size_t StandardRenderPipeline::HistoryTable::slot(Entity entity) const noexcept {
+    const auto mask = slots.size() - 1;
+    // Fold high bits into low ones before masking. Page/grid strides are often
+    // a power of two, so using only the low product bits clusters entire rows.
+    auto hash = entity.id ^ (entity.generation * 0x9e3779b9u);
+    hash ^= hash >> 16;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15;
+    std::size_t pos = hash & mask;
+    while (slots[pos] && records[slots[pos] - 1].entity != entity)
+        pos = (pos + 1) & mask;
+    return pos;
+}
+
+const math::Mat4 *StandardRenderPipeline::previous_transform(const MeshRenderItem &mesh,
+                                                             std::size_t &next) const noexcept {
+    // Stable page runs are already contiguous in extraction order. On a gap
+    // or reordering, use the full entity key and resume at the matched row.
+    const auto &table = previousObjects_;
+    if (next >= table.records.size() || table.records[next].entity != mesh.entity) {
+        if (table.slots.empty()) return nullptr;
+        const auto index = table.slots[table.slot(mesh.entity)];
+        if (!index) return nullptr;
+        next = index - 1;
+    }
+    const auto &last = table.records[next++];
     // A skinned mesh can rotate between output buffers. Its previous stream must
     // be the one submitted by this view, not just another buffer of the same size.
     const auto vertex = (mesh.skinned || mesh.previousVertexBuffer)
@@ -425,34 +617,40 @@ const math::Mat4 *StandardRenderPipeline::previous_transform(const MeshRenderIte
     return &last.transform;
 }
 
-void StandardRenderPipeline::stage_objects(const RenderScene &scene) {
-    if (!motionVectors_) {
-        pendingObjects_.clear();
-        return;
+void StandardRenderPipeline::HistoryTable::begin(std::size_t count) {
+    if (count > (std::numeric_limits<std::size_t>::max() >> 2) || count > UINT32_MAX)
+        throw std::length_error("motion history is too large");
+    clear();
+    records.reserve(count);
+}
+
+void StandardRenderPipeline::HistoryTable::index() {
+    if (records.empty()) return;
+    std::size_t size = 8;
+    while (size < records.size() * 2) size *= 2;
+    slots.resize(size);
+    // Compact duplicates in place. The first occurrence defines the row,
+    // the last occurrence supplies its pose, as for the original entity map.
+    // With unique entities this pass only writes the compact slot index.
+    std::uint32_t used = 0;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        auto &entry = slots[slot(records[i].entity)];
+        if (!entry) entry = ++used;
+        if (entry != i + 1) records[entry - 1] = records[i];
     }
-    // Reuse nodes on alternating frames instead of reallocating a hash table per draw.
-    if (scene.meshes().size() > pendingObjects_.bucket_count())
-        pendingObjects_.reserve(scene.meshes().size());
-    for (const auto &mesh : scene.meshes()) {
-        pendingObjects_.insert_or_assign(
-            mesh.entity, ObjectHistory{mesh.transform, mesh.vertexBuffer.id, mesh.indexBuffer.id,
-                                       mesh.material.id, mesh.firstIndex, mesh.indexCount,
-                                       mesh.vertexOffset, mesh.skinned, jitterFrame_});
-    }
-    // Extraction emits at most one mesh per entity. Only scan for disappeared
-    // objects when the table contains more entries than this frame.
-    if (pendingObjects_.size() > scene.meshes().size()) {
-        for (auto it = pendingObjects_.begin(); it != pendingObjects_.end();) {
-            if (it->second.frame != jitterFrame_)
-                it = pendingObjects_.erase(it);
-            else
-                ++it;
-        }
-    }
+    records.erase(records.begin() + used, records.end());
 }
 
 bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
                                    ResourceHandle presentationTarget, float deltaSeconds) {
+    return build_frame(renderer, scene, presentationTarget, deltaSeconds, nullptr, {});
+}
+
+bool StandardRenderPipeline::build_frame(Renderer &renderer, const RenderScene &scene,
+                                         ResourceHandle presentationTarget, float deltaSeconds,
+                                         const RenderScene *rayScene,
+                                         std::vector<RenderPipelineStage> stages) {
+    buildTimes_ = {};
     error_.clear();
     if (!initialized_ || pending_) {
         error_ = pending_ ? "complete the previous standard pipeline frame before building another"
@@ -465,10 +663,11 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
         error_ = "display encoding changed or offscreen target missing";
         return false;
     }
-    if ((targetsDirty_ || deviceGeneration_ != renderer.device_generation() ||
-         (dlssActive_ && !caps.supportsDlss)) &&
-        !resize(renderer, description_.width, description_.height))
-        return false;
+    // A caller-supplied scene reaches here without build_world's preflight.
+    if (stages.empty()) {
+        if (!ensure_targets(renderer)) return false;
+        stages = frame_stages();
+    }
     TextureDesc presentation;
     if (presentationTarget) {
         const auto *resource = renderer.resource_description(presentationTarget);
@@ -499,48 +698,7 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
             error_.clear();
         }
     }
-    auto stages = description_.stages;
-    if (stages.empty()) {
-        stages = RenderFeatureGraphBuilder::default_stages();
-        for (auto &node : stages) {
-            if (node.stage == Stage::TAA && upscaling()) {
-                node.name = dlssActive_ ? "dlss" : to_string(aa_.active);
-                node.stage = dlssActive_ ? Stage::Dlss : Stage::Upscale;
-            }
-            if (node.stage == Stage::DepthPrepass)
-                node.enabled = description_.depthPrepass && aa_.samples == 1;
-            if (node.stage == Stage::ClusterCulling)
-                node.enabled = false;
-        }
-        if (description_.sky.enabled && aa_.samples == 1) {
-            const auto opaque = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
-                return node.stage == Stage::Opaque;
-            });
-            RenderPipelineStage sky;
-            sky.name = "sky";
-            sky.stage = Stage::Sky;
-            stages.insert(std::next(opaque), std::move(sky));
-        }
-        const auto position = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
-            return node.stage == Stage::SSAO;
-        });
-        if (description_.motionVectors &&
-            (description_.taa || upscaling() || description_.motionBlur)) {
-            RenderPipelineStage motion;
-            motion.name = "motion_vectors";
-            motion.stage = Stage::MotionVectors;
-            stages.insert(position, std::move(motion));
-        }
-        if (description_.motionBlur) {
-            const auto bloom = std::find_if(stages.begin(), stages.end(), [](const auto &node) {
-                return node.stage == Stage::Bloom;
-            });
-            RenderPipelineStage blur;
-            blur.name = "motion_blur";
-            blur.stage = Stage::MotionBlur;
-            stages.insert(bloom, std::move(blur));
-        }
-    }
+
     const bool temporalAA = description_.taa && contains(stages, Stage::TAA);
     RenderView view = scene.view();
     float jitterX = 0, jitterY = 0;
@@ -587,10 +745,21 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
     // Moving fog to the visible surface is safe only when the standard opaque
     // pass owns all material programs. External shaders may interpret the fog
     // constants themselves, and sprites do not share the opaque depth contract.
+    bool oit=false, sorted=false, refract=false;
+    for (const auto &mesh : scene.meshes()) {
+        if (!mesh.transparent()) continue;
+        const auto &surface=*mesh.materialDescription;
+        if (surface.blend==SurfaceBlend::WeightedOIT) oit=true;
+        else {
+            sorted=true;
+            for (const auto &b : surface.bindings)
+                refract |= b.name=="SceneRefraction";
+        }
+    }
     bool screenFog = false;
     if (view.has_camera() && view.fog.density > 0 && std::isfinite(view.fog.density) &&
         description_.stages.empty() && description_.executors.empty() &&
-        scene.sprites().empty() && !scene.meshes().empty() &&
+        !oit && !sorted && scene.sprites().empty() && !scene.meshes().empty() &&
         std::all_of(scene.meshes().begin(), scene.meshes().end(), [&](const auto &mesh) {
             bool masked = false;
             return bool(materials_.depth_pipeline(mesh.material, masked));
@@ -624,6 +793,25 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
                              {RenderFeature::Bloom, false, description_.bloom},
                              {RenderFeature::Exposure, false, description_.exposure}};
     frame.postProcessStages = description_.imageParameters;
+    // A single-sample material target must match the exact coverage of depth.
+    // Do not change the render pass layout of arbitrary user pipelines.
+    if (description_.hierarchicalReflections && description_.ssr && aa_.samples == 1 &&
+        !(rayLightingActive_ && description_.rayLighting.reflections) &&
+        description_.stages.empty() && scene.sprites().empty() &&
+        std::none_of(description_.executors.begin(), description_.executors.end(), [](const auto &e) {
+            return e.stage == Stage::SSR || e.stage == Stage::Opaque;
+        })) {
+        bool any = false, compatible = true;
+        for (const auto &mesh : scene.meshes()) {
+            if (mesh.transparent()) continue;
+            any = true;
+            if (!materials_.surface_pipeline(mesh.materialDescription->pipeline)) {
+                compatible = false;
+                break;
+            }
+        }
+        frame.surfaceData = any && compatible;
+    }
     // The standard owner has one TAA and exposure history. Additional named
     // temporal instances can be composed directly through the graph builder.
     if (temporalAA) {
@@ -679,22 +867,44 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
                                  depthDescription_, &materials_, materialMipBias);
             return RenderFeatureGraphCommands{};
         });
+    // Only the standard graph owns every writer to this atlas. Legacy graph
+    // overrides can perform arbitrary extra passes and keep the redraw path.
+    const bool cacheAtlas = description_.shadows.enabled && description_.shadows.reuseStaticAtlas &&
+                            description_.stages.empty() && description_.executors.empty();
+    if (cacheAtlas && !shadowCache_)
+        shadowCache_ = std::make_shared<detail::ShadowAtlasCache>();
+    if (shadowCache_) {
+        shadowCache_->begin_frame();
+        if (!cacheAtlas) shadowCache_->invalidate();
+    }
     scene_executor(Stage::ShadowCascades, [&](RenderGraph &graph, const auto &) {
         const auto before = graph.passes().size();
+        BuildTimer timer{buildTimes_.shadowsMs};
         forward_.build_shadows(renderer, scene, description_.shadows, materials_.shadow_pipeline(),
-                               shadow_, shadowDescription_, &graph, &materials_);
-        if (before == graph.passes().size())
+                               shadow_, shadowDescription_, &graph, &materials_,
+                               cacheAtlas ? shadowCache_.get() : nullptr);
+        RenderFeatureGraphCommands result;
+        result.reuseShadowAtlas = cacheAtlas && shadowCache_->stats().reused;
+        if (!result.reuseShadowAtlas && before == graph.passes().size())
             graph.add_pass("empty_shadow_clear", {{shadow_, ResourceUsage::DepthStencil}}, {});
-        return RenderFeatureGraphCommands{};
+        return result;
     });
     scene_executor(Stage::Opaque, [&, view, preserveDepth, materialMipBias](RenderGraph &graph,
-                                                                            const auto &) {
+                                                                            const auto &contract) {
+        BuildTimer timer{buildTimes_.opaqueMs};
         if (aa_.samples > 1) {
             // Keep a single-sample depth surface for post effects and motion.
+            // Both depth passes use the exact same geometry and camera. Share
+            // the instance upload when their depth variants have matching runs.
+            const bool paired = description_.depthPrepass && scene.lights().size() >= 8 &&
+                std::uint64_t(msDepthDesc_.width) * msDepthDesc_.height >= 1024u * 1024u;
+            const auto before = graph.passes().size();
             forward_.build_depth(renderer, graph, scene, view, materials_.shadow_pipeline(), depth_,
-                                 depthDescription_, &materials_);
+                                 depthDescription_, &materials_, 0.f, paired ? msDepth_ : ResourceHandle{},
+                                 paired ? &msDepthDesc_ : nullptr);
+            const bool prefilled = graph.passes().size() > before + 1;
             forward_.build(renderer, scene, msColor_, msColorDesc_, msDepth_, msDepthDesc_, {},
-                           &graph, &view, false);
+                           &graph, &view, prefilled, 0.f, {}, &materials_);
             if (description_.sky.enabled &&
                 !sky_.record(renderer, graph, view, description_.sky, msColor_, msDepth_))
                 throw std::runtime_error(sky_.last_error());
@@ -707,16 +917,30 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
                 });
             return RenderFeatureGraphCommands{};
         }
+        ResourceHandle surface;
+        for (const auto &output : contract.outputs)
+            if (output.name == "surface_data") surface = output.handle;
         forward_.build(renderer, scene, color_, colorDescription_, depth_, depthDescription_, {},
-                       &graph, &view, preserveDepth, materialMipBias);
+                       &graph, &view, preserveDepth, materialMipBias, surface, &materials_);
         return RenderFeatureGraphCommands{};
     });
+    bool posesGathered = false;
     scene_executor(Stage::MotionVectors, [&, view](RenderGraph &graph, const auto &) {
         RenderFeatureGraphCommands result;
-        const auto lookup = [this](const MeshRenderItem &mesh) { return previous_transform(mesh); };
+        BuildTimer timer{buildTimes_.motionMs};
+        pendingObjects_.begin(scene.meshes().size());
+        std::size_t next = 0;
+        // Recording visits each opaque mesh once in scene order, even inside
+        // a batch. Capture its current pose while the mesh is in cache.
+        const auto lookup = [this, &next](const MeshRenderItem &mesh) {
+            pendingObjects_.records.emplace_back(mesh);
+            return previousFrameValid_ ? previous_transform(mesh, next) : nullptr;
+        };
         if (!motion_.record_with_lookup(renderer, graph, scene, view, previousViewProjection_,
                                         lookup, previousFrameValid_, motionVectors_, depth_))
             result.error = motion_.last_error();
+        else
+            posesGathered = true;
         return result;
     });
     scene_executor(Stage::Sky, [&, view](RenderGraph &graph, const auto &contract) {
@@ -771,9 +995,11 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
                        });
     }
     if (rayLightingActive_ && description_.rayLighting.enabled()) {
+        BuildTimer timer{buildTimes_.raySubmitMs};
         TextureDesc lighting;
         std::shared_ptr<DxrLighting> transfer;
-        if (!lighting_.render(renderer, scene, view, description_.rayLighting, frame.width,
+        if (!lighting_.render(renderer, rayScene ? *rayScene : scene, view,
+                              description_.rayLighting, frame.width,
                               frame.height, jitterFrame_, lighting, error_, &transfer))
             return false;
         if ((transfer || !lighting.initialData.empty()) &&
@@ -789,6 +1015,64 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
         error_="volumetric fog pipeline: "+renderer.last_error();
         return false;
     }
+    if (oit || sorted || !particles_.empty()) {
+        const bool separate=oit || refract;
+        if (separate && !images_.prepare_transparency(renderer,oit)) {
+            error_="transparent compositing failed: "+renderer.last_error();
+            return false;
+        }
+        RenderPipelineStage layers;
+        layers.name="transparent_vfx";
+        layers.replacesColor=layers.producesImage=separate;
+        layers.inputs.push_back({"depth","depth"});
+        frame.stages.insert(std::find_if(frame.stages.begin(),frame.stages.end(),
+            [](const auto &s){return s.stage==Stage::SSAO || s.stage==Stage::TAA ||
+                s.stage==Stage::Upscale || s.stage==Stage::Dlss || s.stage==Stage::ToneMap;}),layers);
+        RenderFeatureGraphExecutor executor;
+        executor.name=layers.name;
+        executor.stage=Stage::Custom;
+        executor.prepare=[&,view,separate,oit,sorted](RenderGraph &graph,const auto &contract) {
+            RenderFeatureGraphCommands cmd;
+            const auto start=graph.passes().size();
+            const auto source=contract.inputs.at(0).handle;
+            const auto target=separate ? contract.outputs.at(0).handle : source;
+            const auto &td=std::get<TextureDesc>(contract.inputs.at(0).description);
+            if (td.width!=frame.width || td.height!=frame.height || td.sampleCount!=1 ||
+                td.format!="rgba16f" || !td.renderTarget) {
+                cmd.error="transparent effects require full scene HDR before upscaling";
+                return cmd;
+            }
+            if (oit) {
+                auto accumulation=graph.create_texture(colorDescription_);
+                images_.composite(renderer,graph,source,accumulation,{},true);
+                forward_.build_transparent(renderer,graph,scene,view,source,accumulation,depth_,true);
+                images_.composite(renderer,graph,source,target,accumulation);
+            } else if (separate) images_.composite(renderer,graph,source,target);
+            if (sorted) forward_.build_transparent(renderer,graph,scene,view,source,target,depth_,false);
+            for (auto *particles : particles_) {
+                if (!particles->simulate(renderer,graph,view,depth_,deltaSeconds)) {
+                    cmd.error="particle simulation: "+particles->last_error();
+                    return cmd;
+                }
+                ++pendingParticles_;
+                if (!particles->build(renderer,graph,view,target,depth_)) {
+                    cmd.error="particles: "+particles->last_error();
+                    return cmd;
+                }
+            }
+            if (start==graph.passes().size()) cmd.record=[](auto &,const auto &){};
+            return cmd;
+        };
+        frame.executors.push_back(std::move(executor));
+    }
+    if (!images_.install_screen(renderer, frame, description_.tileMotionBlur)) {
+        error_ = "screen effects: " + renderer.last_error();
+        return false;
+    }
+    if (!images_.install_film(renderer,frame,description_.film)) {
+        error_="film requires an invertible projection for DOF and an N*N by N linear LUT for grading";
+        return false;
+    }
     if (!images_.install(frame)) {
         error_ = "standard image programs are unavailable";
         return false;
@@ -797,26 +1081,73 @@ bool StandardRenderPipeline::build(Renderer &renderer, const RenderScene &scene,
     if (!resolutionWarning.empty())
         plan_.diagnostics.push_back(std::move(resolutionWarning));
     if (!plan_.valid) {
+        if (shadowCache_) shadowCache_->invalidate();
+        finish_particles(false);
         error_ = plan_.error;
         return false;
     }
     pendingViewProjection_ = view.viewProjection;
-    stage_objects(scene);
+    {
+        BuildTimer timer{buildTimes_.historyMs};
+        if (!motionVectors_) {
+            pendingObjects_.clear();
+        } else {
+            // A custom motion executor can bypass the built-in recorder.
+            if (!posesGathered) {
+                pendingObjects_.begin(scene.meshes().size());
+                for (const auto &mesh : scene.meshes())
+                    if (!mesh.transparent())
+                        pendingObjects_.records.emplace_back(mesh);
+            }
+            pendingObjects_.index();
+        }
+    }
     pending_ = true;
     discardPendingHistory_ = false;
     return true;
 }
+bool StandardRenderPipeline::set_particles(std::vector<ParticleSystem3D *> systems) {
+    if (pending_) return false;
+    for (auto it=systems.begin(); it!=systems.end(); ++it) {
+        if (!*it || std::find(systems.begin(),it,*it)!=it) {
+            error_="null or duplicate particle system";
+            return false;
+        }
+    }
+    particles_=std::move(systems);
+    return true;
+}
+
+bool StandardRenderPipeline::set_film(const FilmSettings &settings) {
+    if (pending_ || !settings.valid()) return false;
+    description_.film=settings;
+    invalidate_history();
+    return true;
+}
+
+void StandardRenderPipeline::finish_particles(bool submitted) noexcept {
+    for (std::size_t i=0; i<pendingParticles_; ++i)
+        particles_[i]->complete(submitted);
+    pendingParticles_=0;
+}
+
+ShadowReuseStats StandardRenderPipeline::shadow_reuse_stats() const noexcept {
+    return shadowCache_ ? shadowCache_->stats() : ShadowReuseStats{};
+}
+
 void StandardRenderPipeline::complete_frame(bool submitted) {
     if (!pending_)
         return;
+    finish_particles(submitted);
     skinning_.complete_frame(submitted);
+    if (shadowCache_) shadowCache_->complete(submitted && !discardPendingHistory_);
     if (submitted && !discardPendingHistory_) {
         previousFrameValid_ = true;
         history_.advance();
         exposureHistory_.advance();
         previousViewProjection_ = pendingViewProjection_;
         previousView_ = pendingView_;
-        previousObjects_.swap(pendingObjects_);
+        std::swap(previousObjects_, pendingObjects_);
         previousJitter_ = pendingJitter_;
         ++jitterFrame_;
     } else
@@ -824,6 +1155,7 @@ void StandardRenderPipeline::complete_frame(bool submitted) {
     pending_ = false;
 }
 void StandardRenderPipeline::invalidate_history() {
+    if (shadowCache_) shadowCache_->invalidate();
     // If the cut arrived after recording, that graph still belongs to the old view.
     discardPendingHistory_ = pending_;
     exposureHistory_.invalidate();
@@ -884,8 +1216,13 @@ bool StandardRenderPipeline::set_sky(const SkySettings &settings) {
     return true;
 }
 void StandardRenderPipeline::release(Renderer &renderer) {
+    finish_particles(false);
+    particles_.clear();
+    occluders_.clear();
     skinning_.release(renderer);
     worldScene_ = {};
+    rayScene_ = {};
+    shadowCache_.reset();
     forward_.release(renderer);
     motion_.release(renderer);
     sky_.release(renderer);

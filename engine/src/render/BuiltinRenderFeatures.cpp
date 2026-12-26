@@ -46,7 +46,8 @@ ShaderDesc image_shader(BackendApi api, ShaderStage stage, const char *define) {
                         std::string((std::string_view(define) == "FXAA" ||
                                      std::string_view(define).substr(0, 5) == "SMAA_")
                                         ? detail::aaSource
-                                    : stage == ShaderStage::Compute ? detail::histogramSource
+                                    : std::string_view(define).substr(0, 7) == "SCREEN_" ? detail::screenSource
+                                   : stage == ShaderStage::Compute ? detail::histogramSource
                                                                     : detail::postSource);
     return shader;
 }
@@ -204,7 +205,10 @@ void BuiltinRenderFeatures::release(Renderer &renderer) {
     pipelines_ = {};
     expandedPipelines_ = {};
     histogramPipelines_ = {};
-    fogIntegral_ = fogResolve_ = rayComposite_ = sampler_ = black_ = white_ = motionPack_ = {};
+    rayComposite_ = {};
+    screen_ = {};
+    copy_ = resolveOit_ = film_ = {};
+    fogIntegral_ = fogResolve_ = sampler_ = black_ = white_ = motionPack_ = {};
     aaPipelines_ = {};
     lookup_ = {};
 }
@@ -312,7 +316,9 @@ bool BuiltinRenderFeatures::install_fog(Renderer &renderer, RenderFeatureGraphDe
             return graph.create_buffer(buffer);
         };
         const auto depth = contract.inputs.at(1).handle;
-        const auto lights = forward.light_buffer();
+        const bool tiled = forward.tiledLights_ && forward.tiledGeneration_ == graph.generation() &&
+                           graph.contains_resource(forward.tiledLights_);
+        const auto lights = tiled ? forward.tiledLights_ : forward.light_buffer();
         const auto scene = constants(camera);
         const auto world = constants(fogCamera);
         auto shadow = forward.shadow_frame(graph);
@@ -390,19 +396,24 @@ bool BuiltinRenderFeatures::install_ray_lighting(Renderer &renderer, RenderFeatu
                                                  std::shared_ptr<DxrLighting> transfer) {
     if (!layouts_)
         return false;
-    if (!rayComposite_) {
+    const unsigned pitch = transfer ? transfer->output_pitch_pixels() : 0;
+    const unsigned variant = pitch ? 1 : 0;
+    auto &program = rayComposite_[variant];
+    if (!program) {
         auto shader = renderer.acquire_shader(
-            image_shader(renderer.capabilities().api, ShaderStage::Fragment, "RAY_COMPOSITE"));
+            image_shader(renderer.capabilities().api, ShaderStage::Fragment,
+                         pitch ? "RAY_COMPOSITE_BUFFER" : "RAY_COMPOSITE"));
         if (!shader)
             return false;
         owned_.push_back(shader);
-        rayCompositeDesc_ = layouts_->base[1];
-        rayCompositeDesc_.name = "builtin_ray_composite";
-        rayCompositeDesc_.fragmentShader = shader.id;
-        rayComposite_ = renderer.acquire_pipeline(rayCompositeDesc_);
-        if (!rayComposite_)
+        auto &desc = rayCompositeDesc_[variant];
+        desc = layouts_->base[1];
+        desc.name = pitch ? "builtin_ray_composite_buffer" : "builtin_ray_composite";
+        desc.fragmentShader = shader.id;
+        program = renderer.acquire_pipeline(desc);
+        if (!program)
             return false;
-        owned_.push_back(rayComposite_);
+        owned_.push_back(program);
     }
     RenderPipelineStage stage;
     stage.name = "ray_lighting";
@@ -416,46 +427,166 @@ bool BuiltinRenderFeatures::install_ray_lighting(Renderer &renderer, RenderFeatu
     const bool native = lighting.width==frame.width && lighting.height==frame.height;
     values.settings = {float(lighting.width),float(lighting.height),spatialFilter ? 1.f : 0.f,
                        native ? 1.f : 0.f};
+    values.viewport.x = float(pitch);
     RenderFeatureGraphExecutor executor;
     executor.stage = Stage::Custom;
     executor.name = stage.name;
-    executor.prepare = [this, values, data = std::move(lighting), transfer](
+    executor.prepare = [this, values, data = std::move(lighting), transfer, pitch, variant, program](
                            RenderGraph &graph, const RenderFeatureGraphStageDesc &contract) {
-        graph.import_resource(rayComposite_, rayCompositeDesc_);
+        graph.import_resource(program, rayCompositeDesc_[variant]);
         graph.import_resource(sampler_, samplerDescription_);
         auto params = graph.create_buffer(uniform(values));
-        auto indirect = graph.create_texture(data);
-        // Explicit transfer dependency. Vulkan copies must be outside a render
-        // pass and both backends need a copy destination before shader reads.
-        const bool nativeCopy = transfer && transfer->native_transfer();
-        if (nativeCopy) {
-            graph.add_pass("ray_lighting_transfer", {{indirect, ResourceUsage::CopyDestination}},
-                           [transfer, indirect](IRenderBackend &backend, const auto &) {
-                               transfer->copy_to(backend, indirect);
-                           }, RenderQueue::Graphics, false);
-        }
+        ResourceHandle indirect;
+        if (pitch) {
+            BufferDesc pixels;
+            pixels.size = std::size_t(pitch) * data.height * 8;
+            pixels.stride = 8;
+            pixels.structuredBuffer = true;
+            pixels.retainCpuCopy = false;
+            indirect = graph.create_buffer_view(pixels, [transfer](auto &backend, auto handle,
+                                                                  const auto &desc) {
+                return transfer->create_output_view(backend, handle, desc);
+            });
+        } else
+            indirect = graph.create_texture(data);
         auto material = graph.create_material(
             {"ray_composite",
-             rayComposite_,
+             program,
              {{"Source", contract.inputs.at(0).handle, DescriptorType::Texture, 0},
               {"LinearClamp", sampler_, DescriptorType::Sampler, 1},
               {"Depth", contract.inputs.at(1).handle, DescriptorType::Texture, 2},
-              {"Secondary", indirect, DescriptorType::Texture, 3},
+              {"Secondary", indirect, pitch ? DescriptorType::StructuredBuffer : DescriptorType::Texture, 3},
               {"Parameters", params, DescriptorType::UniformBuffer, 4}},
              false});
         RenderFeatureGraphCommands commands;
         commands.accesses = {{params, ResourceUsage::UniformBuffer},
                              {indirect, ResourceUsage::ShaderRead},
-                             {rayComposite_, ResourceUsage::ShaderRead},
+                             {program, ResourceUsage::ShaderRead},
                              {sampler_, ResourceUsage::ShaderRead},
                              {material, ResourceUsage::ShaderRead}};
-        commands.record = [material, transfer = nativeCopy ? nullptr : transfer, indirect](auto &backend, const auto &) {
+        commands.record = [material, transfer = pitch ? nullptr : transfer, indirect](auto &backend, const auto &) {
             if (transfer)
                 transfer->copy_to(backend,indirect);
             backend.bind_material(material);
             backend.draw_sprite({});
         };
         return commands;
+    };
+    frame.executors.push_back(std::move(executor));
+    return true;
+}
+
+bool FilmSettings::valid() const noexcept {
+    const auto between=[](float x,float a,float b){ return x>=a && x<=b; };
+    return std::isfinite(focusDistance) && focusDistance>0 &&
+           std::isfinite(focusHalfRange) && focusHalfRange>=0 &&
+           between(maxBlurPixels,0,64) && between(aperture,0,64) &&
+           samples>=1 && samples<=64 && between(vignette,0,1) &&
+           between(chromaticAberrationPixels,0,32) && between(gradingStrength,0,1) &&
+           (gradingStrength==0 || (gradingLut && gradingLut.kind==ResourceKind::Texture2D)) &&
+           std::isfinite(lutDomain) && lutDomain>0;
+}
+
+bool BuiltinRenderFeatures::image_program(Renderer &renderer, ResourceHandle &handle, const char *name,
+                                           const char *format, bool dual) {
+    if (handle) return true;
+    if (!layouts_) return false;
+    const auto shader=renderer.acquire_shader(image_shader(renderer.capabilities().api,ShaderStage::Fragment,name));
+    if (!shader) return false;
+    owned_.push_back(shader);
+    auto desc=layouts_->base[1];
+    desc.colorFormat = format;
+    if (dual) desc.colorFormats = {format, format};
+    desc.name=std::string("builtin_")+name;
+    desc.fragmentShader=shader.id;
+    handle=renderer.acquire_pipeline(desc);
+    if (handle) owned_.push_back(handle);
+    return bool(handle);
+}
+
+bool BuiltinRenderFeatures::prepare_transparency(Renderer &renderer, bool oit) {
+    return image_program(renderer,copy_,"POST_COPY") &&
+           (!oit || image_program(renderer,resolveOit_,"OIT_RESOLVE"));
+}
+
+void BuiltinRenderFeatures::composite(Renderer &renderer, RenderGraph &graph,
+        ResourceHandle source, ResourceHandle target, ResourceHandle accumulated, bool clear) const {
+    const auto program=accumulated ? resolveOit_ : copy_;
+    graph.import_resource(program,*renderer.resource_description(program));
+    graph.import_resource(sampler_,samplerDescription_);
+    MaterialDesc material{"transparent_composite",program,
+        {{"Source",source,DescriptorType::Texture,0},{"LinearClamp",sampler_,DescriptorType::Sampler,1}},false};
+    std::vector<ResourceAccess> uses{{source,ResourceUsage::ShaderRead},{program,ResourceUsage::ShaderRead},
+        {sampler_,ResourceUsage::ShaderRead},{target,ResourceUsage::ColorAttachment}};
+    if (accumulated) {
+        material.bindings.push_back({"Secondary",accumulated,DescriptorType::Texture,3});
+        uses.push_back({accumulated,ResourceUsage::ShaderRead});
+    } else {
+        ImageParameters values;
+        values.settings.x=clear ? 0.f : 1.f;
+        auto params=graph.create_buffer(uniform(values));
+        material.bindings.push_back({"Parameters",params,DescriptorType::UniformBuffer,4});
+        uses.push_back({params,ResourceUsage::UniformBuffer});
+    }
+    const auto handle=graph.create_material(std::move(material));
+    uses.push_back({handle,ResourceUsage::ShaderRead});
+    graph.add_pass(clear ? "oit_zero" : accumulated ? "oit_resolve" : "transparent_background",
+        std::move(uses),[handle](auto &backend,const auto &){
+            backend.bind_material(handle);
+            backend.draw_sprite({});
+        },RenderQueue::Graphics,true,false);
+}
+
+bool BuiltinRenderFeatures::install_film(Renderer &renderer, RenderFeatureGraphDesc &frame,
+                                          const FilmSettings &p) {
+    if (!p.valid()) return false;
+    if (!p.enabled()) return true;
+    if (p.layeredDof && p.maxBlurPixels > 0) {
+        if (p.aperture > 0 && !install_layered_dof(renderer, frame, p)) return false;
+        auto film = p;
+        film.maxBlurPixels = 0;
+        return install_film(renderer, frame, film);
+    }
+    if (!image_program(renderer,film_,"FILM")) return false;
+    const auto lut=p.gradingStrength>0 ? p.gradingLut : black_;
+    const auto *resource=renderer.resource_description(lut);
+    const auto *layout=resource ? std::get_if<TextureDesc>(resource) : nullptr;
+    if (!layout || (p.gradingStrength>0 && (layout->height<2 || layout->height>128 ||
+        layout->width!=layout->height*layout->height || layout->sampleCount!=1 ||
+        layout->colorSpace=="srgb" || layout->colorSpace=="sRGB"))) return false;
+    ImageParameters values;
+    if (p.maxBlurPixels>0 && !math::Inverse(frame.view.projectionMatrix,values.inverseProjection))
+        return false;
+    values.settings={p.focusDistance,p.focusHalfRange,p.maxBlurPixels,float(p.samples)};
+    values.viewport={1.f/frame.width,1.f/frame.height,0,0};
+    values.tuning={p.vignette,p.chromaticAberrationPixels,p.gradingStrength,p.aperture};
+    values.metering={float(layout->height),p.lutDomain,0,0};
+    RenderPipelineStage stage;
+    stage.name="film";
+    stage.inputs.push_back({"depth","depth"});
+    frame.stages.insert(std::find_if(frame.stages.begin(),frame.stages.end(),
+        [&](const auto &s){return (!p.layeredDof && s.stage==Stage::SSAO) || s.stage==Stage::TAA ||
+                                s.stage==Stage::Bloom || s.stage==Stage::Exposure || s.stage==Stage::MotionBlur ||
+            s.stage==Stage::Upscale || s.stage==Stage::Dlss || s.stage==Stage::ToneMap;}),stage);
+    RenderFeatureGraphExecutor executor;
+    executor.name=stage.name;
+    executor.stage=Stage::Custom;
+    executor.prepare=[this,&renderer,lut,values](RenderGraph &graph,const auto &contract) {
+        graph.import_resource(film_,*renderer.resource_description(film_));
+        graph.import_resource(lut,*renderer.resource_description(lut));
+        graph.import_resource(sampler_,samplerDescription_);
+        auto params=graph.create_buffer(uniform(values));
+        auto mat=graph.create_material({"film",film_,{
+            {"Source",contract.inputs.at(0).handle,DescriptorType::Texture,0},
+            {"LinearClamp",sampler_,DescriptorType::Sampler,1},
+            {"Depth",contract.inputs.at(1).handle,DescriptorType::Texture,2},
+            {"Secondary",lut,DescriptorType::Texture,3},
+            {"Parameters",params,DescriptorType::UniformBuffer,4}},false});
+        RenderFeatureGraphCommands cmd;
+        cmd.accesses={{params,ResourceUsage::UniformBuffer},{lut,ResourceUsage::ShaderRead},
+            {film_,ResourceUsage::ShaderRead},{sampler_,ResourceUsage::ShaderRead},{mat,ResourceUsage::ShaderRead}};
+        cmd.record=[mat](auto &backend,const auto &){backend.bind_material(mat); backend.draw_sprite({});};
+        return cmd;
     };
     frame.executors.push_back(std::move(executor));
     return true;

@@ -238,8 +238,7 @@ ObjectId EditorWorldViewport::pick(const shinkou::World &world, const render::Re
             if (!vertices || !indices || vertices->stride < sizeof(math::Vec3))
                 continue;
             std::uint32_t positionOffset = 0;
-            if (const auto *material =
-                    std::get_if<render::MaterialDesc>(&mesh.materialDescription)) {
+            if (const auto *material = mesh.materialDescription.get()) {
                 if (const auto *description = renderer.resource_description(material->pipeline))
                     if (const auto *pipeline = std::get_if<render::PipelineDesc>(description)) {
                         if (!pipeline->vertexLayout.attributes.empty()) {
@@ -268,23 +267,30 @@ ObjectId EditorWorldViewport::pick(const shinkou::World &world, const render::Re
                 std::memcpy(&out, vertices->initialData.data() + offset, sizeof(out));
                 return true;
             };
-            for (std::size_t i = 0; i + 2 < mesh.indexCount; i += 3) {
-                const auto offset =
-                    (static_cast<std::size_t>(mesh.firstIndex) + i) * sizeof(std::uint32_t);
-                if (offset > indices->initialData.size() ||
-                    12 > indices->initialData.size() - offset)
-                    break;
-                std::uint32_t ix[3];
-                std::memcpy(ix, indices->initialData.data() + offset, sizeof(ix));
-                math::Vec3 a, b, c;
-                const auto vertex = [&](std::uint32_t index, math::Vec3 &out) {
-                    const auto shifted = static_cast<std::int64_t>(index) + mesh.vertexOffset;
-                    return shifted >= 0 && shifted <= UINT32_MAX &&
-                           position(static_cast<std::uint32_t>(shifted), out);
-                };
-                if (vertex(ix[0], a) && vertex(ix[1], b) && vertex(ix[2], c))
-                    triangle(object.id(), mesh.transform, a, b, c);
-            }
+            const auto vertex = [&](std::uint32_t index, math::Vec3 &out) {
+                const auto shifted = static_cast<std::int64_t>(index) + mesh.vertexOffset;
+                return shifted >= 0 && shifted <= UINT32_MAX &&
+                       position(static_cast<std::uint32_t>(shifted), out);
+            };
+            const auto pickTriangles = [&](auto indexType) {
+                using Index = decltype(indexType);
+                const auto available = indices->initialData.size() / sizeof(Index);
+                if (mesh.firstIndex >= available)
+                    return;
+                const auto count = std::min<std::size_t>(mesh.indexCount, available - mesh.firstIndex);
+                const auto *first = indices->initialData.data() + mesh.firstIndex * sizeof(Index);
+                for (std::size_t i = 0; i + 2 < count; i += 3) {
+                    Index ix[3];
+                    std::memcpy(ix, first + i * sizeof(Index), sizeof(ix));
+                    math::Vec3 a, b, c;
+                    if (vertex(ix[0], a) && vertex(ix[1], b) && vertex(ix[2], c))
+                        triangle(object.id(), mesh.transform, a, b, c);
+                }
+            };
+            if (indices->stride == 2)
+                pickTriangles(std::uint16_t{});
+            else
+                pickTriangles(std::uint32_t{});
         }
     });
     return selected;

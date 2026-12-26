@@ -6,6 +6,7 @@
 #include "shinkou/render/SkinningRenderer.h"
 
 namespace shinkou::render {
+class ParticleSystem3D;
 struct StandardRenderPipelineDesc {
     std::uint32_t width{1280}, height{720};
     std::string presentationFormat{"bgra8"};
@@ -34,6 +35,18 @@ struct StandardRenderPipelineDesc {
     bool smaaAfterMsaa{false};
     // Standard opaque graph only. Keep the inline forward path for custom graphs.
     bool halfResolutionFog{false};
+    FilmSettings film{};
+    // Compatibility override for ambiguous legacy custom stages. An explicit
+    // SceneRequirement::Full still wins.
+    bool rasterOnlyCustomStages{false};
+    bool hierarchicalReflections{false};
+    bool tileMotionBlur{false};
+    // Register offline material factors even with real-time ray lighting off.
+    // Does not enable per-frame ray scene extraction or hardware ray tracing.
+    bool retainOfflineMaterials{false};
+    // Preview using requested features. build_world resolves actual AA fallbacks
+    // and the runtime ray lighting switch before selecting the extraction scope.
+    bool requires_full_scene() const;
 
     bool valid_dynamic_resolution() const noexcept {
         const auto mode = antiAliasing.mode;
@@ -49,9 +62,18 @@ struct StandardRenderPipelineDesc {
 enum class QualityPreset { Low, Medium, High, Ultra };
 StandardRenderPipelineDesc quality_preset(QualityPreset preset);
 
+// Wall time on the calling thread. Ray submission includes any wait when
+// acquiring a slot. These figures are independent of graph GPU timestamps.
+// Motion includes gathering current poses. History measures indexing them
+// and any separate gathering needed for a custom motion stage.
+struct PipelineBuildTimes {
+    double extractionMs{}, raySubmitMs{}, shadowsMs{}, opaqueMs{}, motionMs{}, historyMs{};
+};
+
 // A complete forward/HDR/image/presentation path. Custom passes can instead
 // compose the same libraries directly through RenderFeatureGraphBuilder.
 class StandardRenderPipeline {
+    PipelineBuildTimes buildTimes_{};
     StandardRenderPipelineDesc description_;
     PbrMaterialLibrary materials_;
     RayLighting lighting_;
@@ -60,9 +82,19 @@ class StandardRenderPipeline {
     TemporalRenderHistory history_;
     TemporalRenderHistory exposureHistory_;
     ForwardRenderer forward_;
+    std::shared_ptr<detail::ShadowAtlasCache> shadowCache_;
     MotionVectorRenderer motion_;
     SkinningRenderer skinning_;
     RenderScene worldScene_;
+    RenderScene rayScene_;
+    bool ensure_targets(Renderer &);
+    std::vector<RenderPipelineStage> frame_stages() const;
+    bool build_frame(Renderer &, const RenderScene &, ResourceHandle, float,
+                     const RenderScene *rayScene, std::vector<RenderPipelineStage> stages);
+    std::vector<ParticleSystem3D *> particles_;
+    std::vector<OcclusionBox> occluders_;
+    std::size_t pendingParticles_{};
+    void finish_particles(bool submitted) noexcept;
     SkyRenderer sky_;
     ResourceHandle color_{}, depth_{}, shadow_{}, motionVectors_{};
     TextureDesc colorDescription_{}, depthDescription_{}, shadowDescription_{},
@@ -90,11 +122,21 @@ class StandardRenderPipeline {
         std::uint32_t vertex, index, material, firstIndex, indexCount;
         std::int32_t vertexOffset;
         bool skinned;
-        std::uint32_t frame;
+        Entity entity;
+        explicit ObjectHistory(const MeshRenderItem &mesh) noexcept
+            : transform(mesh.transform), vertex(mesh.vertexBuffer.id), index(mesh.indexBuffer.id),
+              material(mesh.material.id), firstIndex(mesh.firstIndex), indexCount(mesh.indexCount),
+              vertexOffset(mesh.vertexOffset), skinned(mesh.skinned), entity(mesh.entity) {}
     };
-    std::unordered_map<Entity, ObjectHistory, EntityHash> previousObjects_, pendingObjects_;
-    const math::Mat4 *previous_transform(const MeshRenderItem &) const noexcept;
-    void stage_objects(const RenderScene &);
+    struct HistoryTable {
+        std::vector<ObjectHistory> records;
+        std::vector<std::uint32_t> slots;
+        void clear() { records.clear(); slots.clear(); }
+        void begin(std::size_t count);
+        void index();
+        std::size_t slot(Entity entity) const noexcept;
+    } previousObjects_, pendingObjects_;
+    const math::Mat4 *previous_transform(const MeshRenderItem &, std::size_t &next) const noexcept;
     std::uint32_t jitterFrame_{0};
     math::Vec2 previousJitter_{}, pendingJitter_{};
     DisplayEncoding encoding_{DisplayEncoding::SDR};
@@ -128,12 +170,21 @@ class StandardRenderPipeline {
     bool set_stages(std::vector<RenderPipelineStage> stages,
                     std::vector<RenderFeatureGraphExecutor> executors = {});
     bool set_sky(const SkySettings &settings);
+    bool set_film(const FilmSettings &settings);
+    // Non-owning. Detach before destroying a system. Simulate once per built frame.
+    bool set_particles(std::vector<ParticleSystem3D *> systems);
+    // Rebuilt from current solid proxies before static-page extraction. Empty disables Hi-Z.
+    void set_occluders(std::vector<OcclusionBox> boxes) { occluders_=std::move(boxes); }
     // Live intensity changes keep geometry, temporal history and RT structures.
     bool set_bloom_intensity(float intensity);
     bool set_ray_intensities(float reflection, float specular, float indirect);
     void release(Renderer &renderer);
     const AntiAliasingSelection &anti_aliasing() const noexcept { return aa_; }
     const RayLightingStats &ray_lighting_stats() const noexcept { return lighting_.stats(); }
+    const RayLighting &ray_lighting() const noexcept { return lighting_; }
+    const RenderScene &world_scene() const noexcept { return worldScene_; }
+    ShadowReuseStats shadow_reuse_stats() const noexcept;
+    const PipelineBuildTimes &build_times() const noexcept { return buildTimes_; }
     // Toggle an already configured pass without recreating scene materials.
     void set_ray_lighting_active(bool active) noexcept { rayLightingActive_ = active; }
     bool dlss_active() const noexcept {

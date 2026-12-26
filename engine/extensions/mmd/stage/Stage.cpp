@@ -1,4 +1,5 @@
 #include "Stage.h"
+#include "shinkou/render/BuiltinShaders.h"
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -314,7 +315,8 @@ bool Stage::create(Renderer &r, StandardRenderPipeline &pipeline, World &world,
         mat.metallic = f.metal;
         mat.roughness = f.rough;
         mat.doubleSided = true;
-        const auto material = pipeline.create_material(r,mat);
+        // This stage has a fixed rig of 15 lights, below the tile threshold.
+        const auto material = pipeline.create_material(r, mat, {builtin_linear_pbr_fragment, {}, true});
         if (!material)
             return false;
         MeshRendererComponent item{vertices_,indices_,material,static_cast<std::uint32_t>(geo.faces[i].size())};

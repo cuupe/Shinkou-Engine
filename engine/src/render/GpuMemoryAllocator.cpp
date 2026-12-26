@@ -188,7 +188,8 @@ bool GpuMemoryAllocator::release(GpuAllocation allocation) noexcept {
         auto previous = std::prev(current);
         if (previous->first + previous->second == current->first) {
             previous->second += current->second;
-            current = block->freeRanges.erase(current);
+            block->freeRanges.erase(current);
+            current = previous;
         }
     }
     auto next = std::next(current);

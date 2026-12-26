@@ -8,6 +8,7 @@ class NullBackend final : public IRenderBackend {
     std::unordered_map<std::uint32_t, MaterialDesc> materials_;
     std::unordered_map<std::uint32_t, ResourceUsage> resourceUsages_;
     std::unordered_map<std::uint32_t, ResourceKind> resourceKinds_;
+    std::unordered_map<std::uint32_t, std::size_t> uniformSizes_;
     std::vector<bool> submittedQueueBatches_;
     std::string lastError_;
 
@@ -22,6 +23,7 @@ class NullBackend final : public IRenderBackend {
         capabilities_.supportsMultiDrawIndirect =
             api == BackendApi::DirectX12 || api == BackendApi::Vulkan;
         capabilities_.supportsIndirectFirstInstance = api == BackendApi::Null;
+        capabilities_.supportsUniformBufferRanges = api == BackendApi::Null;
         capabilities_.supportsBindless = false;
         capabilities_.supportsDedicatedComputeQueue = false;
         capabilities_.supportsDedicatedCopyQueue = false;
@@ -40,6 +42,8 @@ class NullBackend final : public IRenderBackend {
         ++stats_.resourceCreates;
         resourceUsages_[handle.id] = ResourceUsage::Unknown;
         resourceKinds_[handle.id] = handle.kind;
+        if (const auto *buffer = std::get_if<BufferDesc>(&description); buffer && buffer->uniformBuffer)
+            uniformSizes_[handle.id] = buffer->size;
         if (const auto *material = std::get_if<MaterialDesc>(&description))
             materials_[handle.id] = *material;
         return true;
@@ -52,6 +56,8 @@ class NullBackend final : public IRenderBackend {
             return false;
         }
         resourceKinds_[logical.id] = logical.kind;
+        if (const auto uniform = uniformSizes_.find(physical.id); uniform != uniformSizes_.end())
+            uniformSizes_[logical.id] = uniform->second;
         resourceUsages_[logical.id] = resourceUsages_[physical.id];
         return true;
     }
@@ -61,6 +67,7 @@ class NullBackend final : public IRenderBackend {
             return;
         ++stats_.resourceDestroys;
         materials_.erase(handle.id);
+        uniformSizes_.erase(handle.id);
         resourceUsages_.erase(handle.id);
         resourceKinds_.erase(handle.id);
     }
@@ -78,6 +85,10 @@ class NullBackend final : public IRenderBackend {
             return false;
         }
         return true;
+    }
+    bool exchange_texture_mips(ResourceHandle live, ResourceHandle next) override {
+        return live.kind == ResourceKind::Texture2D && next.kind == live.kind &&
+               resourceKinds_.count(live.id) && resourceKinds_.count(next.id);
     }
     bool update_texture(const TextureUpdate &update) override {
         if (!update.texture || update.texture.kind != ResourceKind::Texture2D ||
@@ -166,6 +177,18 @@ class NullBackend final : public IRenderBackend {
             if (count != 0)
                 ++stats_.descriptorBinds;
         }
+    }
+    bool bind_uniform_range(ResourceHandle buffer, std::uint32_t slot, std::uint32_t space,
+                            std::uint32_t offset, std::uint32_t size) override {
+        const auto uniform = uniformSizes_.find(buffer.id);
+        if (buffer.kind != ResourceKind::Buffer || uniform == uniformSizes_.end() ||
+            slot >= 16 || space >= 16 || !size || (offset | size) % 256 ||
+            offset > uniform->second || size > uniform->second - offset) {
+            lastError_ = "Null backend invalid constant buffer range";
+            return false;
+        }
+        ++stats_.descriptorBinds;
+        return true;
     }
     void draw_sprite(const SpriteDraw &) override {
         ++stats_.drawCalls;

@@ -35,6 +35,21 @@ int main() {
     assert(allocator.trim() == 1024);
     assert(allocator.stats(2).committedBytes == 0);
 
+    // Retire adjacent allocations in submission order. The second release
+    // either bridges the remaining tail or ends exactly at the block boundary.
+    for (const auto size : {16u, 32u}) {
+        GpuMemoryAllocator singleBlock({64, 64});
+        const auto left = singleBlock.allocate(size, 1, 1);
+        const auto right = singleBlock.allocate(size, 1, 1);
+        if (!left || !right || !singleBlock.release(left) || !singleBlock.release(right))
+            return 1;
+        const auto whole = singleBlock.allocate(64, 1, 1);
+        if (!whole || whole.blockId != left.blockId || whole.offset != 0) {
+            std::cerr << "Failed to coalesce adjacent GPU allocations of size " << size << '\n';
+            return 1;
+        }
+    }
+
     const std::vector<TransientResourceRequest> requests{
         {1, 256, 64, 0, 0, 2},
         {2, 128, 32, 0, 3, 4},

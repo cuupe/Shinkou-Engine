@@ -20,9 +20,8 @@ void parallel_chunks(jobs::JobSystem &system, Query &query, std::size_t grain, F
     const auto &list = query.chunks();
     if (list.empty())
         return;
-    system.parallel_for(list.size(), grain == 0u ? 1u : grain, [&list, &fn](std::size_t index) {
-        Chunk &chunk = *list[index];
-        fn(chunk, chunk.template data<Ts>()...);
+    system.parallel_for(list.size(), grain == 0u ? 1u : grain, [&](std::size_t index) {
+        query.visit(*list[index], [&](Chunk &chunk) { fn(chunk, chunk.data<Ts>()...); });
     });
 }
 
@@ -42,8 +41,9 @@ void parallel_chunks_recorded(jobs::JobSystem &system, Query &query, std::size_t
             const auto end = std::min(chunks.size(), begin + grain);
             auto &buffer = commands[partition];
             for (auto index = begin; index < end; ++index) {
-                auto &chunk = *chunks[index];
-                fn(chunk, buffer, chunk.template data<Ts>()...);
+                query.visit(*chunks[index], [&](Chunk &chunk) {
+                    fn(chunk, buffer, chunk.data<Ts>()...);
+                });
             }
         });
     } catch (...) {

@@ -20,9 +20,165 @@ void rotation_roundtrip(math::Vec3 degrees) {
             require(near(math::Rotate(q,axis),math::Rotate(r,axis),0.0015f),"Euler XYZ orientation round-trip failed");
     }
 }
+
+struct InspectorProbe final : Component {
+    static constexpr bool allowMultiple = true;
+    enum class Mode { Idle = -2, Follow = 7 };
+    Mode mode{Mode::Idle};
+    math::Vec4 weights{};
+    Color tint{};
+    ObjectRef target{};
+    AssetRef icon{};
+    PropertyArray items{};
+    void define_properties(PropertyBuilder &builder) override {
+        builder.add_enum("mode", &mode, {{-2, "Idle"}, {7, "Follow"}});
+        builder.add("weights", &weights);
+        builder.add("tint", &tint);
+        builder.add("target", &target);
+        builder.add("icon", &icon);
+        builder.add("items", &items);
+    }
+};
+
+void multiple_instance_edits() {
+    World world;
+    require(world.register_component_type<InspectorProbe>("InspectorProbe"), "probe registration");
+    EditorLayer editor;
+    editor.execute_command(EditorCommand::CreateEmpty, {}, world);
+    const auto owner = [&]() -> GameObject & {
+        auto *selected = world.find_object(editor.layout().selectedObject);
+        require(selected != nullptr, "inspector owner disappeared");
+        return *selected;
+    };
+    auto &child = owner().create_child("Target");
+    for (int i = 0; i < 2; ++i)
+        editor.execute_command(EditorCommand::AddComponent, "InspectorProbe", world);
+    auto probes = owner().get_components<InspectorProbe>();
+    require(probes.size() == 2, "repeatable inspector component rejected");
+    const auto first = std::to_string(probes.front()->id()) + ":";
+    const auto second = std::to_string(probes.back()->id()) + ":";
+    EditorUiModel model;
+    model.select_object(owner().id());
+    model.set_object_filter("does not match anything");
+    model.sync(world);
+    const auto field = [&](const std::string &id) -> const EditorInspectorField & {
+        for (const auto &f : model.inspector_fields())
+            if (f.id == id)
+                return f;
+        throw std::runtime_error("missing inspector field " + id);
+    };
+    require(field("enabled:" + std::to_string(probes[1]->id())).instanceNumber == 2,
+            "repeated groups are indistinguishable");
+    const auto choices = field(first + "mode").choices;
+    require(choices && choices->size() == 2 && choices->at(0).value == "-2" &&
+                choices->at(1).label == "Follow", "enum values not bound to labels");
+    const auto targets = field(first + "target").choices;
+    require(targets && targets == field(second + "target").choices && targets->size() == 3 &&
+                targets->front().value == "0", "reference targets filtered or missing");
+    child.set_name("Renamed");
+    model.sync(world);
+    require(field(first + "target").choices != targets &&
+                field(first + "target").choices->back().label.find("Renamed") != std::string::npos,
+            "renamed target left stale options");
+
+    const auto command = [&](EditorCommand cmd) { editor.execute_command(cmd, {}, world); };
+    require(editor.edit_inspector_value(first + "mode", EnumValue{7}) &&
+                !editor.edit_inspector_value(first + "mode", EnumValue{3}), "enum validation");
+    command(EditorCommand::Undo);
+    require(probes.front()->mode == InspectorProbe::Mode::Idle, "undo targeted wrong instance");
+    command(EditorCommand::Redo);
+    require(probes.front()->mode == InspectorProbe::Mode::Follow &&
+                probes.back()->mode == InspectorProbe::Mode::Idle, "redo targeted wrong instance");
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    require(editor.edit_inspector_value(second + "weights", math::Vec4{1, 2, 3, 4}) &&
+                editor.edit_inspector_value(second + "tint", Color{1, 0, 0, .5f}) &&
+                editor.edit_inspector_value(second + "icon", AssetRef{"assets/icon.png"}) &&
+                !editor.edit_inspector_value(second + "weights", math::Vec4{0, 0, 0, invalid}) &&
+                !editor.edit_inspector_value(second + "tint", Color{0, 0, 0, invalid}) &&
+                !editor.edit_inspector_value(first + "target", ObjectRef{99999}) &&
+                !editor.edit_inspector_value(first + "items", PropertyArray{{ObjectRef{99999}}}),
+            "new property types or invalid value handling failed");
+    require(editor.edit_inspector_value(first + "target", ObjectRef{child.id()}) &&
+                editor.edit_inspector_value(first + "items",
+                    PropertyArray{{std::string("tag"), ObjectRef{child.id()}, ObjectRef{}}}),
+            "reference edits rejected");
+    command(EditorCommand::CreateChild);
+    command(EditorCommand::Undo);
+    probes = owner().get_components<InspectorProbe>();
+    require(probes.size() == 2 && owner().children().size() == 1 &&
+                probes[1]->weights.w == 4 && probes[1]->tint.a == .5f &&
+                probes[1]->icon.uri == "assets/icon.png", "structural undo lost typed instance data");
+    const auto restoredChild = owner().children().front()->id();
+    command(EditorCommand::Undo);
+    command(EditorCommand::Undo);
+    require(probes[0]->items.values.empty() && !probes[0]->target.id, "reference undo failed");
+    command(EditorCommand::Redo);
+    command(EditorCommand::Redo);
+    require(probes[0]->target.id == restoredChild && probes[0]->items.values.size() == 3 &&
+                std::get<ObjectRef>(probes[0]->items.values[1]).id == restoredChild &&
+                !std::get<ObjectRef>(probes[0]->items.values[2]).id, "stale reference in redo");
+    require(editor.edit_inspector_value("enabled:" + std::to_string(probes[0]->id()), false),
+            "instance disable failed");
+    require(owner().remove_component(*probes[0]), "could not remove instance");
+    probes[1]->set_enabled(false);
+    command(EditorCommand::Undo);
+    require(!probes[1]->enabled(), "old edit redirected to sibling after removal");
+
+    auto *tags = owner().add_component<components::TagComponent>();
+    require(tags != nullptr, "tag fixture missing");
+    const auto tagField = std::to_string(tags->id()) + ":tags";
+    require(!editor.edit_inspector_list_item(tagField, 0, std::nullopt) &&
+                !editor.edit_inspector_list_item(tagField, 1, std::string("missing")) &&
+                editor.edit_inspector_list_item(tagField, 0, std::string("enemy")) &&
+                editor.edit_inspector_list_item(tagField, 1, std::string("boss")) &&
+                editor.edit_inspector_list_item(tagField, 0, std::string("elite")) &&
+                !editor.edit_inspector_list_item(tagField, 0, std::string("boss")) &&
+                !editor.edit_inspector_list_item(tagField, 0, ObjectRef{}) &&
+                tags->tags() == std::vector<std::string>{"elite", "boss"},
+            "tag insertion, replacement or duplicate rejection failed");
+    require(editor.edit_inspector_list_item(tagField, 0, std::nullopt) &&
+                editor.edit_inspector_list_item(tagField, 0, std::nullopt) &&
+                tags->tags().empty(), "tag removal down to an empty list failed");
+    command(EditorCommand::Undo);
+    require(tags->tags() == std::vector<std::string>{"boss"}, "tag removal undo failed");
+    command(EditorCommand::Redo);
+    require(tags->tags().empty(), "tag removal redo failed");
+
+    auto *a = owner().add_component<components::AudioSourceComponent>();
+    auto *b = owner().add_component<components::AudioSourceComponent>();
+    require(a && b, "audio sources missing");
+    model.select_object(owner().id());
+    model.set_audio_transport_state(a->id(), "Playing");
+    model.sync(world, {{b->id(), EditorAudioTransport{"Paused", 2, 6, true, true}}});
+    require(field(std::to_string(a->id()) + ":audioTransport").value == "Playing" &&
+                field(std::to_string(b->id()) + ":audioTransport").value == "Paused" &&
+                field(std::to_string(b->id()) + ":audioTimeline").value == "2.00 / 6.00 s",
+            "audio transport state leaked between sources");
+    a->clipPath = "audio/steps.wav";
+    b->clipPath = "audio/dialog.wav";
+    const auto remove = [&](ComponentId id) {
+        editor.execute_command(EditorCommand::RemoveComponent, std::to_string(id), world);
+    };
+    auto *foreign = owner().children().front()->add_component<components::AudioSourceComponent>();
+    remove(owner().transform_component()->id());
+    remove(foreign->id());
+    require(owner().transform_component() && owner().children().front()->has_component<components::AudioSourceComponent>(),
+            "removal accepted a required or foreign instance");
+    remove(a->id());
+    require(owner().get_component<components::AudioSourceComponent>() == b, "removed the wrong instance");
+    command(EditorCommand::Undo);
+    const auto restored = owner().get_components<components::AudioSourceComponent>();
+    require(restored.size() == 2 && restored[0]->clipPath == "audio/steps.wav" &&
+                restored[1]->clipPath == "audio/dialog.wav", "component removal undo lost order");
+    command(EditorCommand::Redo);
+    require(owner().get_components<components::AudioSourceComponent>().size() == 1 &&
+                owner().get_component<components::AudioSourceComponent>()->clipPath == "audio/dialog.wav",
+            "component removal redo lost the remaining instance");
+}
 }
 int main(int argc,char**) {
     try {
+        multiple_instance_edits();
         std::mt19937 random(0x58a3);std::uniform_real_distribution<float> angle(-720,720);
         for(int i=0;i<12000;++i)rotation_roundtrip({angle(random),angle(random),angle(random)});
         for(float y:{-90.001f,-90.0f,-89.999f,89.999f,90.0f,90.001f})

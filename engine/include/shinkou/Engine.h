@@ -4,6 +4,7 @@
 #include "shinkou/assets/AssetSystem.h"
 #include "shinkou/audio/AudioSceneSystem.h"
 #include "shinkou/audio/AudioSystem.h"
+#include "shinkou/components/PhysicsComponents.h"
 #include "shinkou/coroutines/Scheduler.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/input/InputSystem.h"
@@ -66,6 +67,8 @@ class Engine {
 #endif
     render::Renderer renderer_;
     std::unique_ptr<physics::IPhysicsWorld> physics_;
+    // Destroy component bodies before their owning backend.
+    std::unique_ptr<components::PhysicsSceneSystem> physicsScene_;
     audio::AudioSystem audio_;
     audio::AudioSceneSystem audioScene_;
     network::NetworkSystem network_;
@@ -167,6 +170,9 @@ class Engine {
     }
     bool physics_enabled() const noexcept {
         return physics_ != nullptr;
+    }
+    components::PhysicsSceneSystem *physics_scene() noexcept {
+        return physicsScene_.get();
     }
 };
 } // namespace shinkou

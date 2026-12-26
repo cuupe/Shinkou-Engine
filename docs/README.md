@@ -6,6 +6,7 @@
 
 - [公共数据契约](runtime/CoreArchitecture.md) · [平台接口](runtime/Platform.md) · [数学库](runtime/MathEngineeringWorkflow.md)
 - [场景与游戏对象](runtime/GameObjectSystem.md) · [反射](runtime/Reflection.md) · [C# 脚本](../engine/scripting/README.md)
+- [游戏组件开发计划、接入示例和性能基准](runtime/ComponentDevelopment.md)
 - [ECS 块存储](runtime/EcsChunkStorage.md) · [ECS 调度](runtime/EcsRuntimeOptimization.md) · [任务系统](runtime/Jobs.md)
 - [协程](runtime/Coroutines.md) · [日志](runtime/Logging.md) · [性能采集](runtime/Profiling.md)
 

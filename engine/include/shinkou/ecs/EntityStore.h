@@ -84,8 +84,18 @@ class EntityStore {
     const std::vector<Archetype *> &archetypes() const noexcept {
         return archetypeList_;
     }
+    // A chunk can stay alive while one of its entity indices is recycled.
+    // Check this stamp before reusing cached valid(Entity) decisions.
+    std::uint64_t entity_lifetime_version() const noexcept {
+        return entityLifetimeVersion_;
+    }
     std::uint64_t structure_version() const noexcept {
         return structureVersion_;
+    }
+    // Take a checkpoint between jobs. Writable references must be reacquired
+    // after a checkpoint, or the caller must explicitly mark the column dirty.
+    ChangeVersion change_version() const noexcept {
+        return allocator_.change_version();
     }
     std::size_t chunk_count() const noexcept {
         return allocator_.live_chunks();
@@ -97,68 +107,95 @@ class EntityStore {
         return in.chunk && in.chunk->archetype->has(type_id<T>());
     }
 
-    template <class T> T *try_get(Entity entity) noexcept {
+    template <class T> bool is_enabled(Entity entity) const noexcept {
+        static_assert(is_enableable_v<T>);
+        const auto in = locate(entity);
+        return in.chunk && in.chunk->is_enabled(type_id<T>(), in.index);
+    }
+    template <class T> bool set_enabled(Entity entity, bool enabled) noexcept {
+        static_assert(is_enableable_v<T>);
+        const auto in = locate(entity);
+        return in.chunk && in.chunk->set_enabled(type_id<T>(), in.index, enabled);
+    }
+
+    template <class T> ComponentAccess<T> *try_get(Entity entity) noexcept {
         const auto in = locate(entity);
         if (!in.chunk)
             return nullptr;
-        const auto offset = in.chunk->archetype->offset(type_id<T>());
-        if (offset == 0u)
-            return nullptr;
-        return reinterpret_cast<T *>(in.chunk->bytes() + offset + in.index * sizeof(T));
+        if constexpr (is_shared_v<T>) {
+            return in.chunk->shared<T>();
+        } else if constexpr (std::is_empty_v<T>) {
+            return in.chunk->archetype->has(type_id<T>()) ? &detail::tag_instance<T>() : nullptr;
+        } else {
+            auto *array = in.chunk->data<T>();
+            return array ? array + in.index : nullptr;
+        }
     }
 
     template <class T> const T *try_get(Entity entity) const noexcept {
-        return const_cast<EntityStore *>(this)->try_get<T>(entity);
+        return const_cast<EntityStore *>(this)->try_get<const T>(entity);
     }
 
-    template <class T> T &get(Entity entity) {
-        T *value = try_get<T>(entity);
+    template <class T> ComponentAccess<T> &get(Entity entity) {
+        auto *value = try_get<T>(entity);
         assert(value && "component not present on entity");
         return *value;
     }
 
     template <class T> const T &get(Entity entity) const {
-        return const_cast<EntityStore *>(this)->template get<T>(entity);
+        return const_cast<EntityStore *>(this)->template get<const T>(entity);
     }
 
-    template <class T, class... Args> T &emplace(Entity entity, Args &&...args) {
+    template <class T, class... Args> ComponentAccess<T> &emplace(Entity entity, Args &&...args) {
+        static_assert(!std::is_const_v<T>);
         assert(valid(entity));
         const auto in = table_[entity.id];
         const auto type = type_id<T>();
-        if (in.chunk && in.chunk->archetype->has(type)) {
-            T *existing = reinterpret_cast<T *>(
-                in.chunk->bytes() + in.chunk->archetype->offset(type) + in.index * sizeof(T));
-            existing->~T();
-            ::new (static_cast<void *>(existing)) T(std::forward<Args>(args)...);
-            return *existing;
-        }
-
-        Archetype &target = archetype_plus(*in.chunk->archetype, type);
+        const bool present = in.chunk->archetype->has(type);
+        Archetype &target = present ? *in.chunk->archetype : archetype_plus(*in.chunk->archetype, type);
         std::uint32_t targetIndex = 0;
-        Chunk *targetChunk = acquire_slot(target, targetIndex);
-        T *slot = reinterpret_cast<T *>(targetChunk->bytes() + target.offset(type) +
-                                        targetIndex * sizeof(T));
-        ::new (static_cast<void *>(slot)) T(std::forward<Args>(args)...);
-
-        copy_shared(*in.chunk, in.index, *targetChunk, targetIndex, kInvalidTypeId);
-        targetChunk->entities()[targetIndex] = entity;
-        destroy_slot(*in.chunk, in.index);
-        release_slot(*in.chunk, in.index);
-        table_[entity.id] = {targetChunk, targetIndex};
-        return *slot;
+        if constexpr (is_shared_v<T>) {
+            const T value(std::forward<Args>(args)...);
+            if (present && *in.chunk->shared<T>() == value)
+                return *in.chunk->shared<T>();
+            auto *chunk = acquire_slot(target, targetIndex, in.chunk, type, &value);
+            migrate(entity, in, *chunk, targetIndex);
+            return *chunk->template shared<T>();
+        } else if constexpr (std::is_empty_v<T>) {
+            // Tags have no array. Never construct one at offset zero (the header).
+            if (!present) {
+                auto *chunk = acquire_slot(target, targetIndex, in.chunk);
+                migrate(entity, in, *chunk, targetIndex);
+            }
+            return detail::tag_instance<T>();
+        } else {
+            if (present) {
+                auto *existing = in.chunk->data<T>() + in.index;
+                // A constructor argument may refer to the old component.
+                T replacement(std::forward<Args>(args)...);
+                existing->~T();
+                return *::new (existing) T(std::move_if_noexcept(replacement));
+            }
+            auto *chunk = acquire_slot(target, targetIndex, in.chunk);
+            auto *slot = chunk->bytes() + target.offset(type) + targetIndex * sizeof(T);
+            auto *component = ::new (slot) T(std::forward<Args>(args)...);
+            migrate(entity, in, *chunk, targetIndex);
+            return *component;
+        }
     }
 
-    template <class T, class... Args> T &emplace_or_replace(Entity entity, Args &&...args) {
+    template <class T, class... Args> ComponentAccess<T> &emplace_or_replace(Entity entity, Args &&...args) {
         return emplace<T>(entity, std::forward<Args>(args)...);
     }
 
     template <class T> void set(Entity entity, const T &value) {
-        T *slot = try_get<T>(entity);
-        if (slot) {
-            *slot = value;
-        } else {
-            emplace<T>(entity, value);
+        if constexpr (!is_shared_v<T>) {
+            if (auto *slot = try_get<T>(entity)) {
+                *slot = value;
+                return;
+            }
         }
+        emplace<T>(entity, value);
     }
 
     template <class T> void remove(Entity entity) {
@@ -171,13 +208,8 @@ class EntityStore {
         Archetype &target = archetype_minus(*in.chunk->archetype, type);
 
         std::uint32_t targetIndex = 0;
-        Chunk *targetChunk = acquire_slot(target, targetIndex);
-        copy_shared(*in.chunk, in.index, *targetChunk, targetIndex, type);
-        targetChunk->entities()[targetIndex] = entity;
-
-        destroy_slot(*in.chunk, in.index);
-        release_slot(*in.chunk, in.index);
-        table_[entity.id] = {targetChunk, targetIndex};
+        Chunk *targetChunk = acquire_slot(target, targetIndex, in.chunk);
+        migrate(entity, in, *targetChunk, targetIndex);
     }
 
     // ---- queries --------------------------------------------------------
@@ -215,10 +247,13 @@ class EntityStore {
 
     std::uint32_t allocate_entity_index() noexcept;
     Archetype &find_or_create_archetype_sorted(std::vector<TypeId> types);
-    Chunk *acquire_slot(Archetype &archetype, std::uint32_t &index) noexcept;
+    Chunk *acquire_slot(Archetype &archetype, std::uint32_t &index,
+                        const Chunk *source = nullptr, TypeId overrideId = kInvalidTypeId,
+                        const void *value = nullptr) noexcept;
+    Chunk *acquire_shared(Archetype &archetype, const Chunk *source,
+                          TypeId overrideId, const void *value) noexcept;
     void release_slot(Chunk &chunk, std::uint32_t index) noexcept;
-    void copy_shared(Chunk &source, std::uint32_t sourceIndex, Chunk &target,
-                     std::uint32_t targetIndex, TypeId skip) noexcept;
+    void migrate(Entity entity, EntityInChunk in, Chunk &target, std::uint32_t targetIndex) noexcept;
     void destroy_slot(Chunk &chunk, std::uint32_t index) noexcept;
     Archetype &archetype_plus(Archetype &base, TypeId add);
     Archetype &archetype_minus(Archetype &base, TypeId remove);
@@ -235,6 +270,7 @@ class EntityStore {
     std::size_t aliveCount_{0};
     std::uint32_t nextIndex_{1};
     std::uint64_t structureVersion_{1};
+    std::uint64_t entityLifetimeVersion_{1};
 };
 
 } // namespace shinkou::ecs

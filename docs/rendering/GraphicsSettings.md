@@ -45,17 +45,17 @@ DX12 要求 DXR 1.1 和 Shader Model 6.5。Vulkan 需要 1.2、支持计算的�
 
 - `rayGI` 可独立于 `rayReflections` 开启。实时路径每帧为 12×8×12 个探针各发出 64 条球面分布的射线。射线拾取自发光、环境色和命中表面的直接照明，直接照明还会检查通往光源的遮挡。使用一阶球谐系数和三线性插值，按接收表面的法线、基础色和金属度计算漫反射。统计中的 `indirect` 只计探针发出的 73728 条射线。关闭 GI 或强度为零可跳过探针调度。
 - 可在 C++ 里设置 `probeCenter` 和三轴均为正的 `probeHalfExtent`，将采样区固定在需要照明的游戏空间。默认半尺寸全零，使用可追踪几何的包围盒。场外查询钳制到边界。稀疏探针只能近似一次间接光，插值可能跨越薄墙，镜面命中点会对有贡献且开启 `castsShadow` 的光源追踪遮挡射线。大范围关卡应控制采样区大小。
-- 前向阴影图的 8 个槽位先分配给投影平行光的级联，其余按照场景顺序分给开启投影且有效的聚光灯。没有投影平行光时，聚光灯可以使用全部槽位。主光使用 4×4 深度比较过滤，聚光灯和体积雾使用 2×2 深度比较过滤。点光源和超出槽位预算的灯仍无局部阴影。
-- 默认按相机视锥分级，在以世界原点为基准的光源坐标中对齐阴影纹素。固定场地可在 C++ 中设置 `ShadowSettings::cascadeCount=1`、`focusCenter` 和正值 `focusRadius`，让单级主光投影固定于指定区域，深度范围跟随该区域，接收相机使用完整的远裁剪距离。此时若总共使用 5 至 8 个槽位，主光占 4×4 图集网格左上方的 2×2 区域，其他槽位各占一格。默认半径为 0，使用原有的相机距离设置。
+- `shadowTiles` 控制图集预算，默认 24。先给投影平行光分配级联，其余按提取顺序分给有效的聚光灯和点光源。每个聚光灯占一格，点光源按 +X、−X、+Y、−Y、+Z、−Z 连续占六格。遇到放不下的点光源时保留其照明，继续为后续聚光灯寻找空位。主光使用 4×4 深度比较过滤，局部光和体积雾使用 2×2 过滤。
+- 默认按相机视锥分级，在以世界原点为基准的光源坐标中对齐阴影纹素。固定场地可在 C++ 中设置 `ShadowSettings::cascadeCount=1`、`focusCenter` 和正值 `focusRadius`，让单级主光投影固定于指定区域，深度范围跟随该区域，接收相机使用完整的远裁剪距离。此时若总共使用 5 至 13 个槽位，主光占 4×4 图集网格左上方的 2×2 区域，其他槽位各占一格。默认半径为 0，使用原有的相机距离设置。
 - C++ 选项 `StandardRenderPipelineDesc::smaaAfterMsaa` 和 `fxaaAfterMsaa` 均默认关闭。实际启用 MSAA 时可追加其中一种呈现滤波，两者同时开启时优先使用 SMAA。阈值沿用 `smaaThreshold`、`fxaaThreshold` 和 `fxaaMinThreshold`。PBR 的多采样裁剪材质会输出样本覆盖掩码，深度和阴影仍按裁剪阈值处理。相关 C++ 结构布局已变化，需重新编译调用模块。
 - `StandardRenderPipeline` 在相机可用、局部灯有效且 `RenderView::fog.density` 为正时，对使用内置 PBR 材质的标准不透明场景集中计算雾。默认的 `fog_full` 读取原尺寸深度，每个可见像素只积分一次并立即合成，无需半分辨率中间纹理。只有平行光时跳过此局部雾通道。
 - C++ 和 JSON 选项 `halfResolutionFog` 默认关闭。开启后，`fog_integrate` 用半宽半高的 RGBA16F 纹理保存散射和透射率，`fog_resolve` 按原尺寸深度重建。两个模式都在光追合成后执行。独立前向渲染、自定义阶段或执行器、混用外部材质和包含精灵的场景保留逐材质路径。
 - TAA 和 TAAU 按同一个像素读取当前深度和运动矢量。重投影时先逐个检查相邻历史像素的深度，再混合通过检查的颜色。TAAU 根据各自的纹理尺寸定位输入像素与历史像素。
 - 光滑表面接受 1–4 个稳定采样，用于单次镜面反射。对光泽明显的表面，每像素至多另发一条可见性射线，检验最强局部高光的遮挡。按材质范围建立几何描述，不透明三角形由硬件直接求交，镂空材质保留逐候选透明度测试。等分辨率合成使用中心及上下左右共 5 个深度引导采样，较低分辨率可用 4×4 采样重建。原有 CPU、DXR 和 Vulkan 的参考积分器仍可用于间接光和交叉校验。
-- 目前支持保留 CPU 副本的 `PbrMeshVertex` 及 16 或 32 位三角形索引，可处理非均匀缩放、分段索引、变形顶点和相机外几何。硬件光追跳过未登记的材质。将材质的 `visibleInRays` 设为 `false` 可从光追场景排除该几何体，`castsShadow` 单独控制阴影贴图投射。需要先将实例化绘制展开为独立变换。基础色与裁剪使用 256×256 静态 RGBA8 或 BGRA8 纹理页，最多 256 页。动态纹理更新、半透明折射及复杂材质图仍有限制。
-- 顶点和索引不变时复用加速结构。顶点数、索引、材质分段和不透明标记保持一致时，动态网格可以原地更新底层加速结构。连续更新 59 次后，下次几何变化会完整重建。拓扑变化会立即触发重建。几何和反射贴图图集使用本地显存。每帧仍有 CPU 场景收集和上传，超大场景应实测时间与显存开销。
+- 目前支持保留 CPU 副本的 `PbrMeshVertex` 及 16 或 32 位三角形索引，可处理非均匀缩放、分段索引、变形顶点和相机外几何。硬件光追跳过未登记的材质。将材质的 `visibleInRays` 设为 `false` 可从光追场景排除该几何体，`castsShadow` 单独控制阴影贴图投射。需要先将实例化绘制展开为独立变换。基础色与裁剪使用 256×256 的 RGBA8 或 BGRA8 纹理页，最多 256 页。通过 `Renderer` 更新保留的 CPU 纹理副本后，同一句柄的图集页会重新采样。仅在 GPU 端写入的纹理、半透明折射及复杂材质图仍有限制。
+- 顶点和索引不变时复用加速结构。顶点数、索引、材质分段和不透明标记保持一致时，动态网格可以原地更新底层加速结构。连续更新 59 次后，下次几何变化会完整重建。拓扑变化会立即触发重建。几何和反射贴图图集使用本地显存。[独立光追场景](SceneExtraction.md) 的绘制、资源和材质版本匹配时跳过几何收集。相机与灯光参数逐帧更新。动态几何仍可能触发全量收集，超大场景应实测时间与显存开销。
 - 在标准管线中，DX11 合成端和 DX12 光追队列通过 [共享资源](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createsharedhandle) 和 [队列等待](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_3/nf-d3d11_3-id3d11devicecontext4-wait) 交换半精度 HDR 图。在合成前复制到图内纹理，后续光追等待读取结束的信号。CPU 仅在复用上传资源、显式查询统计和销毁时等待尚未完成的光追任务。DX11 不可共享时回退到整图回读。
-- DX12 和 Vulkan 复用呈现设备的图形队列。渲染图的 `ray_lighting_transfer` 将结果缓冲区复制到 RGBA16F 纹理，接着由 `ray_lighting` 采样合成。GPU 传递图像时 `ray_lighting_stats().gpuTransfer` 为真。CPU 侧每个 8×8 线程组只接收 16 字节统计数据，显式查询统计可能等待 GPU。直接调用 `RayLighting::render` 且未请求图传递时仍同步返回像素。相关 C++ 结构布局已变化，应同步重编调用模块。
+- DX12 和 Vulkan 复用呈现设备的图形队列。`ray_lighting` 直接读取光追输出缓冲区的半精度颜色和深度，省去原来的整图复制。行跨度按 32 个像素对齐，合成阶段按实际图像尺寸检查边界。GPU 传递图像时 `ray_lighting_stats().gpuTransfer` 为真。CPU 侧每个 8×8 线程组只接收 16 字节统计数据，显式查询统计可能等待 GPU。直接调用 `RayLighting::render` 且未请求图传递时仍同步返回像素。相关 C++ 结构布局已变化，应同步重编调用模块。
 
 ## 配置字段
 
@@ -88,11 +88,19 @@ DX12 要求 DXR 1.1 和 Shader Model 6.5。Vulkan 需要 1.2、支持计算的�
 | `rayReflectionStrength`、`rayIndirectStrength` | 分别控制反射和间接光的强度，0–16，默认 1 |
 | `anisotropy` | 1–16 的整数。PBR 材质采样。Vulkan 按物理设备上限限制 |
 | `depthPrepass`、`shadows` | 布尔开关 |
-| `shadowAtlas`、`shadowCascades`、`shadowDistance` | 阴影图集边长 128–16384，级联 1–8，距离 1–100000 |
+| `reuseStaticAtlas` | 默认开启。标准阶段序列对静态投影者和阴影图集做[跨帧复用](ShadowReuse.md)，任一区失效即重绘整图 |
+| `retainOfflineMaterials` | 默认关闭。只在创建材质时登记 PBR 参数，允许未启用实时光追的管线[导出离线快照](OfflineSnapshot.md) |
+| `shadowAtlas`、`shadowCascades`、`shadowTiles`、`shadowDistance` | 图集边长 128–16384，级联 1–8，总槽位 1–24，距离 1–100000 |
+| `dofFocusDistance`、`dofHalfRange` | 对焦距离 0.001–1000000，对焦范围半宽 0–1000000，单位与场景一致 |
+| `dofRadius`、`dofAperture`、`dofSamples` | 最大模糊半径 0–64 像素，光圈强度 0–64，采样数 1–64。半径默认为 0，关闭景深 |
+| `vignette`、`chromaticAberration` | 暗角强度 0–1，色差 0–32 像素，均默认关闭。分级调色表通过 [FilmSettings](VfxPipeline.md) 绑定线性纹理 |
 | `sky`、`skyIntensity` | 天空开关和 0–100 强度 |
 | `ssao`、`ssr`、`bloom`、`taa`、`motionBlur` | 环境光遮蔽、反射、泛光、时域抗锯齿和运动模糊。单独关闭 SSAO 会同步关闭 SSR，单独开启 SSR 会同步开启 SSAO。显式指定互相冲突的值会报错 |
+| `hierarchicalReflections` | SSR 启用时，允许单采样内置 PBR 输出表面数据并使用四级最小深度。MSAA 和不兼容材质保留原路径 |
+| `tileMotionBlur` | 运动模糊启用时，允许从相邻的 16×16 速度块获取高速物体的运动范围 |
+| `layeredDof` | 有非零光圈和半径时启用半分辨率前后景分离。以上三个增强开关由 Ultra 预设默认启用，见[屏幕效果和测试](ScreenEffects.md) |
 | `autoExposure`、`metering`、`exposureEV` | 自动曝光开关，`average` 或 `histogram`，补偿 −16 到 +16 EV。关闭自动曝光时直接按 2 的 EV 次幂调整亮度 |
-| `toneMapper` | SDR 使用 `aces` 拟合曲线、`reinhard` 或 `linear` |
+| `toneMapper` | SDR 可用 `aces` 拟合曲线、`reinhard`、`linear` 或 `pbrNeutral`。最后一项在场景线性空间应用 PBR Neutral 曲线，沿用统一的 sRGB 编码。HDR 输出仍按显示设备映射 |
 | `sharpness`、`contrast`、`saturation` | 锐化 0–1，对比度和饱和度 0–2 |
 | `hdr`、`paperWhiteNits`、`peakNits` | 请求 HDR。纸白 80–500 nit，峰值 80–10000 nit 且不低于纸白。请按显示器能力设置 |
 
@@ -184,7 +192,7 @@ NGX 先查询硬件支持和推荐输入尺寸。DLSS 或 DLAA 取代默认 TAA�
 未安装模块、硬件不支持或尺寸不可用时按配置使用 TAA 或普通缩放。运行中求值失败会使该帧失败，
 后续帧停用 DLSS。Windows 驱动清理超过两秒时会输出警告，由后台继续持有设备与模块，
 清理完成前同一进程不再加载 NGX。驱动持续阻塞时资源可能保留到进程退出。
-仅接入超分辨率和 DLAA。帧生成、光线重建未接入。DLSS 5 仅保留枚举位置，无配置值或执行路径。
+标准管线自动选择超分辨率或 DLAA。D3D12 的帧生成和光线重建需要可选 [NGX V2 接口](../../engine/dlss/README.md) 与显式渲染图阶段。程序需提供对应输入、历史重置和插帧呈现调度。图形配置不会自动打开这两项。DLSS 5 仅保留枚举位置。
 
 ## 验证
 

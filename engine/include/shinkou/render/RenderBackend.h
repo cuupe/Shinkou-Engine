@@ -36,6 +36,8 @@ struct RenderBackendConfig {
     bool enableDlss{false};
     AdapterFilter adapter{};
     bool enableRayTracing{false};
+    // Explicit APIs keep each slot's upload storage, query data and retirement fence separate.
+    std::uint32_t framesInFlight{2};
 };
 
 // Editor viewport coordinates are physical client pixels with a top-left
@@ -168,6 +170,9 @@ struct RenderCapabilities {
     bool supportsIndirectFirstInstance{false};
     // A compute pass can write a storage buffer used directly as a vertex stream.
     bool supportsComputeSkinning{false};
+    // Graphics b3, space 0. One 256-byte record in a page up to 64 KiB.
+    bool supportsUniformBufferRanges{false};
+    std::uint32_t framesInFlight{1};
 };
 
 struct RenderPassCounters {
@@ -265,6 +270,9 @@ class IRenderBackend {
     virtual bool update_texture(const TextureUpdate &) {
         return false;
     }
+    // Called between frames with two independent sampled BC images.
+    // The old image is retired through the temporary handle after success.
+    virtual bool exchange_texture_mips(ResourceHandle, ResourceHandle) { return false; }
     // Readback is an explicit diagnostic/editor operation. Backends should
     // use an appropriate staging resource and enforce request.maxBytes. Call
     // outside a recording frame unless supportsInPassTextureReadback is set.
@@ -412,6 +420,10 @@ class IRenderBackend {
         (void)buffer;
         (void)slot;
         (void)space;
+    }
+    virtual bool bind_uniform_range(ResourceHandle, std::uint32_t /*slot*/, std::uint32_t /*space*/,
+                                    std::uint32_t /*byteOffset*/, std::uint32_t /*byteSize*/) {
+        return false;
     }
     virtual void draw_sprite(const SpriteDraw &draw) = 0;
     virtual void draw_mesh(const MeshDraw &draw) = 0;

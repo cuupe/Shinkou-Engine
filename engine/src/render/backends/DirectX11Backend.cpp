@@ -1,5 +1,8 @@
 #if defined(SHINKOU_PLATFORM_WINDOWS)
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <array>
+#include <cstring>
 #include "Dx11TransferTarget.h"
 #include <d3d11sdklayers.h>
 #include <d3dcompiler.h>
@@ -54,9 +57,14 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         UINT stride{0};
         bool indexBuffer{false};
         bool constantBuffer{false};
+        bool dynamicConstant{false};
+        bool hasAliases{false};
+        ID3D11Buffer *uploadPage{};
+        UINT structuredCapacity{}; // bytes, private to complete transient SRV uploads
         std::size_t logicalSize{0};
         std::size_t size{0};
         DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+        TextureFormat uploadFormat{TextureFormat::Unknown};
         std::uint32_t width{1};
         std::uint32_t height{1};
         std::uint32_t mipLevels{1};
@@ -79,12 +87,16 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
               shaderBytecode(std::move(other.shaderBytecode)), blendState(other.blendState),
               depthState(other.depthState), rasterState(other.rasterState), stride(other.stride),
               indexBuffer(other.indexBuffer), constantBuffer(other.constantBuffer),
+              dynamicConstant(other.dynamicConstant), hasAliases(other.hasAliases),
+              uploadPage(other.uploadPage), structuredCapacity(other.structuredCapacity),
               logicalSize(other.logicalSize), size(other.size), format(other.format),
+              uploadFormat(other.uploadFormat),
               width(other.width), height(other.height), mipLevels(other.mipLevels),
               layers(other.layers), sampleCount(other.sampleCount),
               generateMips(other.generateMips), usage(other.usage), alias(other.alias),
               pipeline(std::move(other.pipeline)), material(std::move(other.material)),
               shaderBindings(std::move(other.shaderBindings)) {
+            other.uploadPage = nullptr;
             other.resource = nullptr;
             other.srv = nullptr;
             other.uav = nullptr;
@@ -102,6 +114,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             other.logicalSize = 0;
         }
         ~ResourceRecord() {
+            if (uploadPage) uploadPage->Release();
             if (computeShader)
                 computeShader->Release();
             if (sampler)
@@ -132,7 +145,15 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     };
     ID3D11Device *device_{nullptr};
     ID3D11DeviceContext *context_{nullptr};
+    ID3D11DeviceContext1 *context1_{nullptr};
+    bool discardStructuredUploads_{};
     ID3D11InfoQueue *infoQueue_{nullptr};
+    // One discard stream per native constant size, shared by all destinations.
+    // CopyResource requires identical byte widths. Limit idle storage to 33,280 B.
+    static constexpr UINT constantAlignment = 16;
+    static constexpr UINT maxStreamBytes = 1024;
+    std::array<ID3D11Buffer *, maxStreamBytes / constantAlignment> constantStreams_{};
+    std::vector<std::uint8_t> paddedConstants_;
     IDXGISwapChain *swapChain_{nullptr};
     ID3D11RenderTargetView *renderTarget_{nullptr};
     ID3D11Texture2D *depthBuffer_{nullptr};
@@ -153,11 +174,52 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     std::vector<ID3D11SamplerState *> bindingSamplers_;
     std::unique_ptr<IShaderCompiler> shaderCompiler_{create_shader_compiler()};
     ResourceRecord *boundPipeline_{nullptr};
-    ResourceRecord *boundMaterial_{nullptr};
+    // Conservative high-water marks. Implicit D3D11 conflict unbinds may
+    // overestimate these, but no transition can miss a still-bound slot.
+    UINT vertexSrvs_{}, pixelComputeSrvs_{};
+    bool targetsBound_{}, uavsBound_{};
+    // Immediate-context bindings retain a reference. Cache only zero-offset
+    // streams that cannot be implicitly unbound by a conflicting UAV.
+    ID3D11Buffer *vertex0_{}, *index_{};
+    UINT vertexStride_{};
+    DXGI_FORMAT indexFormat_{DXGI_FORMAT_UNKNOWN};
+    bool pipelineCurrent_{};
+    void reset_draw_cache() noexcept {
+        vertex0_ = index_ = nullptr;
+        pipelineCurrent_ = false;
+    }
+    void bind_targets(UINT count, ID3D11RenderTargetView *const *rtvs,
+                      ID3D11DepthStencilView *depth) {
+        context_->OMSetRenderTargets(count, rtvs, depth);
+        targetsBound_ = count || depth;
+    }
+    void external_context_use() noexcept {
+        reset_draw_cache();
+        vertexSrvs_ = pixelComputeSrvs_ = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+        targetsBound_ = uavsBound_ = true;
+    }
+    // Retirement runs in reverse graph creation order. Reuse the map node
+    // and descriptor storage, never the previous logical bindings.
+    using ResourceBin = std::vector<decltype(resources_)::node_type>;
+    static constexpr std::size_t maxSpareRecords = 256;
+    ResourceBin spareMaterials_;
+    std::array<ResourceBin, maxStreamBytes / constantAlignment> spareUniforms_;
+    std::array<ResourceBin, 256> sparePages_;
+    std::size_t sparePageCount_{};
+    std::size_t spareUniformCount_{};
+    // Rotate complete, read-only uploads so the driver normally sees a
+    // finished buffer on the next replacement. Budget covers all slots.
+    // No reliance on elapsed frames for correctness: UpdateSubresource
+    // (or DISCARD) still handles a lagging GPU.
+    static constexpr std::size_t structuredBudget = 96u << 20;
+    std::array<ResourceBin, 3> structuredSlots_;
+    std::size_t spareStructuredBytes_{};
+    unsigned streamCount_{1}, acquireStream_{}, retireStream_{};
     RenderCapabilities capabilities_{};
     RenderStats stats_{};
     std::string lastError_;
     bool uiCaptureWritten_{false};
+    CaptureCom<ID3D11Texture2D> readback_;
     EditorViewportSeam editorViewport_{};
 #if defined(SHINKOU_WITH_IMGUI)
     void (*imguiRenderWindow_)(ImGuiViewport *, void *){nullptr};
@@ -232,19 +294,39 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         if (capabilities_.supportsDlss)
             wait_idle();
         transientTextures_.clear([](auto &) {});
+        if (readback_.value) {
+            readback_.value->Release();
+            readback_.value = nullptr;
+        }
         resources_.clear();
+        for (auto &bin : structuredSlots_) bin.clear();
+        for (auto &bin : spareUniforms_)
+            bin.clear();
+        for (auto &bin : sparePages_)
+            bin.clear();
+        if (context1_)
+            context1_->Release();
+        for (auto *stream : constantStreams_)
+            if (stream)
+                stream->Release();
         if (infoQueue_)
             infoQueue_->Release();
-        if (context_)
-            context_->Release();
+        if (context_ && swapChain_)
+            context_->ClearState();
         if (depthView_)
             depthView_->Release();
         if (depthBuffer_)
             depthBuffer_->Release();
         if (renderTarget_)
             renderTarget_->Release();
-        if (swapChain_)
+        if (swapChain_) {
             swapChain_->Release();
+            // Finish deferred destruction before another flip chain can reuse this HWND.
+            if (context_)
+                context_->Flush();
+        }
+        if (context_)
+            context_->Release();
         dlss_.shutdown([device = device_] {
             if (device)
                 device->Release();
@@ -265,7 +347,8 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     bool evaluate_dlss(const DlssFrame &frame) override {
         if (!capabilities_.supportsDlss)
             return false;
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        bind_targets(0, nullptr, nullptr);
+        external_context_use();
         const bool success = dlss_.evaluate(frame, context_, [&](ResourceHandle handle) {
             const auto &record = resources_.at(handle.id);
             return ngx::Image{record.resource, nullptr, 0};
@@ -334,7 +417,8 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     void render_imgui(ImDrawData *drawData) override {
         if (!drawData || !context_ || !renderTarget_)
             return;
-        context_->OMSetRenderTargets(1, &renderTarget_, nullptr);
+        bind_targets(1, &renderTarget_, nullptr);
+        external_context_use();
         ImGui_ImplDX11_RenderDrawData(drawData);
         if (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
             ImGui::RenderPlatformWindowsDefault(nullptr, this);
@@ -345,6 +429,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         uiCaptureWritten_ = false;
     }
     bool initialize(const RenderBackendConfig &config) override {
+        streamCount_ = std::clamp(config.framesInFlight, 1u, 3u);
         constexpr D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL selected{};
         HRESULT result = E_FAIL;
@@ -383,28 +468,44 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             swapDesc.OutputWindow = static_cast<HWND>(config.nativeWindow);
             swapDesc.SampleDesc.Count = 1;
-            swapDesc.SwapEffect =
-                config.requestHDR ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_DISCARD;
+            // MSAA is resolved offscreen. Prefer a flip chain for synchronized
+            // presentation, and retain the discard path for unsynced SDR.
+            swapDesc.SwapEffect = (config.vsync || config.requestHDR)
+                                      ? DXGI_SWAP_EFFECT_FLIP_DISCARD
+                                      : DXGI_SWAP_EFFECT_DISCARD;
             swapDesc.Windowed = TRUE;
-            result = D3D11CreateDeviceAndSwapChain(
-                adapter,
-                forceWarp ? D3D_DRIVER_TYPE_WARP
-                          : (adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE),
-                nullptr, deviceFlags, levels, static_cast<UINT>(std::size(levels)),
-                D3D11_SDK_VERSION, &swapDesc, &swapChain_, &device_, &selected, &context_);
-            if (FAILED(result)) {
+            const auto createChain = [&]() {
+                const auto driver = forceWarp ? D3D_DRIVER_TYPE_WARP
+                                              : (adapter ? D3D_DRIVER_TYPE_UNKNOWN
+                                                         : D3D_DRIVER_TYPE_HARDWARE);
+                return D3D11CreateDeviceAndSwapChain(
+                    adapter, driver, nullptr, deviceFlags, levels, static_cast<UINT>(std::size(levels)),
+                    D3D11_SDK_VERSION, &swapDesc, &swapChain_, &device_, &selected, &context_);
+            };
+            const auto releaseAttempt = [&]() {
                 if (context_) {
                     context_->Release();
                     context_ = nullptr;
-                }
-                if (device_) {
-                    device_->Release();
-                    device_ = nullptr;
                 }
                 if (swapChain_) {
                     swapChain_->Release();
                     swapChain_ = nullptr;
                 }
+                if (device_) {
+                    device_->Release();
+                    device_ = nullptr;
+                }
+            };
+            result = createChain();
+            if (FAILED(result) && swapDesc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
+                // Older systems and some window types require a blit chain.
+                // Retry the selected adapter before considering software rendering.
+                releaseAttempt();
+                swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+                result = createChain();
+            }
+            if (FAILED(result)) {
+                releaseAttempt();
                 if (config.adapter.specified()) {
                     adapter->Release();
                     lastError_ = "selected adapter cannot create the D3D11 swapchain";
@@ -507,6 +608,13 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         capabilities_.supportsInPassTextureReadback = true;
         capabilities_.supportsCompute = device_->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
         capabilities_.supportsComputeSkinning = capabilities_.supportsCompute;
+        D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+        const bool hasContext1 =
+            SUCCEEDED(device_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options,
+                                                   sizeof(options))) &&
+            SUCCEEDED(context_->QueryInterface(IID_PPV_ARGS(&context1_)));
+        capabilities_.supportsUniformBufferRanges = hasContext1 && options.ConstantBufferOffsetting;
+        discardStructuredUploads_ = hasContext1 && options.FlagsForUpdateAndCopySeenByDriver;
         // DrawIndexedInstancedIndirect submits a single command per call.
         capabilities_.supportsMultiDrawIndirect = false;
         capabilities_.supportsIndirectFirstInstance = true;
@@ -521,7 +629,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         }
         if (!swapChain_ || !device_ || !context_)
             return true;
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        bind_targets(0, nullptr, nullptr);
         if (renderTarget_) {
             renderTarget_->Release();
             renderTarget_ = nullptr;
@@ -588,6 +696,24 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             return DXGI_FORMAT_D24_UNORM_S8_UINT;
         if (format == "d32f")
             return DXGI_FORMAT_D32_FLOAT;
+        if (format == "bc2")
+            return DXGI_FORMAT_BC2_UNORM;
+        if (format == "bc4")
+            return DXGI_FORMAT_BC4_UNORM;
+        if (format == "bc4_snorm")
+            return DXGI_FORMAT_BC4_SNORM;
+        if (format == "bc5_snorm")
+            return DXGI_FORMAT_BC5_SNORM;
+        if (format == "bc6h_sfloat")
+            return DXGI_FORMAT_BC6H_SF16;
+        if (format == "bc1_srgb")
+            return DXGI_FORMAT_BC1_UNORM_SRGB;
+        if (format == "bc2_srgb")
+            return DXGI_FORMAT_BC2_UNORM_SRGB;
+        if (format == "bc3_srgb")
+            return DXGI_FORMAT_BC3_UNORM_SRGB;
+        if (format == "bc7_srgb")
+            return DXGI_FORMAT_BC7_UNORM_SRGB;
         if (format == "bc1")
             return DXGI_FORMAT_BC1_UNORM;
         if (format == "bc3")
@@ -603,11 +729,6 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     static std::size_t bytes_per_pixel(DXGI_FORMAT format) {
         return format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
     }
-    static bool block_compressed_format(DXGI_FORMAT format) noexcept {
-        return format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC3_UNORM ||
-               format == DXGI_FORMAT_BC5_UNORM || format == DXGI_FORMAT_BC6H_UF16 ||
-               format == DXGI_FORMAT_BC7_UNORM;
-    }
     static UINT depth_clear_flags(DXGI_FORMAT format) noexcept {
         return static_cast<UINT>(D3D11_CLEAR_DEPTH) |
                (format == DXGI_FORMAT_D24_UNORM_S8_UINT ? static_cast<UINT>(D3D11_CLEAR_STENCIL)
@@ -619,8 +740,148 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         ++stats_.resourceDestroys;
         // The cache's ResourceRecord destructor releases the COM references.
     }
+    static bool is_constant_buffer(const BufferDesc &desc) {
+        return desc.uniformBuffer && !desc.vertexBuffer && !desc.indexBuffer &&
+               !desc.indirectBuffer && !desc.structuredBuffer && !desc.storageBuffer;
+    }
+    bool reuse_uniform(ResourceHandle handle, const BufferDesc &desc) {
+        // Only fully reinitialized constant storage can cross graph lifetimes.
+        // upload_constants also fills the unwritten tail of short initial data.
+        if (!is_constant_buffer(desc) || desc.initialData.empty() || desc.size > 65536 ||
+            desc.initialData.size() > desc.size || desc.stride > std::numeric_limits<UINT>::max())
+            return false;
+        const bool page = desc.size > maxStreamBytes;
+        if (page && desc.size % 256)
+            return false;
+        auto &bin = page ? sparePages_[desc.size / 256 - 1]
+                         : spareUniforms_[(desc.size - 1) / constantAlignment];
+        if (bin.empty())
+            return false;
+        destroy_resource(handle);
+        auto node = std::move(bin.back());
+        bin.pop_back();
+        --(page ? sparePageCount_ : spareUniformCount_);
+        node.key() = handle.id;
+        auto &record = node.mapped();
+        record.stride = static_cast<UINT>(desc.stride);
+        record.logicalSize = desc.size;
+        if (!upload_constants(record, desc.initialData.data(), desc.initialData.size())) {
+            resourceUsages_.erase(record.resource);
+            return false;
+        }
+        record.usage = ResourceUsage::Unknown;
+        resourceUsages_[record.resource] = ResourceUsage::Unknown;
+        resources_.insert(std::move(node));
+        ++stats_.resourceCreates;
+        return true;
+    }
+    static bool streamable_structured(const BufferDesc &desc) {
+        return desc.structuredBuffer && !desc.storageBuffer && !desc.uniformBuffer &&
+               !desc.indirectBuffer && !desc.vertexBuffer && !desc.indexBuffer &&
+               desc.size && desc.size <= (4u << 20) && desc.initialData.size() == desc.size &&
+               desc.stride && desc.size % desc.stride == 0;
+    }
+    // Avoid exhausting the driver's transient DISCARD arena during the
+    // first seconds of large instance uploads. A private staging page
+    // follows each rotating buffer. Never block on a still-busy page.
+    bool stage_structured(ResourceRecord &record, const BufferDesc &desc, const D3D11_BOX &box) {
+        if (desc.size < 65536) return false;
+        if (!record.uploadPage) {
+            D3D11_BUFFER_DESC page{};
+            page.ByteWidth = record.structuredCapacity;
+            page.Usage = D3D11_USAGE_STAGING;
+            page.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateBuffer(&page, nullptr, &record.uploadPage))) return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(record.uploadPage, 0, D3D11_MAP_WRITE,
+                                 D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)))
+            return false;
+        std::memcpy(mapped.pData, desc.initialData.data(), desc.size);
+        context_->Unmap(record.uploadPage, 0);
+        context_->CopySubresourceRegion(record.resource, 0, 0, 0, 0, record.uploadPage, 0, &box);
+        return true;
+    }
+    bool reuse_structured(ResourceHandle handle, const BufferDesc &desc) {
+        auto &pool = structuredSlots_[acquireStream_];
+        auto best = pool.end();
+        for (auto it = pool.begin(); it != pool.end(); ++it) {
+            const auto &r = it->mapped();
+            if (r.stride != desc.stride || r.structuredCapacity < desc.size ||
+                r.structuredCapacity > desc.size + std::max<std::size_t>(4096, desc.size / 4))
+                continue;
+            if (r.size == desc.size) {
+                best = it;
+                break;
+            }
+            if (best == pool.end() ||
+                r.structuredCapacity < best->mapped().structuredCapacity)
+                best = it;
+        }
+        if (best == pool.end())
+            return false;
+        auto &record = best->mapped();
+        if (record.size != desc.size) {
+            // An oversized buffer must not change StructuredBuffer.GetDimensions
+            // or expose the previous frame's tail through the SRV.
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            view.Buffer.NumElements = static_cast<UINT>(desc.size / desc.stride);
+            ID3D11ShaderResourceView *srv{};
+            if (FAILED(device_->CreateShaderResourceView(record.resource, &view, &srv)))
+                return false;
+            record.srv->Release();
+            record.srv = srv;
+        }
+        destroy_resource(handle);
+        const D3D11_BOX region{0, 0, 0, static_cast<UINT>(desc.size), 1, 1};
+        const bool hadPage = record.uploadPage != nullptr;
+        const auto *box = desc.size == record.structuredCapacity ? nullptr : &region;
+        // Only full logical replacements of private DEFAULT buffers reach here.
+        // The exact-length SRV excludes any discarded allocation padding.
+        if (stage_structured(record, desc, region)) {
+            // The queued copy owns the page until completion.
+        } else if (discardStructuredUploads_)
+            context1_->UpdateSubresource1(record.resource, 0, box, desc.initialData.data(),
+                                          0, 0, D3D11_COPY_DISCARD);
+        else
+            context_->UpdateSubresource(record.resource, 0, box, desc.initialData.data(), 0, 0);
+        record.size = record.logicalSize = desc.size;
+        record.usage = ResourceUsage::Unknown;
+        resourceUsages_[record.resource] = ResourceUsage::Unknown;
+        spareStructuredBytes_ -= record.structuredCapacity * (hadPage ? 2u : 1u);
+        best->key() = handle.id;
+        resources_.insert(std::move(*best));
+        if (best != pool.end() - 1)
+            *best = std::move(pool.back());
+        pool.pop_back();
+        ++stats_.resourceCreates;
+        return true;
+    }
     bool create_transient_resource(ResourceHandle handle,
                                    const ResourceDesc &description) override {
+        if (handle && handle.kind == ResourceKind::Buffer) {
+            if (const auto *desc = std::get_if<BufferDesc>(&description)) {
+                if ((spareUniformCount_ || sparePageCount_) && reuse_uniform(handle, *desc))
+                    return true;
+                if (!structuredSlots_[acquireStream_].empty() && streamable_structured(*desc) &&
+                    reuse_structured(handle, *desc))
+                    return true;
+                return create_native_resource(handle, description, true);
+            }
+        }
+        if (handle && handle.kind == ResourceKind::Material && !spareMaterials_.empty()) {
+            if (const auto *desc = std::get_if<MaterialDesc>(&description)) {
+                destroy_resource(handle);
+                auto node = std::move(spareMaterials_.back());
+                spareMaterials_.pop_back();
+                node.key() = handle.id;
+                node.mapped().material = *desc;
+                resources_.insert(std::move(node));
+                ++stats_.resourceCreates;
+                return true;
+            }
+        }
         if (auto reused = transientTextures_.take(handle, description)) {
             destroy_resource(handle);
             resources_.emplace(handle.id, std::move(*reused));
@@ -634,6 +895,42 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     }
     void retire_transient_resource(ResourceHandle handle, bool reusable) override {
         const auto found = resources_.find(handle.id);
+        if (reusable && found != resources_.end() && handle.kind == ResourceKind::Buffer &&
+            found->second.structuredCapacity && !found->second.alias && !found->second.hasAliases &&
+            structuredSlots_[retireStream_].size() < 512 &&
+            spareStructuredBytes_ + found->second.structuredCapacity * (found->second.uploadPage ? 2u : 1u) <= structuredBudget) {
+            spareStructuredBytes_ += found->second.structuredCapacity * (found->second.uploadPage ? 2u : 1u);
+            structuredSlots_[retireStream_].push_back(resources_.extract(found));
+            ++stats_.resourceDestroys;
+            return;
+        }
+        if (reusable && found != resources_.end() && handle.kind == ResourceKind::Buffer &&
+            found->second.constantBuffer && !found->second.alias && !found->second.hasAliases &&
+            found->second.size <= 65536) {
+            const auto size = found->second.size;
+            const bool page = size > maxStreamBytes;
+            // Bound idle pages to 2 MiB, even after a single very large scene.
+            if (page ? (size % 256 == 0 && sparePageCount_ < 32) : spareUniformCount_ < maxSpareRecords) {
+                auto &bin = page ? sparePages_[size / 256 - 1] : spareUniforms_[size / constantAlignment - 1];
+                bin.push_back(resources_.extract(found));
+                ++(page ? sparePageCount_ : spareUniformCount_);
+                ++stats_.resourceDestroys;
+                return;
+            }
+        }
+        if (reusable && found != resources_.end() && handle.kind == ResourceKind::Material &&
+            found->second.kind == handle.kind && spareMaterials_.size() < maxSpareRecords) {
+            const auto &desc = found->second.material;
+            // Do not retain large bindless tables or exceptional strings.
+            if (desc.bindings.capacity() <= 32 && desc.name.capacity() <= 256 &&
+                std::all_of(desc.bindings.begin(), desc.bindings.end(), [](const auto &binding) {
+                    return binding.resources.capacity() <= 16 && binding.name.capacity() <= 128;
+                })) {
+                spareMaterials_.push_back(resources_.extract(found));
+                ++stats_.resourceDestroys;
+                return;
+            }
+        }
         if (reusable && found != resources_.end() && !found->second.alias &&
             transientTextures_.recycle(handle, found->second,
                                        [this](auto &old) { evict_texture(old); })) {
@@ -644,6 +941,10 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         retire_resource(handle);
     }
     bool create_resource(ResourceHandle handle, const ResourceDesc &description) override {
+        return create_native_resource(handle, description, false);
+    }
+    bool create_native_resource(ResourceHandle handle, const ResourceDesc &description,
+                                bool transient) {
         if (!handle || !resource_description_matches_kind(handle.kind, description)) {
             lastError_ = "D3D11 resource handle and description kind do not match";
             return false;
@@ -690,6 +991,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                     record.generateMips = generateMips;
                     record.sampleCount = plan.sampleCount;
                     record.format = viewFormat;
+                    record.uploadFormat = plan.format;
                     record.width = texture.Width;
                     record.height = texture.Height;
                     record.mipLevels = texture.MipLevels;
@@ -781,22 +1083,41 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                     record.indexBuffer = desc.indexBuffer;
                     record.logicalSize = desc.size;
                     record.size = desc.size;
-                    record.constantBuffer = desc.uniformBuffer && !desc.vertexBuffer &&
-                                            !desc.indexBuffer && !desc.indirectBuffer &&
-                                            !desc.structuredBuffer && !desc.storageBuffer;
+                    record.constantBuffer = is_constant_buffer(desc);
                     D3D11_BUFFER_DESC buffer{};
                     buffer.ByteWidth = static_cast<UINT>(std::max<std::size_t>(desc.size, 1));
                     buffer.Usage = D3D11_USAGE_DEFAULT;
                     if (desc.vertexBuffer)
                         buffer.BindFlags |= D3D11_BIND_VERTEX_BUFFER;
-                    if (desc.indexBuffer)
+                    if (desc.indexBuffer) {
                         buffer.BindFlags |= D3D11_BIND_INDEX_BUFFER;
+                        record.format = index_element_bytes(desc.stride) == 2
+                                            ? DXGI_FORMAT_R16_UINT
+                                            : DXGI_FORMAT_R32_UINT;
+                    }
                     if (desc.indirectBuffer)
                         buffer.MiscFlags |= D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
                     if (desc.structuredBuffer && desc.stride != 0) {
                         buffer.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
                         buffer.MiscFlags |= D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
                         buffer.StructureByteStride = static_cast<UINT>(desc.stride);
+                        if (transient && streamable_structured(desc)) {
+                            // One extra partial block at most. Normal 65,536-matrix
+                            // chunks stay exact. A moving camera can resize its tail
+                            // without replacing the whole allocation each frame.
+                            // Quantize the block independently of the exact visible
+                            // count. A block of floor(N/8) was a perfect fit every
+                            // eighth instance and grew the allocation on N+1.
+                            std::size_t bytes = 4096;
+                            while (bytes < 65536 && bytes * 8 < desc.size)
+                                bytes *= 2;
+                            const auto block = std::max<std::size_t>(1, bytes / desc.stride);
+                            const auto n = desc.size / desc.stride;
+                            const auto capacity = ((n + block - 1) / block) * block * desc.stride;
+                            if (capacity <= (4u << 20))
+                                buffer.ByteWidth = static_cast<UINT>(capacity);
+                            record.structuredCapacity = buffer.ByteWidth;
+                        }
                     }
                     if (desc.storageBuffer)
                         buffer.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
@@ -822,6 +1143,11 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                         }
                         buffer.ByteWidth = static_cast<UINT>((buffer.ByteWidth + 15u) & ~15u);
                         record.size = buffer.ByteWidth;
+                        if (transient && !desc.initialData.empty() && buffer.ByteWidth <= 65536) {
+                            buffer.Usage = D3D11_USAGE_DYNAMIC;
+                            buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                            record.dynamicConstant = true;
+                        }
                     }
                     D3D11_SUBRESOURCE_DATA data{};
                     std::vector<std::uint8_t> alignedInitialData;
@@ -842,16 +1168,31 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                         }
                     }
                     ID3D11Buffer *native = nullptr;
-                    if (SUCCEEDED(device_->CreateBuffer(&buffer, data.pSysMem ? &data : nullptr,
-                                                        &native)) &&
-                        native) {
+                    auto status = device_->CreateBuffer(&buffer, data.pSysMem ? &data : nullptr,
+                                                        &native);
+                    if (FAILED(status) && (record.dynamicConstant ||
+                                          record.structuredCapacity > desc.size)) {
+                        // A native upload optimization must not prevent a valid
+                        // exact-size DEFAULT buffer from being created.
+                        record.dynamicConstant = false;
+                        record.structuredCapacity = 0;
+                        buffer.Usage = D3D11_USAGE_DEFAULT;
+                        buffer.CPUAccessFlags = 0;
+                        buffer.ByteWidth = static_cast<UINT>(record.size);
+                        status = device_->CreateBuffer(&buffer, &data, &native);
+                    }
+                    if (SUCCEEDED(status) && native) {
                         record.resource = native;
                         if (desc.structuredBuffer && desc.stride != 0) {
                             D3D11_SHADER_RESOURCE_VIEW_DESC view{};
                             view.Format = DXGI_FORMAT_UNKNOWN;
                             view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
                             view.Buffer.NumElements = static_cast<UINT>(desc.size / desc.stride);
-                            device_->CreateShaderResourceView(native, &view, &record.srv);
+                            if (FAILED(device_->CreateShaderResourceView(native, &view, &record.srv))) {
+                                lastError_ = "D3D11 structured buffer view creation failed";
+                                resourceCreationFailed = true;
+                                return;
+                            }
                         }
                         if (rawVertex) {
                             D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
@@ -973,14 +1314,8 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         ++stats_.resourceCreates;
         if (const auto *texture = std::get_if<TextureDesc>(&description);
             texture && !texture->initialData.empty()) {
-            const auto textureFormat = texture->formatKind == TextureFormat::Unknown
-                                           ? texture_format_from_name(texture->format)
-                                           : texture->formatKind;
             const auto uploaded =
-                update_texture({handle, 0, 0, texture->width, texture->height,
-                                static_cast<std::size_t>(texture->width) *
-                                    bytes_per_pixel(format_of(texture_format_name(textureFormat))),
-                                texture->initialData});
+                upload_texture({handle, 0, 0, texture->width, texture->height, 0, texture->initialData});
             if (!uploaded) {
                 if (lastError_.empty())
                     lastError_ = "D3D11 initial texture upload failed";
@@ -1001,7 +1336,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         }
         if (const auto *texture = std::get_if<TextureDesc>(&description); texture) {
             for (const auto &subresource : texture->initialSubresources) {
-                if (!update_texture({handle, subresource.mipLevel, subresource.layer,
+                if (!upload_texture({handle, subresource.mipLevel, subresource.layer,
                                      subresource.width, subresource.height, subresource.rowPitch,
                                      subresource.data})) {
                     if (lastError_.empty())
@@ -1070,6 +1405,8 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             return;
         if (boundPipeline_ == &it->second)
             boundPipeline_ = nullptr;
+        if (handle.kind == ResourceKind::Shader || handle.kind == ResourceKind::Pipeline)
+            pipelineCurrent_ = false;
         if (!it->second.alias && it->second.resource)
             resourceUsages_.erase(it->second.resource);
         resources_.erase(it);
@@ -1083,6 +1420,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
              source->second.kind != ResourceKind::DepthStencil &&
              source->second.kind != ResourceKind::Buffer))
             return false;
+        source->second.hasAliases = true;
         ResourceRecord alias;
         alias.kind = source->second.kind;
         alias.resource = source->second.resource;
@@ -1093,13 +1431,17 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         alias.stride = source->second.stride;
         alias.indexBuffer = source->second.indexBuffer;
         alias.constantBuffer = source->second.constantBuffer;
+        alias.dynamicConstant = source->second.dynamicConstant;
+        alias.structuredCapacity = source->second.structuredCapacity;
         alias.logicalSize = source->second.logicalSize;
         alias.size = source->second.size;
         alias.format = source->second.format;
+        alias.uploadFormat = source->second.uploadFormat;
         alias.width = source->second.width;
         alias.height = source->second.height;
         alias.mipLevels = source->second.mipLevels;
         alias.layers = source->second.layers;
+        alias.sampleCount = source->second.sampleCount;
         alias.generateMips = source->second.generateMips;
         alias.usage = source->second.usage;
         alias.alias = true;
@@ -1114,6 +1456,57 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         if (alias.dsv)
             alias.dsv->AddRef();
         resources_.emplace(logical.id, std::move(alias));
+        return true;
+    }
+    bool upload_constants(ResourceRecord &record, const void *data,
+                          std::size_t bytes) {
+        auto *destination = record.resource;
+        const auto width = static_cast<UINT>(record.size);
+        if (record.dynamicConstant) {
+            // This entire transient allocation is replaced at once. Discard
+            // renames its backing store without a second buffer or GPU copy.
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(context_->Map(destination, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                return false;
+            std::memcpy(mapped.pData, data, bytes);
+            if (bytes < width)
+                std::memset(static_cast<std::uint8_t *>(mapped.pData) + bytes, 0, width - bytes);
+            context_->Unmap(destination, 0);
+            return true;
+        }
+        // Repeated updates to many small DEFAULT buffers can stall together as
+        // the driver grows its per-resource upload storage. Keep the original
+        // GPU buffers (including aliases and bound slots) and rename only the
+        // shared upload source. Immediate-context ordering protects each copy.
+        if (width <= maxStreamBytes) {
+            auto &stream = constantStreams_[width / constantAlignment - 1];
+            if (!stream) {
+                D3D11_BUFFER_DESC desc{};
+                desc.ByteWidth = width;
+                desc.Usage = D3D11_USAGE_DYNAMIC;
+                desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                device_->CreateBuffer(&desc, nullptr, &stream);
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (stream && SUCCEEDED(context_->Map(stream, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                std::memcpy(mapped.pData, data, bytes);
+                if (bytes < width)
+                    std::memset(static_cast<std::uint8_t *>(mapped.pData) + bytes, 0, width - bytes);
+                context_->Unmap(stream, 0);
+                context_->CopyResource(destination, stream);
+                return true;
+            }
+        }
+        // Large constants and devices without a usable upload stream keep
+        // the whole-resource path, including zeroed native alignment padding.
+        if (bytes < width) {
+            paddedConstants_.resize(width);
+            std::memcpy(paddedConstants_.data(), data, bytes);
+            std::memset(paddedConstants_.data() + bytes, 0, width - bytes);
+            data = paddedConstants_.data();
+        }
+        context_->UpdateSubresource(destination, 0, nullptr, data, 0, 0);
         return true;
     }
     bool update_buffer(const BufferUpdate &update) override {
@@ -1141,14 +1534,17 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                 lastError_ = "D3D11 constant-buffer updates must cover the complete logical buffer";
                 return false;
             }
-            if (it->second.logicalSize == it->second.size) {
-                context_->UpdateSubresource(it->second.resource, 0, nullptr, update.data.data(), 0,
-                                            0);
-            } else {
-                std::vector<std::uint8_t> aligned(it->second.size, 0);
-                std::copy(update.data.begin(), update.data.end(), aligned.begin());
-                context_->UpdateSubresource(it->second.resource, 0, nullptr, aligned.data(), 0, 0);
+            if (!upload_constants(it->second, update.data.data(), update.data.size())) {
+                lastError_ = "D3D11 dynamic constant buffer mapping failed";
+                return false;
             }
+            return true;
+        }
+        // Keep repeatedly drawn geometry in the default GPU buffer. A whole
+        // replacement needs no region and has no untouched range to preserve.
+        if (update.offset == 0 && update.data.size() == logicalSize &&
+            it->second.structuredCapacity <= logicalSize) {
+            context_->UpdateSubresource(it->second.resource, 0, nullptr, update.data.data(), 0, 0);
             return true;
         }
         D3D11_BOX box{};
@@ -1175,11 +1571,19 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     }
     ID3D11Texture2D *transfer_target(ResourceHandle handle) noexcept override {
         auto it = resources_.find(handle.id);
-        if (it == resources_.end() || it->second.kind != ResourceKind::Texture2D)
+        if (handle.kind != ResourceKind::Texture2D || it == resources_.end() ||
+            it->second.kind != ResourceKind::Texture2D)
             return nullptr;
         return static_cast<ID3D11Texture2D *>(it->second.resource);
     }
+    bool exchange_texture_mips(ResourceHandle live, ResourceHandle next) override {
+        return exchange_bc_images(resources_, live, next, [] {});
+    }
     bool update_texture(const TextureUpdate &update) override {
+        return upload_texture({update.texture, update.mipLevel, update.layer, update.width,
+                               update.height, update.rowPitch, update.data, update.x, update.y});
+    }
+    bool upload_texture(const render_detail::TextureUpload &update) {
         const auto it = resources_.find(update.texture.id);
         if (update.texture.kind != ResourceKind::Texture2D || it == resources_.end() ||
             it->second.kind != ResourceKind::Texture2D || !it->second.resource ||
@@ -1190,32 +1594,21 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         auto *texture = static_cast<ID3D11Texture2D *>(it->second.resource);
         D3D11_TEXTURE2D_DESC description{};
         texture->GetDesc(&description);
-        if (block_compressed_format(description.Format)) {
-            lastError_ =
-                "D3D11 compressed texture updates require block-compressed upload metadata";
-            return false;
-        }
+        const auto layout = render_detail::transfer_layout(it->second.uploadFormat, description.Width,
+                                                           description.Height, update);
         if (update.mipLevel >= description.MipLevels || update.layer >= description.ArraySize ||
-            update.x > std::max(1u, description.Width >> update.mipLevel) ||
-            update.y > std::max(1u, description.Height >> update.mipLevel) ||
-            update.width > std::max(1u, description.Width >> update.mipLevel) - update.x ||
-            update.height > std::max(1u, description.Height >> update.mipLevel) - update.y)
-            return false;
-        D3D11_BOX box{update.x, update.y, 0, update.x + update.width, update.y + update.height, 1};
-        const auto pixelSize = bytes_per_pixel(description.Format);
-        const auto pitch = update.rowPitch == 0 ? static_cast<std::size_t>(update.width) * pixelSize
-                                                : update.rowPitch;
-        if (pitch < static_cast<std::size_t>(update.width) * pixelSize ||
-            pitch > std::numeric_limits<std::size_t>::max() / update.height ||
-            pitch * update.height > update.data.size() ||
-            pitch > std::numeric_limits<UINT>::max()) {
-            lastError_ = "D3D11 texture update pitch exceeds resource limits";
+            description.SampleDesc.Count != 1 || !layout) {
+            lastError_ = "D3D11 texture update has an invalid subresource or pitch";
             return false;
         }
+        D3D11_BOX box{update.x, update.y, 0, update.x + update.width, update.y + update.height, 1};
+        const bool full = !update.x && !update.y &&
+            update.width == std::max(1u, description.Width >> update.mipLevel) &&
+            update.height == std::max(1u, description.Height >> update.mipLevel);
         context_->UpdateSubresource(
             it->second.resource,
-            D3D11CalcSubresource(update.mipLevel, update.layer, description.MipLevels), &box,
-            update.data.data(), static_cast<UINT>(pitch), 0);
+            D3D11CalcSubresource(update.mipLevel, update.layer, description.MipLevels),
+            full ? nullptr : &box, update.data.data(), static_cast<UINT>(layout.pitch), 0);
         return true;
     }
     bool resolve_texture(ResourceHandle destination, ResourceHandle source) override {
@@ -1258,7 +1651,9 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         return true;
     }
     bool read_texture(const TextureReadbackRequest &request, TextureReadback &result) override {
-        result = {};
+        result.width = result.height = 0;
+        result.rowPitch = 0;
+        result.data.clear();
         const auto it = resources_.find(request.texture.id);
         if (!context_ || request.texture.kind != ResourceKind::Texture2D ||
             it == resources_.end() || it->second.kind != ResourceKind::Texture2D ||
@@ -1306,11 +1701,28 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         stagingDescription.MiscFlags = 0;
         stagingDescription.SampleDesc.Count = 1;
         stagingDescription.SampleDesc.Quality = 0;
-        ID3D11Texture2D *staging = nullptr;
-        if (FAILED(device_->CreateTexture2D(&stagingDescription, nullptr, &staging)) || !staging) {
+        const auto packedPitch = static_cast<std::size_t>(readWidth) * pixelSize;
+        const auto totalBytes = packedPitch * readHeight;
+        // The read below is synchronous. The staging texture is unmapped
+        // before it can be reused, and oversized diagnostics stay one-shot.
+        CaptureCom<ID3D11Texture2D> temporary;
+        auto &cache = totalBytes <= (64u << 20) ? readback_ : temporary;
+        if (cache.get()) {
+            D3D11_TEXTURE2D_DESC old{};
+            cache.get()->GetDesc(&old);
+            if (old.Width != readWidth || old.Height != readHeight ||
+                old.Format != stagingDescription.Format) {
+                cache.value->Release();
+                cache.value = nullptr;
+            }
+        }
+        if (!cache.get() &&
+            FAILED(device_->CreateTexture2D(&stagingDescription, nullptr, cache.put()))) {
             lastError_ = "D3D11 staging texture creation failed for readback";
             return false;
         }
+        auto *staging = cache.get();
+        result.data.reserve(totalBytes);
         const D3D11_BOX sourceBox{
             request.x, request.y, 0, request.x + readWidth, request.y + readHeight, 1};
         const auto sourceSubresource =
@@ -1325,23 +1737,22 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         if (FAILED(mapResult) || !mapped.pData || mapped.RowPitch < readWidth * pixelSize) {
             if (SUCCEEDED(mapResult))
                 context_->Unmap(staging, 0);
-            staging->Release();
             lastError_ = "D3D11 staging texture map failed for readback";
             return false;
         }
-        const auto packedPitch = static_cast<std::size_t>(readWidth) * pixelSize;
         result.width = readWidth;
         result.height = readHeight;
         result.rowPitch = packedPitch;
-        result.data.resize(packedPitch * readHeight);
-        for (std::uint32_t row = 0; row < readHeight; ++row) {
-            std::memcpy(result.data.data() + static_cast<std::size_t>(row) * packedPitch,
-                        static_cast<const std::uint8_t *>(mapped.pData) +
-                            static_cast<std::size_t>(row) * mapped.RowPitch,
-                        packedPitch);
+        const auto *pixels = static_cast<const std::uint8_t *>(mapped.pData);
+        if (packedPitch == mapped.RowPitch) {
+            result.data.insert(result.data.end(), pixels, pixels + totalBytes);
+        } else {
+            for (std::size_t y = 0; y < readHeight; ++y) {
+                const auto *row = pixels + y * mapped.RowPitch;
+                result.data.insert(result.data.end(), row, row + packedPitch);
+            }
         }
         context_->Unmap(staging, 0);
-        staging->Release();
         return true;
     }
     bool transition_resource(ResourceHandle handle, ResourceUsage usage) override {
@@ -1360,8 +1771,8 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             is_color_attachment_usage(usage) || usage == ResourceUsage::DepthStencil ||
             usage == ResourceUsage::ShaderWrite || usage == ResourceUsage::StorageWrite ||
             usage == ResourceUsage::CopyDestination;
-        ID3D11ShaderResourceView *nullSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
-        ID3D11UnorderedAccessView *nullUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
+        static ID3D11ShaderResourceView *const nullSrvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+        static ID3D11UnorderedAccessView *const nullUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
         if (write) {
             // A previous motion draw may still have the next output in IA slot 1.
             if (previous == ResourceUsage::VertexBuffer && it->second.uav) {
@@ -1369,19 +1780,24 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                 UINT zeros[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT]{};
                 context_->IASetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT,
                                              empty, zeros, zeros);
+                vertex0_ = nullptr;
             }
-            context_->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-                                           nullSrvs);
-            context_->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-                                           nullSrvs);
-            context_->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT,
-                                           nullSrvs);
+            if (vertexSrvs_) {
+                context_->VSSetShaderResources(0, vertexSrvs_, nullSrvs);
+                vertexSrvs_ = 0;
+            }
+            if (pixelComputeSrvs_) {
+                context_->PSSetShaderResources(0, pixelComputeSrvs_, nullSrvs);
+                context_->CSSetShaderResources(0, pixelComputeSrvs_, nullSrvs);
+                pixelComputeSrvs_ = 0;
+            }
+        } else if (targetsBound_) {
+            bind_targets(0, nullptr, nullptr);
+        }
+        if (uavsBound_) {
             context_->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, nullUavs,
                                                 nullptr);
-        } else {
-            context_->OMSetRenderTargets(0, nullptr, nullptr);
-            context_->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, nullUavs,
-                                                nullptr);
+            uavsBound_ = false;
         }
         resourceUsages_[it->second.resource] = usage;
         ++stats_.barriers;
@@ -1397,13 +1813,13 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                 lastError_ = "D3D11 render target handle has no valid render-target view";
                 return;
             }
-            context_->OMSetRenderTargets(1, &it->second.rtv, nullptr);
+            bind_targets(1, &it->second.rtv, nullptr);
             currentRenderTarget_ = target.id;
             currentDepthTarget_ = 0;
             return;
         }
         if (renderTarget_) {
-            context_->OMSetRenderTargets(1, &renderTarget_, depthView_);
+            bind_targets(1, &renderTarget_, depthView_);
             currentRenderTarget_ = 0;
             currentDepthTarget_ = 0;
         }
@@ -1415,8 +1831,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         // Depth-only passes also omit color, but must not write the backbuffer.
         if (!color && !depth) {
             currentRenderTarget_ = currentDepthTarget_ = 0;
-            context_->OMSetRenderTargets(renderTarget_ ? 1u : 0u,
-                                         renderTarget_ ? &renderTarget_ : nullptr, nullptr);
+            bind_targets(renderTarget_ ? 1u : 0u, renderTarget_ ? &renderTarget_ : nullptr, nullptr);
             // A previous bloom mip or scaled target can leave a smaller scissor.
             set_editor_viewport(editorViewport_);
             return;
@@ -1451,7 +1866,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         }
         currentRenderTarget_ = color ? color.id : 0;
         currentDepthTarget_ = depth ? depth.id : 0;
-        context_->OMSetRenderTargets(rtv ? 1u : 0u, rtv ? &rtv : nullptr, dsv);
+        bind_targets(rtv ? 1u : 0u, rtv ? &rtv : nullptr, dsv);
         if (!editorBackbuffer) {
             const auto target = colorIt != resources_.end() ? colorIt : depthIt;
             if (target != resources_.end()) {
@@ -1496,7 +1911,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             dsv = depthIt->second.dsv;
             depthFormat = depthIt->second.format;
         }
-        context_->OMSetRenderTargets(rtv ? 1u : 0u, rtv ? &rtv : nullptr, dsv);
+        bind_targets(rtv ? 1u : 0u, rtv ? &rtv : nullptr, dsv);
         currentRenderTarget_ = color ? color.id : 0;
         currentDepthTarget_ = depth ? depth.id : 0;
         if (color) {
@@ -1579,7 +1994,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             dsv = it->second.dsv;
             depthFormat = it->second.format;
         }
-        context_->OMSetRenderTargets(
+        bind_targets(
             static_cast<UINT>(std::min<std::size_t>(colors.size(), rtvs.size())), rtvs.data(), dsv);
         currentRenderTarget_ = colors.empty() ? 0 : colors.front().id;
         currentDepthTarget_ = depth ? depth.id : 0;
@@ -1680,6 +2095,28 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
     }
     void begin_frame() override {
         ++stats_.frames;
+        reset_draw_cache();
+        // All transient allocations precede begin_frame. Drop unused nodes
+        // now so a smaller graph does not retain the previous scene's storage.
+        if (spareUniformCount_) {
+            for (auto &bin : spareUniforms_) {
+                for (const auto &node : bin)
+                    resourceUsages_.erase(node.mapped().resource);
+                bin.clear();
+            }
+            spareUniformCount_ = 0;
+        }
+        spareMaterials_.clear();
+        // The graph has acquired all its streams from this slot. Retire
+        // them back to it after submission, rotating before the next graph.
+        auto &pool = structuredSlots_[acquireStream_];
+        for (const auto &node : pool) {
+            resourceUsages_.erase(node.mapped().resource);
+            spareStructuredBytes_ -= node.mapped().structuredCapacity * (node.mapped().uploadPage ? 2u : 1u);
+        }
+        pool.clear();
+        retireStream_ = acquireStream_;
+        acquireStream_ = (acquireStream_ + 1) % streamCount_;
         transientTextures_.begin_frame([this](auto &old) { evict_texture(old); });
         submittedQueueBatches_.clear();
         currentRenderTarget_ = 0;
@@ -1709,7 +2146,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             if (!renderTarget_)
                 return;
             constexpr float clear[4] = {0.035f, 0.045f, 0.065f, 1.0f};
-            context_->OMSetRenderTargets(1, &renderTarget_, depthView_);
+            bind_targets(1, &renderTarget_, depthView_);
             context_->ClearRenderTargetView(renderTarget_, clear);
             if (depthView_)
                 context_->ClearDepthStencilView(depthView_, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
@@ -1760,7 +2197,14 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         boundPipeline_ = nullptr;
         lastError_ = "D3D11 pipeline name is invalid: " + std::string(name);
     }
+    struct PipelineShaders {
+        const ResourceRecord *vertex{}, *pixel{}, *compute{};
+    };
     void bind_pipeline(ResourceHandle handle) override {
+        PipelineShaders shaders;
+        bind_pipeline_shaders(handle, shaders);
+    }
+    void bind_pipeline_shaders(ResourceHandle handle, PipelineShaders &shaders) {
         const auto pipeline = resources_.find(handle.id);
         if (pipeline == resources_.end() || pipeline->second.kind != ResourceKind::Pipeline ||
             handle.kind != ResourceKind::Pipeline) {
@@ -1768,6 +2212,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             lastError_ = "D3D11 pipeline handle is invalid";
             return;
         }
+        const bool unchanged = pipelineCurrent_ && boundPipeline_ == &pipeline->second;
         boundPipeline_ = &pipeline->second;
         if (!boundPipeline_->pipeline.computeShader) {
             const auto colorTarget = resources_.find(currentRenderTarget_);
@@ -1796,18 +2241,21 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                 return;
             }
         }
-        ID3D11VertexShader *vs = nullptr;
-        ID3D11PixelShader *ps = nullptr;
-        ID3D11ComputeShader *cs = nullptr;
-        if (const auto shader = resources_.find(boundPipeline_->pipeline.vertexShader);
-            shader != resources_.end())
-            vs = shader->second.vertexShader;
-        if (const auto shader = resources_.find(boundPipeline_->pipeline.fragmentShader);
-            shader != resources_.end())
-            ps = shader->second.pixelShader;
-        if (const auto shader = resources_.find(boundPipeline_->pipeline.computeShader);
-            shader != resources_.end())
-            cs = shader->second.computeShader;
+        const auto resolve = [this](std::uint32_t id) -> const ResourceRecord * {
+            if (!id)
+                return nullptr;
+            const auto it = resources_.find(id);
+            return it != resources_.end() ? &it->second : nullptr;
+        };
+        const auto &desc = boundPipeline_->pipeline;
+        shaders = {resolve(desc.vertexShader), resolve(desc.fragmentShader),
+                   resolve(desc.computeShader)};
+        // Target formats and shader handles above are checked on every bind.
+        if (unchanged)
+            return;
+        auto *vs = shaders.vertex ? shaders.vertex->vertexShader : nullptr;
+        auto *ps = shaders.pixel ? shaders.pixel->pixelShader : nullptr;
+        auto *cs = shaders.compute ? shaders.compute->computeShader : nullptr;
         context_->VSSetShader(vs, nullptr, 0);
         context_->PSSetShader(ps, nullptr, 0);
         context_->CSSetShader(cs, nullptr, 0);
@@ -1820,10 +2268,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         context_->RSSetState(boundPipeline_->rasterState);
         context_->IASetInputLayout(boundPipeline_->inputLayout);
         context_->IASetPrimitiveTopology(topology(boundPipeline_->pipeline.topology));
-        if (boundPipeline_->pipeline.vertexInput) {
-            const auto vertex = resources_.find(boundPipeline_->pipeline.vertexShader);
-            (void)vertex;
-        }
+        pipelineCurrent_ = true;
     }
     void bind_material(ResourceHandle handle) override {
         const auto material = resources_.find(handle.id);
@@ -1833,12 +2278,10 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             return;
         }
         ++stats_.materialBinds;
-        bind_pipeline(material->second.material.pipeline);
-        const auto pipeline = resources_.find(material->second.material.pipeline.id);
-        if (pipeline == resources_.end()) {
-            lastError_ = "D3D11 material pipeline handle is invalid";
+        PipelineShaders shaders;
+        bind_pipeline_shaders(material->second.material.pipeline, shaders);
+        if (!boundPipeline_)
             return;
-        }
         for (const auto &binding : material->second.material.bindings) {
             if (binding.space != 0) {
                 lastError_ = "D3D11 does not support non-zero shader register spaces; binding '" +
@@ -1847,18 +2290,17 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             }
             bool reflectionAvailable = false;
             bool found = false;
-            for (const auto shaderId :
-                 {pipeline->second.pipeline.vertexShader, pipeline->second.pipeline.fragmentShader,
-                  pipeline->second.pipeline.computeShader}) {
-                const auto shader = resources_.find(shaderId);
-                if (shader == resources_.end() || shader->second.shaderBindings.empty())
+            for (const auto *shader : {shaders.vertex, shaders.pixel, shaders.compute}) {
+                if (!shader || shader->shaderBindings.empty())
                     continue;
                 reflectionAvailable = true;
-                found |=
-                    std::any_of(shader->second.shaderBindings.begin(),
-                                shader->second.shaderBindings.end(), [&](const auto &reflected) {
+                if (std::any_of(shader->shaderBindings.begin(), shader->shaderBindings.end(),
+                                [&](const auto &reflected) {
                                     return shader_binding_matches(reflected, binding);
-                                });
+                                })) {
+                    found = true;
+                    break;
+                }
             }
             if (reflectionAvailable && !found) {
                 lastError_ = "D3D11 material '" + material->second.material.name + "' binding '" +
@@ -1897,8 +2339,16 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                 if (!resolve(bindingSrvs_, [](const auto &r) { return r.srv; },
                              structured ? "structured buffer" : "texture"))
                     return;
-                if (structured)
+                if (binding.slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ||
+                    count > D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - binding.slot) {
+                    lastError_ = "D3D11 shader resource array exceeds slot count";
+                    return;
+                }
+                if (structured) {
+                    vertexSrvs_ = std::max(vertexSrvs_, binding.slot + length);
                     context_->VSSetShaderResources(binding.slot, length, bindingSrvs_.data());
+                }
+                pixelComputeSrvs_ = std::max(pixelComputeSrvs_, binding.slot + length);
                 context_->PSSetShaderResources(binding.slot, length, bindingSrvs_.data());
                 context_->CSSetShaderResources(binding.slot, length, bindingSrvs_.data());
             } else if (type == DescriptorType::StorageTexture ||
@@ -1909,6 +2359,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
                     return;
                 context_->CSSetUnorderedAccessViews(binding.slot, length, bindingUavs_.data(),
                                                     nullptr);
+                uavsBound_ = true;
             } else if (type == DescriptorType::UniformBuffer) {
                 const auto buffer = [](const auto &r) {
                     return static_cast<ID3D11Buffer *>(r.resource);
@@ -1962,13 +2413,55 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         context_->PSSetConstantBuffers(slot, 1, &buffer);
         context_->CSSetConstantBuffers(slot, 1, &buffer);
     }
-    bool bind_mesh_vertices(ResourceHandle primary,
+    bool bind_uniform_range(ResourceHandle handle, std::uint32_t slot, std::uint32_t space,
+                            std::uint32_t byteOffset, std::uint32_t byteSize) override {
+        const auto it = resources_.find(handle.id);
+        if (!capabilities_.supportsUniformBufferRanges || space ||
+            slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ||
+            handle.kind != ResourceKind::Buffer || it == resources_.end() ||
+            !it->second.constantBuffer || !it->second.resource || !byteSize ||
+            (byteOffset | byteSize) % 256 || byteOffset > it->second.logicalSize ||
+            byteSize > it->second.logicalSize - byteOffset) {
+            lastError_ = "D3D11 invalid constant buffer range";
+            return false;
+        }
+        auto *buffer = static_cast<ID3D11Buffer *>(it->second.resource);
+        const UINT first = byteOffset / 16, count = byteSize / 16;
+        context1_->VSSetConstantBuffers1(slot, 1, &buffer, &first, &count);
+        context1_->PSSetConstantBuffers1(slot, 1, &buffer, &first, &count);
+        context1_->CSSetConstantBuffers1(slot, 1, &buffer, &first, &count);
+        ++stats_.descriptorBinds;
+        return true;
+    }
+    void bind_mesh_index(const ResourceRecord &record) {
+        auto *buffer = static_cast<ID3D11Buffer *>(record.resource);
+        if (index_ == buffer && indexFormat_ == record.format)
+            return;
+        context_->IASetIndexBuffer(buffer, record.format, 0);
+        index_ = record.uav ? nullptr : buffer;
+        indexFormat_ = record.format;
+    }
+    bool bind_mesh_vertices(ResourceHandle primary, const ResourceRecord &record,
                             const std::vector<VertexBufferBinding> &explicitBindings) {
+        const auto &layout = boundPipeline_->pipeline.vertexLayout;
+        if (explicitBindings.empty() && record.size && record.size <= UINT_MAX &&
+            (layout.bindings.empty() ||
+             (layout.bindings.size() == 1 && layout.bindings.front().binding == 0))) {
+            const UINT stride = layout.bindings.empty() ? record.stride : layout.bindings.front().stride;
+            auto *buffer = static_cast<ID3D11Buffer *>(record.resource);
+            if (vertex0_ != buffer || vertexStride_ != stride) {
+                constexpr UINT offset = 0;
+                context_->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+                vertex0_ = record.uav ? nullptr : buffer;
+                vertexStride_ = stride;
+            }
+            return true;
+        }
         DrawVertexBindings bindings;
         if (!draw_vertex_bindings(boundPipeline_->pipeline, primary, explicitBindings, bindings,
                                   lastError_))
             return false;
-        const auto &layout = boundPipeline_->pipeline.vertexLayout;
+        vertex0_ = nullptr;
         for (const auto &binding : bindings) {
             const auto found = resources_.find(binding.buffer.id);
             if (found == resources_.end() || found->second.kind != ResourceKind::Buffer ||
@@ -2008,6 +2501,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             }
             auto *srv = texture->second.srv;
             context_->PSSetShaderResources(0, 1, &srv);
+            pixelComputeSrvs_ = std::max(pixelComputeSrvs_, 1u);
         }
         context_->Draw(6, 0);
     }
@@ -2025,15 +2519,12 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             draw.indexBuffer.kind == ResourceKind::Buffer &&
             vertex->second.kind == ResourceKind::Buffer &&
             index->second.kind == ResourceKind::Buffer && vertex->second.resource &&
-            index->second.resource &&
-            indexed_range_fits(index->second.size, draw.firstIndex, draw.indexCount)) {
-            auto *vb = static_cast<ID3D11Buffer *>(vertex->second.resource);
-            auto *ib = static_cast<ID3D11Buffer *>(index->second.resource);
-            if (!bind_mesh_vertices(draw.vertexBuffer, draw.vertexBindings))
+            index->second.resource && index->second.indexBuffer &&
+            indexed_range_fits(index->second.size, draw.firstIndex, draw.indexCount,
+                               index->second.stride)) {
+            if (!bind_mesh_vertices(draw.vertexBuffer, vertex->second, draw.vertexBindings))
                 return;
-            (void)vb;
-            if (ib)
-                context_->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+            bind_mesh_index(index->second);
             if (!draw.instanceCount) {
                 lastError_ = "instance count must be non-zero";
                 return;
@@ -2078,17 +2569,16 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
             index->second.kind != ResourceKind::Buffer ||
             arguments->second.kind != ResourceKind::Buffer || !vertex->second.resource ||
             !index->second.resource || !arguments->second.resource ||
+            !index->second.indexBuffer ||
+            index->second.size < index_element_bytes(index->second.stride) ||
             !indirect_arguments_fit(arguments->second.size, draw)) {
             lastError_ = "D3D11 indirect draw references an invalid buffer";
             return;
         }
-        auto *vb = static_cast<ID3D11Buffer *>(vertex->second.resource);
-        auto *ib = static_cast<ID3D11Buffer *>(index->second.resource);
         auto *args = static_cast<ID3D11Buffer *>(arguments->second.resource);
-        if (!bind_mesh_vertices(draw.vertexBuffer, draw.vertexBindings))
+        if (!bind_mesh_vertices(draw.vertexBuffer, vertex->second, draw.vertexBindings))
             return;
-        (void)vb;
-        context_->IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+        bind_mesh_index(index->second);
         for (std::uint32_t index = 0; index < draw.maxDrawCount; ++index) {
             const auto byteOffset =
                 draw.argumentOffset + static_cast<std::size_t>(index) * draw.stride;
@@ -2121,7 +2611,7 @@ class DirectX11Backend final : public IRenderBackend, public Dx11TransferTarget 
         // D3D11 records directly into the immediate context. Unbind the
         // render targets so a failed graph cannot accidentally present them.
         if (context_)
-            context_->OMSetRenderTargets(0, nullptr, nullptr);
+            bind_targets(0, nullptr, nullptr);
     }
     void wait_idle() override {
         if (!context_)

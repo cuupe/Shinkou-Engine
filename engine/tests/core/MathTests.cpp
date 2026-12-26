@@ -12,6 +12,13 @@ bool near_vec(shinkou::math::Vec3 lhs, shinkou::math::Vec3 rhs) {
 
 int main() {
     using namespace shinkou::math;
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    const auto infinite = std::numeric_limits<float>::infinity();
+    if (!IsFinite(Vec2{}) || !IsFinite(Vec3{std::numeric_limits<float>::max(), 1, -1}) ||
+        !IsFinite(Vec4{}) || !IsFinite(Quat::Identity()) || IsFinite(Vec2{invalid, 0}) ||
+        IsFinite(Vec3{0, -infinite, 0}) || IsFinite(Vec4{0, 0, invalid, 0}) ||
+        IsFinite(Quat{0, 0, 0, infinite}))
+        return 101;
     const auto rotation = FromAxisAngle({0.0f, 1.0f, 0.0f}, Pi * 0.5f);
     if (!near_vec(Rotate(rotation, {1, 0, 0}), {0, 0, -1})) return 1;
     if (!near(Length(Normalize(Vec3{3, 4, 0})), 1.0f)) return 2;

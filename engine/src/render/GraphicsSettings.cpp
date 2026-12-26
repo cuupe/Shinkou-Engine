@@ -140,8 +140,11 @@ bool parse_graphics_settings(std::string_view json, GraphicsSettings &settings,
     number("anisotropy", p.anisotropy, 1, 16);
     boolean("depthPrepass", p.depthPrepass);
     boolean("shadows", p.shadows.enabled);
+    boolean("reuseStaticAtlas", p.shadows.reuseStaticAtlas);
+    boolean("retainOfflineMaterials", p.retainOfflineMaterials);
     number("shadowAtlas", p.shadows.atlasSize, 128, 16384);
     number("shadowCascades", p.shadows.cascadeCount, 1, 8);
+    number("shadowTiles", p.shadows.maxTiles, 1, MaxShadowTiles);
     number("shadowDistance", p.shadows.maxDistance, 1, 100000);
     boolean("sky", p.sky.enabled);
     number("skyIntensity", p.sky.intensity, 0, 100);
@@ -152,11 +155,21 @@ bool parse_graphics_settings(std::string_view json, GraphicsSettings &settings,
     if (fields.find("ssr") == fields.end() && !p.ssao)
         p.ssr = false;
     boolean("ssr", p.ssr);
+    boolean("hierarchicalReflections", p.hierarchicalReflections);
+    boolean("tileMotionBlur", p.tileMotionBlur);
+    boolean("layeredDof", p.film.layeredDof);
     if (!explicitSsao && p.ssr)
         p.ssao = true;
     boolean("bloom", p.bloom);
     boolean("taa", p.taa);
     boolean("motionBlur", p.motionBlur);
+    number("dofFocusDistance", p.film.focusDistance, .001, 1000000);
+    number("dofHalfRange", p.film.focusHalfRange, 0, 1000000);
+    number("dofRadius", p.film.maxBlurPixels, 0, 64);
+    number("dofAperture", p.film.aperture, 0, 64);
+    number("dofSamples", p.film.samples, 1, 64);
+    number("vignette", p.film.vignette, 0, 1);
+    number("chromaticAberration", p.film.chromaticAberrationPixels, 0, 32);
     bool autoExposure = true;
     boolean("autoExposure", autoExposure);
     choice("metering", p.exposureParameters.metering, {"average", "histogram"});
@@ -168,7 +181,7 @@ bool parse_graphics_settings(std::string_view json, GraphicsSettings &settings,
         tone.exposure = std::exp2(p.exposureParameters.compensation);
         p.imageParameters.push_back(tone);
     }
-    choice("toneMapper", p.display.toneMapper, {"aces", "reinhard", "linear"});
+    choice("toneMapper", p.display.toneMapper, {"aces", "reinhard", "linear", "pbrNeutral"});
     number("paperWhiteNits", p.display.paperWhiteNits, 80, 500);
     number("peakNits", p.display.peakNits, 80, 10000);
     number("sharpness", p.display.sharpness, 0, 1);

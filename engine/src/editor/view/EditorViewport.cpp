@@ -1,4 +1,5 @@
 #include "EditorView.h"
+#include "EditorGameUiImages.h"
 #include "shinkou/components/GameUi.h"
 #include <algorithm>
 #include <cmath>
@@ -92,7 +93,12 @@ void EditorView::viewport_panel(Box r, bool game, render::Renderer &renderer, Wo
     }
     if (game) {
         canvas.begin_clip(r);
-        const auto hud = components::render_game_ui(world, e.gameUiOwners_, canvas, r);
+        gameUiVisible = true;
+        const auto hud = gameUi.layout(world, r, &e.gameUiOwners_);
+        if (!gameUiImages)
+            gameUiImages = std::make_shared<EditorGameUiImages>();
+        gameUiImages->begin(e.fileSystem_, e.assetIndex_);
+        gameUi.paint(world, canvas, gameUiImages.get());
         canvas.end_clip();
         if (rendered && hud.debug) {
             gameDebugRect = {std::round(r.x * scale), std::round(r.y * scale),

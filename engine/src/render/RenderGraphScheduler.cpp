@@ -1,11 +1,9 @@
 #include "shinkou/render/RenderGraphScheduler.h"
+#include "RenderWorkerPool.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <exception>
-#include <limits>
-#include <mutex>
-#include <shared_mutex>
-#include <thread>
-#include <unordered_map>
 
 namespace shinkou::render {
 namespace {
@@ -21,16 +19,24 @@ CommandResourceAccessMode default_policy(ResourceHandle, ResourceUsage usage) {
                                  : CommandResourceAccessMode::SharedRead;
 }
 
-std::size_t default_concurrency() {
-    const auto hardware = std::thread::hardware_concurrency();
-    return hardware == 0 ? 1u : std::min<std::size_t>(8, hardware);
-}
+using render_detail::default_concurrency;
+using render_detail::run_group;
 
 void set_plan_error(CommandRecordingPlan &plan, std::string *error, std::string message) {
     plan.valid = false;
     plan.error = std::move(message);
     if (error)
         *error = plan.error;
+}
+
+// Live edges arrive in producer topological order. Include callback-only passes
+// in the level calculation even when they have no worker recording task.
+std::vector<std::size_t> dependency_levels(
+    std::size_t passCount, const std::vector<RenderGraph::PassDependency> &dependencies) {
+    std::vector<std::size_t> level(passCount);
+    for (const auto &edge : dependencies)
+        level[edge.consumer] = std::max(level[edge.consumer], level[edge.producer] + 1);
+    return level;
 }
 
 } // namespace
@@ -88,14 +94,10 @@ CommandRecordingPlan RenderGraphScheduler::build(const RenderGraph &graph,
         return plan;
     }
 
-    // The compiler emits live edges in producer topological order. This keeps
-    // recording hazards and explicit stage boundaries identical to submission.
-    std::vector<std::size_t> level(passes.size(), 0);
+    const auto level = dependency_levels(passes.size(), graph.compiledDependencies_);
     plan.dependencies.reserve(graph.compiledDependencies_.size());
-    for (const auto &edge : graph.compiledDependencies_) {
-        level[edge.consumer] = std::max(level[edge.consumer], level[edge.producer] + 1);
+    for (const auto &edge : graph.compiledDependencies_)
         plan.dependencies.push_back({edge.producer, edge.consumer});
-    }
     std::size_t levelCount = 0;
     for (const auto passIndex : executionOrder)
         levelCount = std::max(levelCount, level[passIndex] + 1);
@@ -135,42 +137,20 @@ CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
     return prepare(graph, executor, Options{});
 }
 
-CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
-                                                   ICommandRecordingExecutor &executor,
-                                                   const Options &options) const {
-    CommandRecordingPlan plan = build(graph);
+CommandRecordingPlan RenderGraphScheduler::record_tasks(const RenderGraph &graph,
+                                                        CommandRecordingPlan plan,
+                                                        ICommandRecordingExecutor &executor,
+                                                        const Options &options) {
     if (!plan.valid || plan.tasks.empty())
         return plan;
 
     const auto maxConcurrency = std::min(
         plan.tasks.size(), options.maxConcurrency ? options.maxConcurrency : default_concurrency());
-    // By construction the only simultaneous accesses to one resource within
-    // a level are reads. Only a custom policy can require stronger locking.
-    std::unordered_map<std::uint32_t, std::shared_mutex> resourceMutexes;
-    const auto record = [&](std::size_t taskIndex, bool lockResources) {
+    const auto record = [&](std::size_t taskIndex) {
         const auto &task = plan.tasks[taskIndex];
         auto &result = plan.results[taskIndex];
         try {
-            if (lockResources) {
-                auto locks = task.resourceLocks;
-                // The graph validates unique IDs per pass. A stable lock order
-                // prevents deadlock when a policy makes shared reads exclusive.
-                std::sort(locks.begin(), locks.end(), [](const auto &left, const auto &right) {
-                    return left.resource.id < right.resource.id;
-                });
-                std::vector<std::shared_lock<std::shared_mutex>> shared;
-                std::vector<std::unique_lock<std::shared_mutex>> exclusive;
-                for (const auto &lock : locks) {
-                    auto &mutex = resourceMutexes.at(lock.resource.id);
-                    if (lock.mode == CommandResourceAccessMode::Exclusive)
-                        exclusive.emplace_back(mutex);
-                    else
-                        shared.emplace_back(mutex);
-                }
-                result = executor.record(task);
-            } else {
-                result = executor.record(task);
-            }
+            result = executor.record(task);
             if (result.status == CommandRecordingStatus::Pending) {
                 result.status = CommandRecordingStatus::Failed;
                 result.diagnostic = "recording executor returned Pending";
@@ -184,19 +164,25 @@ CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
         }
     };
 
-    std::vector<std::size_t> taskByPass(graph.passes().size(),
-                                        std::numeric_limits<std::size_t>::max());
+    std::vector<std::size_t> taskByPass(graph.passes().size());
     for (std::size_t index = 0; index < plan.tasks.size(); ++index)
         taskByPass[plan.tasks[index].passIndex] = index;
 
-    std::vector<std::thread> workers;
+    // Compiled levels already serialize write hazards. Only a custom exclusive
+    // read can add a conflict. Split those groups before dispatch so no job
+    // holds a mutex while executing a callback or helping a nested wait.
+    struct Claim {
+        std::size_t group{};
+        bool exclusive{};
+    };
+    std::vector<Claim> claims;
+    std::size_t group = 0;
     bool stop = false;
     for (const auto &level : plan.levels) {
         if (stop)
             break;
         const auto &pending = level.passIndices;
-        const bool lockResources =
-            options.resourcePolicy && maxConcurrency > 1 && pending.size() > 1;
+        bool exclusiveReads = false;
         if (options.resourcePolicy) {
             for (const auto passIndex : pending) {
                 const auto taskIndex = taskByPass[passIndex];
@@ -209,8 +195,9 @@ CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
                                       "resource policy requires main-thread recording", {}};
                             break;
                         }
-                        if (lockResources)
-                            resourceMutexes.try_emplace(lock.resource.id);
+                        if (lock.mode == CommandResourceAccessMode::Exclusive &&
+                            !is_write_usage(lock.usage))
+                            exclusiveReads = true;
                     }
                 } catch (const std::exception &exception) {
                     result = {CommandRecordingStatus::Failed,
@@ -227,27 +214,35 @@ CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
             }
         }
 
+        const auto record_at = [&](std::size_t i) { record(taskByPass[pending[i]]); };
         for (std::size_t offset = 0; offset < pending.size() && !stop; offset += maxConcurrency) {
             const auto end = std::min(pending.size(), offset + maxConcurrency);
-            workers.clear();
-            const bool parallel = end - offset > 1;
-            if (parallel)
-                workers.reserve(end - offset);
-            std::size_t position = offset;
-            // Parallel groups normally record entirely on workers. If a thread
-            // cannot be started, complete only undispatched tasks inline and
-            // still join each worker that was started successfully.
-            for (; parallel && position < end; ++position) {
-                try {
-                    workers.emplace_back(record, taskByPass[pending[position]], lockResources);
-                } catch (...) {
-                    break;
+            if (!exclusiveReads || end - offset == 1) {
+                run_group(options.jobs, offset, end, record_at);
+            } else {
+                if (claims.empty())
+                    claims.resize(graph.resources_.size());
+                const auto compatible = [&](std::size_t i) {
+                    // Pass accesses are unique. On conflict even the partial
+                    // claims expire when the next group starts.
+                    for (const auto &lock : plan.tasks[taskByPass[pending[i]]].resourceLocks) {
+                        auto &claim = claims[graph.resourceIndices_.at(lock.resource.id)];
+                        const bool exclusive = lock.mode == CommandResourceAccessMode::Exclusive;
+                        if (claim.group == group && (exclusive || claim.exclusive))
+                            return false;
+                        claim = {group, exclusive};
+                    }
+                    return true;
+                };
+                for (auto first = offset; first < end;) {
+                    ++group;
+                    auto last = first;
+                    while (last < end && compatible(last))
+                        ++last;
+                    run_group(options.jobs, first, last, record_at);
+                    first = last;
                 }
             }
-            for (; position < end; ++position)
-                record(taskByPass[pending[position]], lockResources);
-            for (auto &worker : workers)
-                worker.join();
             for (std::size_t i = offset; i < end; ++i) {
                 const auto &result = plan.results[taskByPass[pending[i]]];
                 if (result.status != CommandRecordingStatus::Recorded) {
@@ -274,6 +269,97 @@ CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
         }
     }
     return plan;
+}
+
+CommandRecordingPlan RenderGraphScheduler::prepare(const RenderGraph &graph,
+                                                   ICommandRecordingExecutor &executor,
+                                                   const Options &options) const {
+    return record_tasks(graph, build(graph), executor, options);
+}
+
+bool RenderGraphScheduler::prepare_recorders(RenderGraph &graph,
+                                              std::vector<RecordedPass> &recorded,
+                                              jobs::JobSystem *recordingJobs) {
+    // The graph owns all metadata until replay. A compact permutation is
+    // enough to record by dependency level and replay in submission order.
+    const auto &order = graph.executionOrder_;
+    const auto &passes = graph.passes_;
+    const auto active = [&](std::size_t index) { return bool(passes[index].recordCommands); };
+    const auto count = static_cast<std::size_t>(std::count_if(order.begin(), order.end(), active));
+    if (!count) return true;
+    recorded.resize(count);
+    auto &diagnostics = graph.diagnostics_;
+    struct Work {
+        std::size_t pass, slot;
+    };
+    const auto invoke = [&](Work work, std::string &failure) {
+        const auto &pass = passes[work.pass];
+        const RenderPassContext context{pass.name, pass.reads, pass.writes, pass.accesses, pass.queue};
+        auto &result = recorded[work.slot];
+        result.index = work.pass;
+        auto &commands = result.commands;
+        try {
+            pass.recordCommands(commands, context);
+            if (!commands.validate(context, failure, &graph) && failure.empty())
+                failure = "invalid recorded commands";
+        } catch (const std::exception &exception) {
+            failure = std::string("recording executor threw: ") + exception.what();
+        } catch (...) {
+            failure = "recording executor threw an unknown exception";
+        }
+    };
+    const auto finish = [&](Work work, const std::string &failure) {
+        if (failure.empty()) {
+            ++diagnostics.recordedPassCount;
+            diagnostics.recordedCommandCount += recorded[work.slot].commands.size();
+        } else if (!diagnostics.executionFailed) {
+            diagnostics.executionFailed = true;
+            diagnostics.failedPassIndex = work.pass;
+            diagnostics.lastError = "render pass '" + passes[work.pass].name +
+                                    "' recording failed: " + failure;
+        }
+    };
+    if (count == 1) {
+        const Work work{*std::find_if(order.begin(), order.end(), active), 0};
+        std::string failure;
+        invoke(work, failure);
+        finish(work, failure);
+        return !diagnostics.executionFailed;
+    }
+
+    // Include callback-only passes when propagating levels. A stable counting
+    // sort avoids one allocation per level, even on long serial chains.
+    const auto level = dependency_levels(passes.size(), graph.compiledDependencies_);
+    std::vector<std::size_t> start(order.size() + 1);
+    std::size_t levels = 0;
+    for (const auto index : order) {
+        if (!active(index)) continue;
+        ++start[level[index]];
+        levels = std::max(levels, level[index] + 1);
+    }
+    for (std::size_t i = 1; i <= levels; ++i)
+        start[i] += start[i - 1];
+    std::vector<Work> work(count);
+    auto slot = count;
+    for (auto i = order.rbegin(); i != order.rend(); ++i)
+        if (active(*i))
+            work[--start[level[*i]]] = {*i, --slot};
+
+    std::array<std::string, 8> failures;
+    const auto width = std::min(default_concurrency(), failures.size());
+    for (std::size_t i = 0; i < levels; ++i) {
+        for (auto first = start[i]; first < start[i + 1]; first += width) {
+            const auto end = std::min(first + width, start[i + 1]);
+            run_group(recordingJobs, first, end, [&](std::size_t j) {
+                invoke(work[j], failures[j - first]);
+            });
+            // Account for all completed peers, then cancel remaining groups.
+            for (auto j = first; j < end; ++j)
+                finish(work[j], failures[j - first]);
+            if (diagnostics.executionFailed) return false;
+        }
+    }
+    return true;
 }
 
 } // namespace shinkou::render

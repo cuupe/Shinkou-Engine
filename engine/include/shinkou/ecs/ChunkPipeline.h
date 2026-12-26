@@ -41,12 +41,12 @@ class ChunkPipeline {
         auto node = std::make_unique<Node>();
         node->query = &query;
         node->accesses = std::move(accesses);
-        node->kernel = [body = std::forward<Fn>(fn), grain = grain ? grain : 1](
+        node->kernel = [&query, body = std::forward<Fn>(fn), grain = grain ? grain : 1](
                            jobs::JobSystem *jobs, const std::vector<Chunk *> &chunks) mutable {
             auto work = [&](std::size_t i) {
-                auto &chunk = *chunks[i];
-                std::invoke(body, chunk,
-                            static_cast<Ts *>(chunk.template data<std::remove_const_t<Ts>>())...);
+                query.visit(*chunks[i], [&](Chunk &chunk) {
+                    std::invoke(body, chunk, chunk.data<Ts>()...);
+                });
             };
             if (jobs)
                 jobs->parallel_for(chunks.size(), grain, work);

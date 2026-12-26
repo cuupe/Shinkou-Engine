@@ -341,6 +341,20 @@ struct Quat {
     }
 };
 
+// Test the components directly. A finite vector can overflow when squared.
+inline bool IsFinite(const Vec2 &v) noexcept {
+    return IsFinite(v.x) && IsFinite(v.y);
+}
+inline bool IsFinite(const Vec3 &v) noexcept {
+    return IsFinite(v.x) && IsFinite(v.y) && IsFinite(v.z);
+}
+inline bool IsFinite(const Vec4 &v) noexcept {
+    return IsFinite(v.x) && IsFinite(v.y) && IsFinite(v.z) && IsFinite(v.w);
+}
+inline bool IsFinite(const Quat &q) noexcept {
+    return IsFinite(q.x) && IsFinite(q.y) && IsFinite(q.z) && IsFinite(q.w);
+}
+
 inline Quat operator*(float s, Quat value) noexcept {
     return value * s;
 }

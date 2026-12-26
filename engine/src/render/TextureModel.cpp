@@ -61,6 +61,15 @@ TextureFormatCapabilities format_capabilities(TextureFormat format) {
         result.depthStencilAttachment = true;
         result.resolve = false;
         break;
+    case TextureFormat::BC2RGBAUnorm:
+    case TextureFormat::BC4RUnorm:
+    case TextureFormat::BC4RSnorm:
+    case TextureFormat::BC5RGSnorm:
+    case TextureFormat::BC6HSFloat:
+    case TextureFormat::BC1RGBASrgb:
+    case TextureFormat::BC2RGBASrgb:
+    case TextureFormat::BC3RGBASrgb:
+    case TextureFormat::BC7RGBASrgb:
     case TextureFormat::BC1RGBAUnorm:
     case TextureFormat::BC3RGBAUnorm:
     case TextureFormat::BC5RGUnorm:
@@ -73,7 +82,7 @@ TextureFormatCapabilities format_capabilities(TextureFormat format) {
         result.resolve = false;
         result.maxSampleCount = 1;
         result.sampleCounts = {1};
-        result.hdr = format == TextureFormat::BC6HUFloat;
+        result.hdr = texture_format_is_hdr(format);
         break;
     case TextureFormat::RGBA16Float:
         result.hdr = true;
@@ -105,6 +114,15 @@ std::vector<TextureFormatCapabilities> common_format_capabilities() {
         format_capabilities(TextureFormat::BC5RGUnorm),
         format_capabilities(TextureFormat::BC6HUFloat),
         format_capabilities(TextureFormat::BC7RGBAUnorm),
+        format_capabilities(TextureFormat::BC2RGBAUnorm),
+        format_capabilities(TextureFormat::BC4RUnorm),
+        format_capabilities(TextureFormat::BC4RSnorm),
+        format_capabilities(TextureFormat::BC5RGSnorm),
+        format_capabilities(TextureFormat::BC6HSFloat),
+        format_capabilities(TextureFormat::BC1RGBASrgb),
+        format_capabilities(TextureFormat::BC2RGBASrgb),
+        format_capabilities(TextureFormat::BC3RGBASrgb),
+        format_capabilities(TextureFormat::BC7RGBASrgb),
     };
 }
 
@@ -227,6 +245,24 @@ TextureFormat texture_format_from_name(std::string_view name) noexcept {
         return TextureFormat::BC6HUFloat;
     if (value == "bc7" || value == "bc7_rgba" || value == "bc7_rgba_unorm")
         return TextureFormat::BC7RGBAUnorm;
+    if (value == "bc2" || value == "bc2_rgba" || value == "bc2_rgba_unorm")
+        return TextureFormat::BC2RGBAUnorm;
+    if (value == "bc4" || value == "bc4_r" || value == "bc4_r_unorm")
+        return TextureFormat::BC4RUnorm;
+    if (value == "bc4_snorm" || value == "bc4_r_snorm")
+        return TextureFormat::BC4RSnorm;
+    if (value == "bc5_snorm" || value == "bc5_rg_snorm")
+        return TextureFormat::BC5RGSnorm;
+    if (value == "bc6h_sfloat" || value == "bc6hsfloat")
+        return TextureFormat::BC6HSFloat;
+    if (value == "bc1_srgb" || value == "bc1_rgba_srgb")
+        return TextureFormat::BC1RGBASrgb;
+    if (value == "bc2_srgb" || value == "bc2_rgba_srgb")
+        return TextureFormat::BC2RGBASrgb;
+    if (value == "bc3_srgb" || value == "bc3_rgba_srgb")
+        return TextureFormat::BC3RGBASrgb;
+    if (value == "bc7_srgb" || value == "bc7_rgba_srgb")
+        return TextureFormat::BC7RGBASrgb;
     return TextureFormat::Unknown;
 }
 
@@ -260,6 +296,24 @@ std::string_view texture_format_name(TextureFormat format) noexcept {
         return "bc6h";
     case TextureFormat::BC7RGBAUnorm:
         return "bc7";
+    case TextureFormat::BC2RGBAUnorm:
+        return "bc2";
+    case TextureFormat::BC4RUnorm:
+        return "bc4";
+    case TextureFormat::BC4RSnorm:
+        return "bc4_snorm";
+    case TextureFormat::BC5RGSnorm:
+        return "bc5_snorm";
+    case TextureFormat::BC6HSFloat:
+        return "bc6h_sfloat";
+    case TextureFormat::BC1RGBASrgb:
+        return "bc1_srgb";
+    case TextureFormat::BC2RGBASrgb:
+        return "bc2_srgb";
+    case TextureFormat::BC3RGBASrgb:
+        return "bc3_srgb";
+    case TextureFormat::BC7RGBASrgb:
+        return "bc7_srgb";
     case TextureFormat::Unknown:
         break;
     }
@@ -275,17 +329,9 @@ std::size_t texture_format_bytes_per_pixel(TextureFormat format) noexcept {
     case TextureFormat::R32Float:
     case TextureFormat::RG16Float:
         return 4u;
-    case TextureFormat::Unknown:
-    case TextureFormat::D24UnormS8Uint:
-    case TextureFormat::D32Float:
-    case TextureFormat::BC1RGBAUnorm:
-    case TextureFormat::BC3RGBAUnorm:
-    case TextureFormat::BC5RGUnorm:
-    case TextureFormat::BC6HUFloat:
-    case TextureFormat::BC7RGBAUnorm:
+    default:
         return 0u;
     }
-    return 0u;
 }
 
 bool texture_format_is_depth(TextureFormat format) noexcept {
@@ -293,13 +339,35 @@ bool texture_format_is_depth(TextureFormat format) noexcept {
 }
 
 bool texture_format_is_hdr(TextureFormat format) noexcept {
-    return format == TextureFormat::RGBA16Float || format == TextureFormat::BC6HUFloat;
+    return format == TextureFormat::RGBA16Float || format == TextureFormat::BC6HUFloat ||
+           format == TextureFormat::BC6HSFloat;
+}
+
+unsigned texture_format_block_bytes(TextureFormat format) noexcept {
+    switch (format) {
+    case TextureFormat::BC1RGBAUnorm:
+    case TextureFormat::BC1RGBASrgb:
+    case TextureFormat::BC4RUnorm:
+    case TextureFormat::BC4RSnorm:
+        return 8;
+    case TextureFormat::BC2RGBAUnorm:
+    case TextureFormat::BC2RGBASrgb:
+    case TextureFormat::BC3RGBAUnorm:
+    case TextureFormat::BC3RGBASrgb:
+    case TextureFormat::BC5RGUnorm:
+    case TextureFormat::BC5RGSnorm:
+    case TextureFormat::BC6HUFloat:
+    case TextureFormat::BC6HSFloat:
+    case TextureFormat::BC7RGBAUnorm:
+    case TextureFormat::BC7RGBASrgb:
+        return 16;
+    default:
+        return 0;
+    }
 }
 
 bool texture_format_is_compressed(TextureFormat format) noexcept {
-    return format == TextureFormat::BC1RGBAUnorm || format == TextureFormat::BC3RGBAUnorm ||
-           format == TextureFormat::BC5RGUnorm || format == TextureFormat::BC6HUFloat ||
-           format == TextureFormat::BC7RGBAUnorm;
+    return texture_format_block_bytes(format) != 0;
 }
 
 std::uint32_t texture_full_mip_count(const TextureDesc &description) noexcept {
@@ -337,7 +405,7 @@ bool texture_storage_bytes(const TextureDesc &texture, std::size_t &result) noex
     const bool compressed = texture_format_is_compressed(format);
     auto unitBytes = texture_format_bytes_per_pixel(format);
     if (compressed)
-        unitBytes = format == TextureFormat::BC1RGBAUnorm ? 8u : 16u;
+        unitBytes = texture_format_block_bytes(format);
     else if (texture_format_is_depth(format))
         unitBytes = 4u;
     const auto layers = texture_physical_layer_count(texture);

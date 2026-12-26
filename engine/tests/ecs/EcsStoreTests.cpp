@@ -60,6 +60,35 @@ int main() {
 
     EntityStore store;
 
+    {
+        EntityStore lifetime;
+        auto version = lifetime.entity_lifetime_version();
+        const auto first = lifetime.create();
+        CHECK(lifetime.entity_lifetime_version() != version, 201, "creation invalidates validity cache");
+        Entity batch[2];
+        version = lifetime.entity_lifetime_version();
+        lifetime.create_batch(lifetime.empty_archetype(), batch, 0);
+        CHECK(lifetime.entity_lifetime_version() == version, 202, "empty batch invalidated cache");
+        lifetime.create_batch(lifetime.empty_archetype(), batch, 2);
+        CHECK(lifetime.entity_lifetime_version() != version, 203, "batch lifetime stamp");
+        version = lifetime.entity_lifetime_version();
+        const auto structure = lifetime.structure_version();
+        lifetime.destroy(first);
+        CHECK(lifetime.entity_lifetime_version() != version, 204, "destroy lifetime stamp");
+        version = lifetime.entity_lifetime_version();
+        lifetime.destroy(first);
+        CHECK(lifetime.entity_lifetime_version() == version, 205, "stale destroy invalidated cache");
+        const auto next = lifetime.create();
+        CHECK(next.id == first.id && next.generation != first.generation &&
+                  lifetime.structure_version() == structure && lifetime.entity_lifetime_version() != version,
+              206, "same-chunk entity recycling must invalidate cached validity");
+        version = lifetime.entity_lifetime_version();
+        lifetime.emplace<Position>(next);
+        CHECK(lifetime.entity_lifetime_version() == version, 207, "component migration changed lifetime");
+        lifetime.clear();
+        CHECK(lifetime.entity_lifetime_version() != version, 208, "clear lifetime stamp");
+    }
+
     // ---- empty entities ---------------------------------------------------
     const auto a = store.create();
     const auto b = store.create();

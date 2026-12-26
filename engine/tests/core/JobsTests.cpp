@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -84,6 +85,25 @@ void test_submit_and_wait() {
     CHECK(executed.load() == kJobs);
     CHECK(counter.remaining() == 0);
     CHECK(counter.done());
+}
+
+void test_worker_only_wait() {
+    JobSystem system(1);
+    Counter outer;
+    std::atomic<int> workerCalls{0};
+    system.submit([&] {
+        if (system.is_worker_thread())
+            ++workerCalls;
+        Counter inner;
+        system.submit_batch([&] {
+            if (system.is_worker_thread())
+                ++workerCalls;
+        }, 8, &inner);
+        system.wait_for_workers(inner);
+    }, &outer);
+    system.wait_for_workers(outer);
+    CHECK(workerCalls.load() == 9);
+    CHECK(!system.take_exception());
 }
 
 void test_counter_manual_completion() {
@@ -167,6 +187,29 @@ void test_parallel_for_nested() {
         });
     });
     CHECK(total.load() == 8000);
+}
+
+void test_parallel_for_short_tail() {
+    JobSystem system(2);
+    // A slow first chunk encourages fan-out with one to three chunks
+    // remaining. The same assertions apply if execution stays inline.
+    for (std::size_t count = 4; count <= 10; ++count) {
+        std::vector<std::atomic<int>> hits(count);
+        for (auto& slot : hits) slot.store(0, std::memory_order_relaxed);
+        bool caught = false;
+        try {
+            system.parallel_for(count, 3, [&](std::size_t index) {
+                if (index == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                hits[index].fetch_add(1, std::memory_order_relaxed);
+                if (index + 1 == count) throw std::runtime_error("last item");
+            });
+        } catch (const std::runtime_error& error) {
+            caught = std::string_view(error.what()) == "last item";
+        }
+        CHECK(caught);
+        check_exactly_once(hits, "short parallel_for tail");
+        CHECK(system.take_exception() == nullptr);
+    }
 }
 
 void test_exception_propagation() {
@@ -319,6 +362,37 @@ void test_submit_batch_repeated() {
     CHECK(counter.remaining() == 0);
 }
 
+void test_submit_batch_wakes_workers() {
+    JobSystem system(2);
+    for (bool repeated : {false, true}) {
+        // Hold the first worker until the other starts. The caller cannot
+        // accidentally satisfy the barrier by helping inside system.wait().
+        std::promise<void> bothStarted, release;
+        auto started = bothStarted.get_future();
+        auto gate = release.get_future().share();
+        std::atomic<int> arrivals{0};
+        const JobSystem::Function job = [&, gate] {
+            if (arrivals.fetch_add(1) == 1) bothStarted.set_value();
+            gate.wait();
+        };
+        Counter counter;
+        // Give the pool a chance to park before each independent submission.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (repeated) {
+            system.submit_batch(job, 2, &counter);
+        } else {
+            const JobSystem::Function jobs[] = {job, job};
+            system.submit_batch(jobs, 2, &counter);
+        }
+        // Deadlock guard only. Always release the gate, even on failure.
+        const auto status = started.wait_for(std::chrono::seconds(10));
+        release.set_value();
+        system.wait(counter);
+        CHECK(status == std::future_status::ready);
+        CHECK(arrivals.load() == 2);
+    }
+}
+
 void test_submit_batch_larger_than_a_deque() {
     // A single call bigger than one worker's ring must spill into the overflow
     // queue and still complete exactly once per job.
@@ -361,6 +435,54 @@ void test_submit_batch_exception_is_captured() {
     system.wait(counter);
     CHECK(system.take_exception() != nullptr);
     CHECK(system.take_exception() == nullptr);
+}
+
+void test_submit_batch_copy_failure() {
+    struct State {
+        int copiesLeft = 0;
+        std::atomic<int> executed{0};
+    };
+    struct Job {
+        std::shared_ptr<State> state;
+        explicit Job(const std::shared_ptr<State>& s) : state(s) {}
+        Job(Job&&) noexcept = default;
+        Job(const Job& other) : state(other.state) {
+            if (state->copiesLeft > 0 && --state->copiesLeft == 0)
+                throw std::runtime_error("batch copy");
+        }
+        void operator()() const { state->executed.fetch_add(1, std::memory_order_relaxed); }
+    };
+
+    for (bool repeated : {false, true}) {
+        auto state = std::make_shared<State>();
+        Counter counter;
+        JobSystem system(2);
+        bool caught = false;
+        try {
+            constexpr std::size_t kCount = 100;
+            std::vector<JobSystem::Function> jobs(repeated ? 1 : kCount, Job{state});
+            // Arm only after constructing the inputs. Task 65 is staged but
+            // unpublished when copying 66 fails. The first 64 must still run.
+            state->copiesLeft = 66;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (repeated)
+                system.submit_batch(jobs.front(), kCount, &counter);
+            else
+                system.submit_batch(jobs.data(), kCount, &counter);
+        } catch (const std::runtime_error& error) {
+            caught = std::string_view(error.what()) == "batch copy";
+        }
+        CHECK(caught);
+        // Do not help drain the queue or depend on a potentially stranded
+        // counter for teardown. The pool is destroyed before the counter.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!counter.done() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(counter.remaining() == 0);
+        CHECK(state->executed.load() == 64);
+        CHECK(state.use_count() == 1);
+        CHECK(system.take_exception() == nullptr);
+    }
 }
 
 void test_parallel_for_completes_before_return() {
@@ -491,6 +613,29 @@ void test_run_pending_and_idle() {
     CHECK(executed.load() == 64);
     system.wait(counter);
     CHECK(counter.done());
+}
+
+void test_wait_idle_tracks_descendants() {
+    std::atomic<int> leaves{0};
+    std::atomic<bool> ranCancelled{false};
+    Counter cancelled;
+    cancelled.cancel();
+    JobSystem system(2);
+    // Include jobs without counters, a batch crossing a queue transaction
+    // boundary and a parent that exits exceptionally without joining its children.
+    constexpr int kLeaves = 65;
+    for (int round = 1; round <= 16; ++round) {
+        system.submit([&] {
+            system.submit_batch([&] { leaves.fetch_add(1, std::memory_order_relaxed); }, kLeaves);
+            system.submit_batch([&] { ranCancelled.store(true); }, 3, &cancelled);
+            throw std::runtime_error("parent");
+        });
+        system.wait_idle();
+        CHECK(leaves.load() == round * kLeaves);
+        CHECK(cancelled.done());
+        CHECK(!ranCancelled.load());
+        CHECK(system.take_exception() != nullptr);
+    }
 }
 
 void test_wait_is_reentrant_from_a_job() {
@@ -649,20 +794,24 @@ int main(int argc, char** argv) {
     const TestCase tests[] = {
         {"worker_count", test_worker_count},
         {"submit_and_wait", test_submit_and_wait},
+        {"worker_only_wait", test_worker_only_wait},
         {"counter_manual_completion", test_counter_manual_completion},
         {"nested_submit", test_nested_submit},
         {"parallel_for", test_parallel_for},
         {"parallel_for_uneven_work", test_parallel_for_uneven_work},
         {"parallel_for_serial_fallback", test_parallel_for_serial_fallback},
         {"parallel_for_nested", test_parallel_for_nested},
+        {"parallel_for_short_tail", test_parallel_for_short_tail},
         {"exception_propagation", test_exception_propagation},
         {"exception_from_submit_is_captured", test_exception_from_submit_is_captured},
         {"parallel_for_preserves_unrelated_job_exception", test_parallel_for_preserves_unrelated_job_exception},
         {"submit_batch", test_submit_batch},
         {"submit_batch_repeated", test_submit_batch_repeated},
+        {"submit_batch_wakes_workers", test_submit_batch_wakes_workers},
         {"submit_batch_larger_than_a_deque", test_submit_batch_larger_than_a_deque},
         {"submit_batch_from_a_job", test_submit_batch_from_a_job},
         {"submit_batch_exception_is_captured", test_submit_batch_exception_is_captured},
+        {"submit_batch_copy_failure", test_submit_batch_copy_failure},
         {"parallel_for_slow_body_coverage", test_parallel_for_slow_body_coverage},
         {"parallel_for_completes_before_return", test_parallel_for_completes_before_return},
         {"exception_during_inline_participation", test_exception_during_inline_participation},
@@ -673,6 +822,7 @@ int main(int argc, char** argv) {
         {"system_restart_reuses_no_state", test_system_restart_reuses_no_state},
         {"destructor_drains_pending_work", test_destructor_drains_pending_work},
         {"run_pending_and_idle", test_run_pending_and_idle},
+        {"wait_idle_tracks_descendants", test_wait_idle_tracks_descendants},
         {"wait_is_reentrant_from_a_job", test_wait_is_reentrant_from_a_job},
         {"throughput_informational", test_throughput_informational},
     };

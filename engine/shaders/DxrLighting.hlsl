@@ -45,6 +45,7 @@ cbuffer Camera : register(b0) {
     float3 sky; float visibilityStrength;
     float3 gridMin; float indirect;
     float3 invStep; uint probeOffset;
+    uint materialMask, materialShift; uint2 reservedMaterial;
 };
 struct Hit { uint tri; float2 bary; float t; uint material; };
 static const uint Miss = 0xffffffff;
@@ -57,24 +58,60 @@ float4 samplePaint(uint tri, float2 bary, Surface material) {
     float4 color = ((rgba >> uint4(0,8,16,24)) & 255) / 255.;
     return float4(color.rgb*color.rgb,color.a)*material.base;
 }
+// Each TLAS instance carries its geometry base, including for candidate
+// alpha tests. The single-BLAS path has an instance ID of zero.
+// Direct ranges use the global geometry index as material. Fragmented ranges append
+// per-triangle run IDs at the uint2 offset encoded above the opacity bit.
+uint materialIndex(uint geometry, uint2 range, uint tri) {
+    uint base = range.y >> 1;
+    [branch] if (base != 0)
+        return (drawRanges[base + (tri >> 1)][tri & 1] >> materialShift) & materialMask;
+    return geometry;
+}
 Hit trace(float3 p, float3 dir, float limit, bool anyHit) {
+    // The scene contains only triangles. Vulkan's primitive culling flag
+    // would require a separate optional device feature.
+#ifdef SHINKOU_RAY_ALL_OPAQUE
+#ifdef SHINKOU_SPIRV
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+#else
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+#endif
+#elif defined(SHINKOU_SPIRV)
     RayQuery<RAY_FLAG_NONE> q;
+#else
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+#endif
     RayDesc ray;
     ray.Origin=p; ray.Direction=dir; ray.TMin=0; ray.TMax=limit;
     q.TraceRayInline(world,anyHit ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : 0,255,ray);
+    #ifdef SHINKOU_RAY_ALL_OPAQUE
+    // Only opaque triangles are submitted to this permutation. No
+    // candidate can yield to the shader before traversal completes.
+    q.Proceed();
+#else
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint id = q.CandidateGeometryIndex();
-            uint tri = drawRanges[id].x + q.CandidatePrimitiveIndex();
-            Surface mat = materials[id];
+            uint id = q.CandidateInstanceID() + q.CandidateGeometryIndex();
+            uint2 range = drawRanges[id];
+            uint tri = range.x + q.CandidatePrimitiveIndex();
+            Surface mat = materials[materialIndex(id,range,tri)];
             if (mat.cutoff <= 0 || samplePaint(tri,q.CandidateTriangleBarycentrics(),mat).a >= mat.cutoff)
                 q.CommitNonOpaqueTriangleHit();
         }
     }
+#endif
     Hit hit = {Miss,float2(0,0),0,0};
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        hit.material = q.CommittedGeometryIndex();
-        hit.tri = drawRanges[hit.material].x + q.CommittedPrimitiveIndex();
+        // A visibility ray needs the hit bit only, after candidate alpha tests.
+        if (anyHit) {
+            hit.tri = 0;
+            return hit;
+        }
+        uint id = q.CommittedInstanceID() + q.CommittedGeometryIndex();
+        uint2 range = drawRanges[id];
+        hit.tri = range.x + q.CommittedPrimitiveIndex();
+        hit.material = materialIndex(id,range,hit.tri);
         hit.bary = q.CommittedTriangleBarycentrics();
         hit.t = q.CommittedRayT();
     }
@@ -82,9 +119,12 @@ Hit trace(float3 p, float3 dir, float limit, bool anyHit) {
 }
 float3 facing(Hit hit, float3 ray) {
     uint3 ids = triangleIds(hit.tri);
-    Vertex a = loadVertex(ids.x), b = loadVertex(ids.y), c = loadVertex(ids.z);
-    float3 n = a.n*(1-hit.bary.x-hit.bary.y)+b.n*hit.bary.x+c.n*hit.bary.y;
-    if (dot(n,n)<1e-10) n = cross(b.p-a.p,c.p-a.p);
+    float3 n = loadVertex(ids.x).n*(1-hit.bary.x-hit.bary.y)+
+               loadVertex(ids.y).n*hit.bary.x+loadVertex(ids.z).n*hit.bary.y;
+    [branch] if (dot(n,n)<1e-10) {
+        float3 a = loadVertex(ids.x).p;
+        n = cross(loadVertex(ids.y).p-a,loadVertex(ids.z).p-a);
+    }
     n = normalize(n+1e-12);
     return dot(ray,n) > 0 ? -n : n;
 }
@@ -106,7 +146,48 @@ float3 radiance(Light l, float3 p, out float3 L, out float distance) {
     }
     return max(l.color.rgb*l.color.w*attenuation,0);
 }
-groupshared uint reflected, visible, visibilityRays;
+// The count is the unsuffixed light count. RayLightBins appends a tag and
+// (for sparse distributions) three sets of 64 conservative world-space bins.
+struct RayLightMask {
+    uint4 low, high;
+    uint remaining, base, bits;
+};
+RayLightMask ray_light_mask(float3 p) {
+    RayLightMask mask = (RayLightMask)0;
+    mask.remaining = ~0u;
+    [branch] if (lightCount >= 32 && lightCount <= 256) {
+        Light tag = lights[lightCount];
+        [branch] if (tag.direction.x > 0) {
+            uint3 cell = uint3(clamp((p-tag.position.xyz)*tag.direction.xyz,0.,63.));
+            uint first = lightCount+1;
+            Light x = lights[first+cell.x];
+            Light y = lights[first+64+cell.y];
+            Light z = lights[first+128+cell.z];
+            mask.low = asuint(x.position) & asuint(y.position) & asuint(z.position);
+            mask.high = asuint(x.direction) & asuint(y.direction) & asuint(z.direction);
+            // Skip empty words without a divergent loop over all eight.
+            mask.remaining = dot(uint4(mask.low!=0),uint4(1,2,4,8)) |
+                             dot(uint4(mask.high!=0),uint4(16,32,64,128));
+        }
+    }
+    return mask;
+}
+// Keep light accumulation and tie breaking in the original order.
+uint next_ray_light(inout RayLightMask mask, uint cursor) {
+    if (mask.remaining == ~0u) return cursor;
+    if (!mask.bits) {
+        if (!mask.remaining) return 256;
+        uint word = firstbitlow(mask.remaining);
+        mask.remaining &= mask.remaining-1;
+        mask.base = word * 32;
+        mask.bits = word < 4 ? mask.low[word&3] : mask.high[word&3];
+    }
+    uint index = mask.base + firstbitlow(mask.bits);
+    mask.bits &= mask.bits-1;
+    return index;
+}
+// A group has at most 64 primary hits, so its low byte cannot carry.
+groupshared uint hitsAndReflections, visibilityRays;
 float3 bounce(float3 origin, float3 dir, bool diffuseProbe) {
     Hit hit = trace(origin,dir,maxDistance,false);
     if (hit.tri == Miss) return sky;
@@ -115,9 +196,15 @@ float3 bounce(float3 origin, float3 dir, bool diffuseProbe) {
     float3 p = origin+hit.t*dir, n = facing(hit,dir);
     float3 albedo = samplePaint(hit.tri,hit.bary,m).rgb;
     float3 direct = diffuseProbe ? 0 : .08;
-    [loop] for (uint i=0;i<lightCount;i++) {
+    RayLightMask candidates = ray_light_mask(p);
+    [loop] for (uint i=next_ray_light(candidates,0);i<lightCount;i=next_ray_light(candidates,i+1)) {
         float3 L; float d;
-        float3 power = radiance(lights[i],p,L,d);
+        Light l = lights[i];
+        if (l.position.w>.5) {
+            float3 offset = l.position.xyz-p;
+            if (dot(offset,offset)*l.params.z>=1 || dot(n,offset)<=0) continue;
+        }
+        float3 power = radiance(l,p,L,d);
         if (diffuseProbe) {
             float nl = saturate(dot(n,L));
             if (nl>0 && any(power>.001) && d>bias &&
@@ -130,7 +217,7 @@ float3 bounce(float3 origin, float3 dir, bool diffuseProbe) {
         float nl = dot(n,L);
         float weight = saturate(nl)*.31831;
         if (weight<=0 || !any(power>0)) continue;
-        if (lights[i].params.w>.5 && d>bias) {
+        if (l.params.w>.5 && d>bias) {
             InterlockedAdd(visibilityRays,1);
             if (trace(p+n*bias,L,min(d-bias,maxDistance),true).tri!=Miss)
                 continue;
@@ -206,7 +293,9 @@ float3 shadePrimary(Hit primary, float3 ray, float3 p, float depth) {
     // Skip fetching their normals if neither lighting term is active.
     bool glossy = m.roughness<.55 && strength>0;
     bool diffuse = indirect>0 && m.metal<1;
-    if (any(m.glow>0) || (!diffuse && !glossy && (m.roughness>=.8 || visibilityStrength<=0))) return 0;
+    bool emissive = any(m.glow>0);
+    InterlockedAdd(hitsAndReflections, 1u + (glossy && !emissive ? samples << 8 : 0u));
+    if (emissive || (!diffuse && !glossy && (m.roughness>=.8 || visibilityStrength<=0))) return 0;
     float3 color = 0;
     float3 n = facing(primary,ray);
     float3 origin = p+n*max(bias,depth*1.e-6);
@@ -230,7 +319,6 @@ float3 shadePrimary(Hit primary, float3 ray, float3 p, float depth) {
         float3 f0 = lerp(.04.xxx,albedo,m.metal);
         float3 fresnel = lerp(f0,1.xxx,pow(1-nv,5));
         color += total*fresnel*(strength*(1-m.roughness)/samples);
-        InterlockedAdd(reflected,samples);
     }
     // One visibility ray for the strongest local specular lobe.
     // The raster pass already accounts for unoccluded diffuse light.
@@ -240,15 +328,17 @@ float3 shadePrimary(Hit primary, float3 ray, float3 p, float depth) {
     if (visibilityStrength*specularResponse>0) {
         float peak = 0, distance = 0;
         float3 chosen = 0, tint = 0;
-        [loop] for (uint i=0;i<lightCount;i++) {
+        float3 reflectedDir = reflect(ray,n);
+        float edge = (1-nv)*(1-nv);
+        RayLightMask candidates = ray_light_mask(p);
+        [loop] for (uint i=next_ray_light(candidates,0);i<lightCount;i=next_ray_light(candidates,i+1)) {
             Light light = lights[i];
             if (light.position.w<.5) continue;
             float3 offset = light.position.xyz-p;
             if (dot(offset,offset)>=light.params.x*light.params.x || dot(n,offset)<=0) continue;
             float3 L; float d;
             float3 e = radiance(light,p,L,d);
-            float edge = (1-nv)*(1-nv);
-            float gloss = pow(saturate(dot(reflect(ray,n),L)),28);
+            float gloss = pow(saturate(dot(reflectedDir,L)),28);
             float3 c = e*saturate(dot(n,L))*(edge*.58+gloss*.32)*specularResponse;
             float power = max(c.x,max(c.y,c.z));
             if (power>peak) { peak=power; chosen=L; tint=c; distance=d; }
@@ -268,7 +358,7 @@ void main(uint3 tid : SV_DispatchThreadID,uint3 group : SV_GroupID,uint lane : S
         updateProbe(group,lane);
         return;
     }
-    if (!lane) reflected=visible=visibilityRays=0;
+    if (!lane) hitsAndReflections=visibilityRays=0;
     GroupMemoryBarrierWithGroupSync();
     if (all(tid.xy < extent)) {
         float2 uv = (tid.xy+.5)/extent;
@@ -279,7 +369,6 @@ void main(uint3 tid : SV_DispatchThreadID,uint3 group : SV_GroupID,uint lane : S
         float3 color=0;
         float depth=0;
         if (primary.tri != Miss) {
-            InterlockedAdd(visible,1);
             float3 p = start + primary.t*ray;
             depth = abs(mul(view,float4(p,1)).z);
             color = shadePrimary(primary,ray,p,depth);
@@ -292,7 +381,7 @@ void main(uint3 tid : SV_DispatchThreadID,uint3 group : SV_GroupID,uint lane : S
     GroupMemoryBarrierWithGroupSync();
     if (!lane) {
         uint pos = ((extent.x+31u)&~31u)*extent.y + 2*(group.x + group.y*((extent.x+7)/8));
-        output[pos]=uint2(visible,reflected);
+        output[pos]=uint2(hitsAndReflections & 255u,hitsAndReflections >> 8);
         output[pos+1]=uint2(visibilityRays,0);
     }
 }

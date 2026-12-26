@@ -1,4 +1,6 @@
 #include "shinkou/Engine.h"
+#include "shinkou/components/InputComponents.h"
+#include "shinkou/platform/FrameThread.h"
 #include "shinkou/ui/Performance.h"
 #include <algorithm>
 #include <chrono>
@@ -34,6 +36,7 @@ audio::AudioConfig audio_config_for(const EngineConfig &config) {
 Engine::Engine(const EngineConfig &config)
     : config_(config), assets_(asset_config_for(config)), renderer_(config.renderBackend),
       physics_(config.enablePhysics ? physics::create_physics_world(config.physics) : nullptr),
+      physicsScene_(physics_ ? std::make_unique<components::PhysicsSceneSystem>(*physics_) : nullptr),
       audio_(audio::create_audio_backend(), audio_config_for(config)), network_(config.network),
       input_(input::create_sdl3_input_backend()),
       scripts_(scripting::create_runtime(scripting::Language::CSharp)),
@@ -210,11 +213,12 @@ void Engine::tick(Seconds dt) {
         return;
     }
     const bool simulate = !config_.editor || editor_.consume_simulation_step();
+    components::sample_game_input(world_, input_, simulate);
     coroutines_.begin_frame(simulate ? lastDeltaSeconds_ : 0.0, static_cast<double>(dt));
     coroutines_.run(coroutines::Phase::Update);
     if (simulate) {
-        if (physics_)
-            physics_->step(lastDeltaSeconds_);
+        if (physicsScene_)
+            physicsScene_->step(world_, lastDeltaSeconds_);
         world_.update(lastDeltaSeconds_);
     }
     audio_.update(lastDeltaSeconds_);
@@ -235,7 +239,7 @@ void Engine::tick(Seconds dt) {
         editor_.draw(renderer_, world_, lastDeltaSeconds_, frame_);
     {
         ui::UiTimer timer(ui::UiStage::Submit);
-        renderer_.submit();
+        renderer_.submit(world_.job_system());
     }
     if (config_.editor)
         editor_.capture_render_stats(renderer_);
@@ -261,9 +265,12 @@ bool Engine::run(std::uint64_t maxFrames) {
     const auto targetFrameTime = config_.targetFrameRate > 0.0
                                      ? std::chrono::duration<double>(1.0 / config_.targetFrameRate)
                                      : std::chrono::duration<double>::zero();
+    platform::FrameThreadScope frameThread;
     std::uint64_t executedFrames = 0;
     auto previous = std::chrono::steady_clock::now();
     while (running_ && (maxFrames == 0 || executedFrames < maxFrames)) {
+        if (!config_.editor && config_.renderBackend != render::BackendApi::Null)
+            frameThread.update(window_);
         const auto frameStart = std::chrono::steady_clock::now();
         const auto measuredDelta = std::chrono::duration<double>(frameStart - previous).count();
         previous = frameStart;

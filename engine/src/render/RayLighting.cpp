@@ -1,6 +1,8 @@
 #include "shinkou/render/RayLighting.h"
+#include "shinkou/render/OfflineRender.h"
 #include "shinkou/render/Renderer.h"
 #include "backends/DxrLighting.h"
+#include "backends/RayInputSnapshot.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -15,6 +17,83 @@ Point array(Vec3 v) {
 Vec3 vec(Point v) {
     return {v[0], v[1], v[2]};
 }
+// Both CPU paths must emit triangles and their surfaces in lockstep. Decode
+// the retained bytes directly, including unaligned 16-bit index ranges.
+template <class Emit>
+bool visit_triangles(const Renderer &renderer, const MeshDraw &mesh, std::string &error, Emit emit) {
+    const auto buffer = [&](ResourceHandle id) {
+        const auto *desc = renderer.resource_description(id);
+        return desc ? std::get_if<BufferDesc>(desc) : nullptr;
+    };
+    const auto *vb = buffer(mesh.vertexBuffer), *ib = buffer(mesh.indexBuffer);
+    if (!vb || !ib || !vb->retainCpuCopy || !ib->retainCpuCopy || vb->stride < sizeof(Point) ||
+        (ib->stride != 2 && ib->stride != 4) || mesh.indexCount % 3) {
+        error = "ray lighting requires retained indexed triangle lists, float3 positions and "
+                "16/32-bit indices";
+        return false;
+    }
+    const auto indices = std::min(ib->size, ib->initialData.size()) / ib->stride;
+    const auto vertices = std::min(vb->size, vb->initialData.size()) / vb->stride;
+    if (mesh.firstIndex > indices || mesh.indexCount > indices - mesh.firstIndex) {
+        error = "ray index range outside retained CPU buffer";
+        return false;
+    }
+    for (std::size_t i = 0; i < mesh.indexCount; i += 3) {
+        Vec3 p[3];
+        for (unsigned j = 0; j < 3; ++j) {
+            const auto *src = ib->initialData.data() + (mesh.firstIndex + i + j) * ib->stride;
+            std::uint32_t index;
+            if (ib->stride == 2) {
+                std::uint16_t narrow;
+                std::memcpy(&narrow, src, sizeof(narrow));
+                index = narrow;
+            } else {
+                std::memcpy(&index, src, sizeof(index));
+            }
+            const auto v = std::int64_t(index) + mesh.vertexOffset;
+            if (v < 0 || std::uint64_t(v) >= vertices) {
+                error = "ray vertex outside CPU buffer";
+                return false;
+            }
+            Point pos;
+            std::memcpy(pos.data(), vb->initialData.data() + std::size_t(v) * vb->stride, sizeof(pos));
+            p[j] = TransformPoint(mesh.transform, vec(pos));
+        }
+        const auto a = p[1] - p[0], b = p[2] - p[0], n = Cross(a, b);
+        const float magnitude = Length(n);
+        if (!std::isfinite(magnitude)) {
+            error = "invalid transformed ray triangle";
+            return false;
+        }
+        if (magnitude <= 1.e-7f * Length(a) * Length(b))
+            continue;
+        if (!emit(RayTriangle{array(p[0]), array(p[1]), array(p[2])}, n, magnitude))
+            return false;
+    }
+    return true;
+}
+
+bool offline_surface(const PbrMaterialDesc &m, OfflineSurface &out, std::string &error) {
+    if (m.alphaTest || m.blend != SurfaceBlend::Opaque || m.transmission != 0) {
+        error = "offline surfaces require opaque materials without alpha testing or transmission";
+        return false;
+    }
+    const auto c = m.baseColorFactor;
+    out.albedo = Vec3{c.x, c.y, c.z} * (1.f - m.metallic);
+    out.emission = m.emissiveFactor * m.emissiveStrength;
+    const auto valid = [](Vec3 v, float limit) {
+        return v.x >= 0 && v.y >= 0 && v.z >= 0 && v.x <= limit && v.y <= limit && v.z <= limit;
+    };
+    constexpr auto max = std::numeric_limits<float>::max();
+    if (!(m.metallic >= 0 && m.metallic <= 1) || !valid({c.x, c.y, c.z}, max) ||
+        !valid(out.albedo, 1) || !(m.emissiveStrength >= 0) ||
+        !valid(m.emissiveFactor, max) || !valid(out.emission, max)) {
+        error = "offline material requires finite albedo and metallic in [0,1] and finite non-negative emission";
+        return false;
+    }
+    return true;
+}
+
 struct Surface {
     Vec3 color{.5f, .5f, .5f}, emission{}, normal{};
     float metallic{}, roughness{.5f}, indirectScale{1.f};
@@ -113,6 +192,89 @@ void bilateral(std::vector<Pixel> &pixels, unsigned w, unsigned h) {
     }
 }
 } // namespace
+struct RayLighting::ReferenceScene {
+    ray_detail::RayInputSnapshot inputs;
+    RayScene geometry;
+    std::vector<RayTriangle> triangles;
+    std::vector<Surface> surfaces;
+};
+
+bool RayLighting::snapshot_offline(const Renderer &renderer, const RenderScene &scene,
+                                   RayScene &geometry, std::vector<OfflineSurface> &surfaces,
+                                   std::string &error) const {
+    error.clear();
+    if (scene.is_raster_only()) {
+        error = "offline capture needs RenderScene::extract or the independent RasterExtraction::rayScene";
+        return false;
+    }
+    // Share the caller's last BVH, or the CPU lighting BVH on first capture.
+    // Check actual positions, not just draw IDs. Material-only edits therefore
+    // require no triangle allocation and never trigger a new acceleration build.
+    const auto &candidate = geometry.revision() || !reference_ ? geometry : reference_->geometry;
+    const auto &old = candidate.triangles();
+    std::vector<RayTriangle> triangles;
+    std::vector<OfflineSurface> next;
+    bool matching = true;
+    const auto &draws = scene.shadow_meshes();
+    const auto &ids = scene.shadow_materials();
+    if (draws.size() != ids.size()) {
+        error = "offline capture found an incomplete draw/material list";
+        return false;
+    }
+    for (std::size_t i = 0; i < draws.size(); ++i) {
+        const auto &mesh = draws[i];
+        const auto id = ids[i];
+        const auto fail = [&](const std::string &reason) {
+            error = "offline draw " + std::to_string(i) + ", material " + std::to_string(id.id) +
+                    ": " + reason;
+            return false;
+        };
+        const auto found = materials_.find(id.id);
+        if (found == materials_.end())
+            return fail("unregistered PBR material. Call set_material or enable retainOfflineMaterials");
+        if (!found->second.visibleInRays)
+            continue;
+        const auto *resource = renderer.resource_description(id);
+        const auto *live = resource ? std::get_if<MaterialDesc>(resource) : nullptr;
+        if (!live || live->blend != SurfaceBlend::Opaque)
+            return fail("material was removed or changed to transparent. Extract the scene again");
+        if (renderer.last_gpu_write(mesh.vertexBuffer) || renderer.last_gpu_write(mesh.indexBuffer))
+            return fail("GPU-written geometry has no synchronized CPU copy");
+        OfflineSurface surface;
+        if (!offline_surface(found->second, surface, error))
+            return fail(error);
+        const auto append = [&](const RayTriangle &triangle, Vec3, float) {
+            const auto index = next.size();
+            if (index >= UINT32_MAX / sizeof(RayTriangle)) {
+                error = "too many triangles for RayScene";
+                return false;
+            }
+            if (matching && (index >= old.size() ||
+                             std::memcmp(&old[index], &triangle, sizeof(triangle)))) {
+                matching = false;
+                if (index) triangles.assign(old.begin(), old.begin() + index);
+            }
+            if (!matching) triangles.push_back(triangle);
+            next.push_back(surface);
+            return true;
+        };
+        if (!visit_triangles(renderer, mesh, error, append))
+            return fail(error);
+    }
+    if (next.empty()) {
+        error = "offline scene has no visible, non-degenerate opaque triangles";
+        return false;
+    }
+    if (triangles.empty() && old.size() != next.size())
+        triangles.assign(old.begin(), old.begin() + next.size());
+    if (triangles.empty())
+        geometry = candidate;
+    else if (!geometry.build(std::move(triangles), error))
+        return false;
+    surfaces.swap(next);
+    return true;
+}
+
 const RayLightingStats &RayLighting::stats() const noexcept {
     if (realtime_ && stats_.gpuTransfer)
         realtime_->resolve_counters(stats_);
@@ -203,73 +365,51 @@ bool RayLighting::render(Renderer &renderer, const RenderScene &scene, const Ren
         error = "invalid ray lighting viewport or camera";
         return false;
     }
-    triangles_.clear();
-    std::vector<Surface> surfaces;
-    size_t meshIndex = 0;
-    for (const auto &mesh : scene.shadow_meshes()) {
-        auto material = scene.shadow_materials().at(meshIndex++);
-        const auto found = materials_.find(material.id);
-        if (found != materials_.end() && !found->second.visibleInRays)
-            continue;
-        const auto buffer = [&](ResourceHandle id) {
-            auto desc = renderer.resource_description(id);
-            return desc ? std::get_if<BufferDesc>(desc) : nullptr;
-        };
-        auto vb = buffer(mesh.vertexBuffer), ib = buffer(mesh.indexBuffer);
-        if (!vb || !ib || !vb->retainCpuCopy || !ib->retainCpuCopy || vb->stride < 12 ||
-            (ib->stride != 2 && ib->stride != 4) || mesh.indexCount % 3 ||
-            size_t(mesh.firstIndex) + mesh.indexCount > ib->initialData.size() / ib->stride) {
-            error = "ray lighting requires retained indexed triangle lists, float3 positions and "
-                    "16/32-bit indices";
-            return false;
-        }
-        Surface surf;
-        if (found != materials_.end()) {
-            const auto &m = found->second;
-            auto c = m.baseColorFactor;
-            surf.color = {c.x, c.y, c.z};
-            surf.indirectScale = m.indirectDiffuseScale;
-            surf.metallic = m.metallic;
-            surf.roughness = m.roughness;
-            surf.emission = m.emissiveFactor * m.emissiveStrength;
-        }
-        for (size_t i = 0; i < mesh.indexCount; i += 3) {
-            Vec3 p[3];
-            for (unsigned j = 0; j < 3; j++) {
-                std::uint32_t idx = 0;
-                std::memcpy(&idx, ib->initialData.data() + (mesh.firstIndex + i + j) * ib->stride,
-                            ib->stride);
-                auto v = std::int64_t(idx) + mesh.vertexOffset;
-                if (v < 0 || size_t(v) >= vb->initialData.size() / vb->stride) {
-                    error = "ray vertex outside CPU buffer";
-                    return false;
-                }
-                Point pos;
-                std::memcpy(pos.data(), vb->initialData.data() + v * vb->stride, 12);
-                p[j] = TransformPoint(mesh.transform, vec(pos));
-            }
-            auto a = p[1] - p[0], b = p[2] - p[0];
-            auto n = Cross(a, b);
-            float magnitude = Length(n);
-            if (!std::isfinite(magnitude)) {
-                error = "invalid transformed ray triangle";
-                return false;
-            }
-            if (magnitude <= 1.e-7f * Length(a) * Length(b))
+    if (!reference_ || !reference_.unique())
+        reference_ = std::make_shared<ReferenceScene>();
+    auto &cache = *reference_;
+    auto &surfaces = cache.surfaces;
+    stats_.reusedGeometry = cache.inputs.matches(renderer, scene, materials_);
+    if (!stats_.reusedGeometry) {
+        cache.inputs.begin(renderer, scene);
+        cache.triangles.clear();
+        surfaces.clear();
+        size_t meshIndex = 0;
+        for (const auto &mesh : scene.shadow_meshes()) {
+            auto material = scene.shadow_materials().at(meshIndex++);
+            cache.inputs.observe(renderer, materials_, mesh, material);
+            const auto found = materials_.find(material.id);
+            if (found != materials_.end() && !found->second.visibleInRays)
                 continue;
-            surf.normal = n * (1 / magnitude);
-            triangles_.push_back({array(p[0]), array(p[1]), array(p[2])});
-            surfaces.push_back(surf);
+            Surface surf;
+            if (found != materials_.end()) {
+                const auto &m = found->second;
+                auto c = m.baseColorFactor;
+                surf.color = {c.x, c.y, c.z};
+                surf.indirectScale = m.indirectDiffuseScale;
+                surf.metallic = m.metallic;
+                surf.roughness = m.roughness;
+                surf.emission = m.emissiveFactor * m.emissiveStrength;
+            }
+            if (!visit_triangles(renderer, mesh, error, [&](const RayTriangle &t, Vec3 n, float length) {
+                    surf.normal = n * (1 / length);
+                    cache.triangles.push_back(t);
+                    surfaces.push_back(surf);
+                    return true;
+                }))
+                return false;
         }
-    }
-    if (triangles_.empty())
-        return true;
-    const auto &old = geometry_.triangles();
-    if (old.size() != triangles_.size() ||
-        std::memcmp(old.data(), triangles_.data(), old.size() * sizeof(RayTriangle)))
-        if (!geometry_.build(triangles_, error))
+        const auto &old = cache.geometry.triangles();
+        if (!cache.triangles.empty() &&
+            (old.size() != cache.triangles.size() ||
+             std::memcmp(old.data(), cache.triangles.data(), old.size() * sizeof(RayTriangle))) &&
+            !cache.geometry.build(cache.triangles, error))
             return false;
-    stats_.triangles = unsigned(triangles_.size());
+        cache.inputs.finish(scene);
+    }
+    if (cache.triangles.empty())
+        return true;
+    stats_.triangles = unsigned(cache.triangles.size());
     const auto lights = make_gpu_light_data(scene.lights());
     const float scale = std::min(1.f, float(s.maxDimension) / std::max(width, height));
     const auto w = std::max(1u, unsigned(width * scale + .5f)),
@@ -287,7 +427,7 @@ bool RayLighting::render(Renderer &renderer, const RenderScene &scene, const Ren
                  (view.projection.farPlane - view.projection.nearPlane) / std::max(dz, 1e-6f)});
         }
     auto trace = [&]() {
-        auto results = renderer.trace_rays(geometry_, rays, s.policy);
+        auto results = renderer.trace_rays(cache.geometry, rays, s.policy);
         stats_.execution = results.execution;
         if (!results.diagnostic.empty())
             stats_.diagnostic = results.diagnostic;

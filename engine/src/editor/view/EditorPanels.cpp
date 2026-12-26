@@ -266,22 +266,44 @@ void EditorView::inspector(Box r) {
                 canvas.line({left, cy - 2}, {left + 4, cy + 2}, c.dim, 1.4f);
                 canvas.line({left + 4, cy + 2}, {left + 8, cy - 2}, c.dim, 1.4f);
             }
-            text({left + 18, y, width - 18, row}, tr(f.componentName), c.fg);
-            control({left, y, width, row}, "component:" + std::to_string(group),
+            auto title = tr(f.componentName);
+            if (f.instanceNumber)
+                title += " #" + std::to_string(f.instanceNumber);
+            const bool removable = f.componentName != "Transform";
+            const float headerWidth = width - (removable ? row + 4 : 0);
+            text({left + 18, y, headerWidth - 18, row}, title, c.fg);
+            control({left, y, headerWidth, row}, "component:" + std::to_string(group),
                     [this, group](World &) {
                         if (!collapsed.erase(group))
                             collapsed.insert(group);
                     });
+            if (removable)
+                button({left + width - row, y, row, row}, "component.remove:" + std::to_string(group),
+                       "×", [this, group, owner](World &world) {
+                           if (owner == e.layout_.selectedObject)
+                               e.execute_command(EditorCommand::RemoveComponent, std::to_string(group), world);
+                       });
             y += row + 5;
         }
         if (collapsed.count(group))
             continue;
         if (y + row >= r.y && y < r.bottom()) {
+            const bool playback = f.componentName == "AudioSource" &&
+                                  f.id.find(":audioTransport") != std::string::npos;
             text({left, y, nameWidth - 4, row},
-                 f.id.rfind("enabled:", 0) == 0 ? label("Enabled", "启用") : tr(f.label), c.dim);
+                 f.id.rfind("enabled:", 0) == 0 ? label("Enabled", "启用")
+                                                : tr(playback ? f.value : f.label), c.dim);
             const std::string id = "field:" + f.id;
             Box value{valueX, y, width - nameWidth, row};
-            if (!f.editable)
+            if (playback) {
+                const auto target = "audio-source:component:" + std::to_string(f.componentId);
+                const bool playing = f.value == "Playing";
+                const float half = (value.width - 4) * .5f;
+                command({valueX, y, half, row}, id + ":play", tr(playing ? "Pause" : "Play"),
+                        playing ? EditorCommand::MediaPause : EditorCommand::MediaPlay, target);
+                command({valueX + half + 4, y, half, row}, id + ":stop", tr("Stop"),
+                        EditorCommand::MediaStop, target);
+            } else if (!f.editable)
                 text(value, f.value, c.fg);
             else if (f.boolean) {
                 bool checked = f.value == "true" || f.value == "1";
@@ -298,8 +320,10 @@ void EditorView::inspector(Box r) {
                 inspector_number(value, f);
             } else {
                 auto axes = [&](auto data, int count) {
-                    const bool color = count == 3 && f.label == "color";
-                    if constexpr (std::is_same_v<decltype(data), math::Vec3>) {
+                    const bool color = f.type == PropertyType::Color ||
+                                       (count == 3 && f.label == "color");
+                    if constexpr (std::is_same_v<decltype(data), math::Vec3> ||
+                                  std::is_same_v<decltype(data), math::Vec4>) {
                         if (color && nameWidth >= 62) {
                             Box swatch{value.x - 21, y + row * .5f - 7, 14, 14};
                             canvas.rect(swatch,
@@ -319,6 +343,7 @@ void EditorView::inspector(Box r) {
                                             {"0.5 0.5 0.5", "#808080"},
                                             {"0 0 0", "#000000"}});
                                 choiceField = fieldId;
+                                colorPalette = true;
                                 choiceList = palette;
                                 choiceIndex = 0;
                                 scroll["choice"].offset = 0;
@@ -333,7 +358,8 @@ void EditorView::inspector(Box r) {
                         if constexpr (!std::is_same_v<decltype(data), math::Vec2>)
                             if (i == 2)
                                 n = data.z;
-                        if constexpr (std::is_same_v<decltype(data), math::Quat>)
+                        if constexpr (std::is_same_v<decltype(data), math::Quat> ||
+                                      std::is_same_v<decltype(data), math::Vec4>)
                             if (i == 3)
                                 n = data.w;
                         auto axisId = (f.componentName == "Transform"
@@ -341,7 +367,8 @@ void EditorView::inspector(Box r) {
                                            : id) +
                                       ":" + "XYZW"[i];
                         Box b{value.x + stride * i, value.y, stride - 3, row};
-                        auto apply = [this, data, owner, fieldId = f.id, i](std::string v) mutable {
+                        auto apply = [this, data, owner, fieldId = f.id, i,
+                                      color](std::string v) mutable {
                             float n;
                             if (owner != e.layout_.selectedObject || !parse(v, n))
                                 return false;
@@ -352,9 +379,14 @@ void EditorView::inspector(Box r) {
                             if constexpr (!std::is_same_v<decltype(data), math::Vec2>)
                                 if (i == 2)
                                     data.z = n;
-                            if constexpr (std::is_same_v<decltype(data), math::Quat>)
+                            if constexpr (std::is_same_v<decltype(data), math::Quat> ||
+                                          std::is_same_v<decltype(data), math::Vec4>)
                                 if (i == 3)
                                     data.w = n;
+                            if constexpr (std::is_same_v<decltype(data), math::Vec4>)
+                                if (color)
+                                    return e.edit_inspector_value(
+                                        fieldId, shinkou::Color{data.x, data.y, data.z, data.w});
                             return e.edit_inspector_value(fieldId, data);
                         };
                         scrubs.emplace(axisId,
@@ -362,7 +394,7 @@ void EditorView::inspector(Box r) {
                         field(b, axisId, number(n), std::move(apply));
                         if (b.width >= 44 && edit.id != axisId)
                             text({b.right() - 14, y, 12, row},
-                                 std::string(1, (color ? "RGB" : "XYZW")[i]),
+                                 std::string(1, (color ? "RGBA" : "XYZW")[i]),
                                  i == 0   ? (color ? c.danger : c.warning)
                                  : i == 1 ? c.success
                                           : c.accent,
@@ -373,9 +405,13 @@ void EditorView::inspector(Box r) {
                     axes(*v, 2);
                 else if (auto v = std::get_if<math::Vec3>(&f.data))
                     axes(*v, 3);
+                else if (auto v = std::get_if<math::Vec4>(&f.data))
+                    axes(*v, 4);
+                else if (auto v = std::get_if<shinkou::Color>(&f.data))
+                    axes(math::Vec4{v->r, v->g, v->b, v->a}, 4);
                 else if (auto v = std::get_if<math::Quat>(&f.data))
                     axes(*v, 4);
-                else
+                else {
                     field(value, id, f.value,
                           [this, owner, fieldId = f.id, type = f.type](std::string s) {
                               if (owner != e.layout_.selectedObject)
@@ -385,10 +421,48 @@ void EditorView::inspector(Box r) {
                               PropertyValue parsed;
                               return parse_property_text(type, s, parsed) &&
                                      e.edit_inspector_value(fieldId, parsed);
-                          });
+                          }, false, f.type == PropertyType::AssetRef
+                                        ? label("Drop asset or enter URI", "拖入资源或输入 URI")
+                                        : std::string{});
+                    if (f.type == PropertyType::AssetRef && !dragAsset.empty() && dragged &&
+                        value.contains(mouse))
+                        canvas.border(value, c.accent, 2 / scale);
+                }
             }
         }
         y += row + 5;
+        if (f.editable && f.componentName == "Tag" && f.type == PropertyType::Array) {
+            const auto *tags = std::get_if<PropertyArray>(&f.data);
+            if (!tags)
+                continue;
+            const auto count = tags->values.size();
+            const auto rows = count + (count < MaxPropertyArraySize ? 1 : 0);
+            const auto stride = row + 5;
+            const auto visible = ui::visible_range(rows, stride, std::max(0.f, r.y - y),
+                                                   r.height, 1);
+            for (std::size_t i = visible.first; i < visible.last && i < rows; ++i) {
+                const auto top = y + stride * float(i);
+                if (top >= r.bottom())
+                    break;
+                const bool append = i == count;
+                const auto id = "field:" + f.id + ":item:" + std::to_string(i);
+                const auto *tag = append ? nullptr : std::get_if<std::string>(&tags->values[i]);
+                const auto entryWidth = width - 12 - (append ? 0.f : row + 4);
+                field({left + 12, top, entryWidth, row}, id, tag ? *tag : std::string{},
+                      [this, owner, fieldId = f.id, i](std::string value) {
+                          return owner == e.layout_.selectedObject && !value.empty() &&
+                                 e.edit_inspector_list_item(fieldId, i,
+                                                            PropertyElement{std::move(value)});
+                      }, false, append ? label("+ Add tag", "+ 添加标签") : std::string{});
+                if (!append)
+                    button({left + width - row, top, row, row}, id + ":remove", "×",
+                           [this, owner, fieldId = f.id, i](World &) {
+                               if (owner == e.layout_.selectedObject)
+                                   e.edit_inspector_list_item(fieldId, i, std::nullopt);
+                           });
+            }
+            y += stride * float(rows);
+        }
     }
     button({left, y, width, row}, "component.add", label("+ Add component", "添加组件"),
            [this](World &) { open_component_picker(); });
@@ -445,9 +519,10 @@ void EditorView::component_picker(Box r) {
         if (!filter.empty() && fold(name + " " + display).find(filter) == std::string::npos)
             continue;
         if (cursor + row >= top && cursor < list.bottom()) {
-            const bool present = std::any_of(fields.begin(), fields.end(), [&](const auto &f) {
-                return f.componentName == name;
-            });
+            const bool present = !(e.activeWorld_ && e.activeWorld_->allows_multiple(name)) &&
+                                 std::any_of(fields.begin(), fields.end(), [&](const auto &f) {
+                                     return f.componentName == name;
+                                 });
             button(
                 {x, cursor, width, row}, "add:" + name, present ? display + "  ✓" : display,
                 [this, name, owner = inspected](World &w) {

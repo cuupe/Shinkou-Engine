@@ -5,6 +5,7 @@
 #include "shinkou/render/RenderBackend.h"
 #include "shinkou/render/ShaderCompiler.h"
 #include "shinkou/render/TextureBackendMapping.h"
+#include "../TextureTransfer.h"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -155,13 +156,40 @@ inline bool prepare_backend_texture(const TextureDesc &description, BackendApi b
         error = "multisample textures cannot use the existing CPU upload path";
         return false;
     }
-    if (texture_format_is_compressed(mapped.plan.format) &&
-        (!description.initialData.empty() || !description.initialSubresources.empty())) {
-        error = "compressed textures cannot use the existing uncompressed CPU upload path";
+    if (texture_format_is_compressed(mapped.plan.format) && !render_detail::valid_bc_payload(description)) {
+        error = "compressed texture has an invalid block pitch, payload or mip extent";
         return false;
     }
     plan = mapped.plan;
     return true;
+}
+
+// Exchange ownership without copying native objects. Invalidate descriptor
+// snapshots before the old image is retired with the upload frame.
+template<class Records, class Invalidate>
+bool exchange_bc_images(Records &records, ResourceHandle live, ResourceHandle next, Invalidate invalidate) {
+    const auto a = records.find(live.id), b = records.find(next.id);
+    if (live.id == next.id || a == records.end() || b == records.end() ||
+        a->second.kind != ResourceKind::Texture2D || b->second.kind != ResourceKind::Texture2D ||
+        a->second.alias || b->second.alias || !texture_format_is_compressed(a->second.uploadFormat) ||
+        a->second.uploadFormat != b->second.uploadFormat)
+        return false;
+    invalidate();
+    auto first = records.extract(a);
+    auto second = records.extract(b);
+    std::swap(first.key(), second.key());
+    records.insert(std::move(first));
+    records.insert(std::move(second));
+    return true;
+}
+
+inline bool material_uses_image(const MaterialDesc &material, ResourceHandle image) {
+    for (const auto &binding : material.bindings) {
+        if (binding.resource.id == image.id) return true;
+        for (const auto &element : binding.resources)
+            if (element.id == image.id) return true;
+    }
+    return false;
 }
 
 inline bool indirect_arguments_fit(std::size_t bufferSize, const IndirectMeshDraw &draw) noexcept {
@@ -244,15 +272,16 @@ inline bool draw_vertex_bindings(const PipelineDesc &pipeline, ResourceHandle pr
     return true;
 }
 
+// firstIndex is an element offset in both direct and indirect commands.
+// Preserve the original 32-bit interpretation for unspecified strides.
+constexpr std::uint8_t index_element_bytes(std::size_t stride) noexcept {
+    return stride == 2 ? 2 : 4;
+}
+
 inline bool indexed_range_fits(std::size_t bufferSize, std::uint32_t firstIndex,
-                               std::uint32_t indexCount) noexcept {
-    constexpr std::size_t indexBytes = sizeof(std::uint32_t);
-    if (indexCount == 0 || firstIndex > std::numeric_limits<std::size_t>::max() / indexBytes ||
-        indexCount > std::numeric_limits<std::size_t>::max() / indexBytes)
-        return false;
-    const auto firstByte = static_cast<std::size_t>(firstIndex) * indexBytes;
-    const auto countBytes = static_cast<std::size_t>(indexCount) * indexBytes;
-    return firstByte <= bufferSize && countBytes <= bufferSize - firstByte;
+                               std::uint32_t indexCount, std::size_t stride) noexcept {
+    const auto capacity = bufferSize / index_element_bytes(stride);
+    return indexCount && firstIndex <= capacity && indexCount <= capacity - firstIndex;
 }
 } // namespace
 

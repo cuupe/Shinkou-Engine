@@ -96,6 +96,9 @@ TextureFormat texture_format_from_name(std::string_view name) noexcept;
 TextureFormat texture_format_of(const TextureDesc &description) noexcept;
 std::string_view texture_format_name(TextureFormat format) noexcept;
 std::size_t texture_format_bytes_per_pixel(TextureFormat format) noexcept;
+// BC uploads use complete 4x4 blocks, including the final 1x1 mip.
+// Zero is returned for formats stored as uncompressed texels.
+unsigned texture_format_block_bytes(TextureFormat format) noexcept;
 bool texture_format_is_depth(TextureFormat format) noexcept;
 bool texture_format_is_hdr(TextureFormat format) noexcept;
 bool texture_format_is_compressed(TextureFormat format) noexcept;

@@ -5,9 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 
 namespace shinkou::ecs {
 
@@ -16,6 +18,17 @@ namespace shinkou::ecs {
 // destroy a component type is available without RTTI at runtime.
 using TypeId = std::uint32_t;
 inline constexpr TypeId kInvalidTypeId = 0;
+
+// Shared values are immutable within a chunk. Define value equality, and
+// optionally std::hash<T> for faster lookup among many distinct values.
+struct ISharedComponentData {};
+struct IEnableableComponent {};
+
+template <class T>
+inline constexpr bool is_shared_v = std::is_base_of_v<ISharedComponentData, T>;
+template <class T>
+inline constexpr bool is_enableable_v = std::is_base_of_v<IEnableableComponent, T>;
+template <class T> using ComponentAccess = std::conditional_t<is_shared_v<T>, const T, T>;
 
 // Archetypes and cached queries share the sorted signature. Each ID is
 // mixed as a whole word, unlike the byte-oriented hash used for files.
@@ -42,13 +55,28 @@ struct ComponentTypeInfo {
     // Tag components occupy no chunk storage; they only participate in the
     // archetype signature.
     bool tag{false};
+    bool shared{false};
+    bool enableable{false};
     bool triviallyDestructible{false};
     void (*construct)(void *destination, std::uint32_t count){nullptr};
     void (*destruct)(void *destination, std::uint32_t count){nullptr};
     void (*copy)(void *destination, const void *source, std::uint32_t count){nullptr};
+    void (*transfer)(void *destination, void *source){nullptr};
+    const void *(*defaultValue)(){nullptr};
+    bool (*equals)(const void *, const void *){nullptr};
+    std::size_t (*hash)(const void *){nullptr};
+
+    bool per_entity() const noexcept {
+        return !tag && !shared;
+    }
 };
 
 namespace detail {
+
+template <class T> T &tag_instance() {
+    static std::remove_const_t<T> tag{};
+    return tag;
+}
 
 std::atomic<std::uint32_t> &next_type_id() noexcept;
 void register_type_info(const ComponentTypeInfo *info) noexcept;
@@ -89,11 +117,38 @@ template <class T> struct TypeInfoHolder {
         info.name = typeid(T).name();
         info.size = static_cast<std::uint32_t>(sizeof(T));
         info.alignment = static_cast<std::uint32_t>(alignof(T));
-        info.tag = std::is_empty_v<T>;
+        static_assert(!(is_shared_v<T> && is_enableable_v<T>),
+                      "shared values cannot be enabled per entity");
+        info.shared = is_shared_v<T>;
+        info.enableable = is_enableable_v<T>;
+        info.tag = std::is_empty_v<T> && !info.shared;
         info.triviallyDestructible = std::is_trivially_destructible_v<T>;
         info.construct = &construct_impl<T>;
         info.destruct = &destruct_impl<T>;
-        info.copy = &copy_impl<T>;
+        if constexpr (std::is_copy_constructible_v<T>)
+            info.copy = &copy_impl<T>;
+        info.transfer = [](void *dst, void *src) {
+            // The caller destroys the source after all columns have moved.
+            if constexpr (std::is_trivially_copyable_v<T>)
+                std::memcpy(dst, src, sizeof(T));
+            else
+                ::new (dst) T(std::move_if_noexcept(*static_cast<T *>(src)));
+        };
+        if constexpr (is_shared_v<T>) {
+            static_assert(std::is_copy_constructible_v<T>, "shared components must be copyable");
+            info.defaultValue = []() -> const void * {
+                static const T value{};
+                return &value;
+            };
+            info.equals = [](const void *a, const void *b) {
+                return *static_cast<const T *>(a) == *static_cast<const T *>(b);
+            };
+            info.hash = [](const void *p) -> std::size_t {
+                if constexpr (std::is_invocable_v<std::hash<T>, const T &>)
+                    return std::hash<T>{}(*static_cast<const T *>(p));
+                return 0;
+            };
+        }
         register_type_info(&info);
     }
 };
@@ -103,8 +158,12 @@ template <class T> struct TypeInfoHolder {
 // Registers T on first use.  The returned descriptor lives for the process
 // lifetime, so component arrays can cache it.
 template <class T> const ComponentTypeInfo &component_type_info() {
-    static const detail::TypeInfoHolder<T> holder;
-    return holder.info;
+    if constexpr (std::is_const_v<T>) {
+        return component_type_info<std::remove_const_t<T>>();
+    } else {
+        static const detail::TypeInfoHolder<T> holder;
+        return holder.info;
+    }
 }
 
 template <class T> TypeId type_id() {

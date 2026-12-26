@@ -469,6 +469,7 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
     }
     previewTarget = {};
     gameDebugRect = {};
+    gameUiVisible = false;
     update_menu();
     const float top = e.layout_.showToolbar ? 42 : 0, bottom = e.layout_.showStatusBar ? 24 : 0;
     area = {0, top, w, std::max(0.f, h - top - bottom)};
@@ -508,6 +509,8 @@ void EditorView::draw(render::Renderer &renderer, World &world, Seconds dt, Fram
         for (const auto &p : layout.panels)
             if (p.renderable)
                 panel(p, renderer, world, dt, frame);
+        if (!gameUiVisible)
+            gameUi.cancel_input();
         for (const auto &bar : layout.splitters)
             if (rect(bar.hitZone).contains(mouse))
                 canvas.rect(rect(bar.bar), c.accent);

@@ -33,18 +33,49 @@ float4 main(BackgroundVertex input):SV_Target {
 }
 #endif
 #else
+#if defined(SHINKOU_MOTION_INSTANCED_VERTEX) || defined(SHINKOU_MOTION_TRANSLATION_VERTEX)
+struct MotionInstance {
+#ifdef SHINKOU_MOTION_TRANSLATION_VERTEX
+    float4 currentTranslation; // xyz world translation, w history validity
+    float4 previousTranslation;
+#else
+    float4x4 currentModel;
+    float4x4 previousModel;
+    float4 objectHistory;
+#endif
+};
+SLOT(15) StructuredBuffer<MotionInstance> motionInstances : register(t15);
+#else
 SLOT(3) cbuffer MotionObject : register(b3) {
     float4x4 currentModel;
     float4x4 previousModel;
     float4 objectHistory;
 };
+#endif
 struct MotionVertex {
     float4 position:SV_Position;
     float4 currentClip:TEXCOORD0;
     float4 previousClip:TEXCOORD1;
+    nointerpolation float hasHistory:TEXCOORD2;
 };
-#if defined(SHINKOU_MOTION_VERTEX) || defined(SHINKOU_MOTION_SKINNED_VERTEX)
-#ifdef SHINKOU_MOTION_SKINNED_VERTEX
+#if defined(SHINKOU_MOTION_TRANSLATION_VERTEX)
+MotionVertex main(float3 position:POSITION, uint instance:SV_InstanceID) {
+    MotionInstance pose = motionInstances[instance];
+    MotionVertex output;
+    output.currentClip = mul(currentViewProjection,float4(position+pose.currentTranslation.xyz,1));
+    output.previousClip = mul(previousViewProjection,float4(position+pose.previousTranslation.xyz,1));
+    output.position = output.currentClip;
+    output.hasHistory = pose.currentTranslation.w;
+    return output;
+}
+#elif defined(SHINKOU_MOTION_VERTEX) || defined(SHINKOU_MOTION_SKINNED_VERTEX) || defined(SHINKOU_MOTION_INSTANCED_VERTEX)
+#ifdef SHINKOU_MOTION_INSTANCED_VERTEX
+MotionVertex main(float3 position:POSITION, uint instance:SV_InstanceID) {
+    float3 previousPosition=position;
+    float4x4 currentModel=motionInstances[instance].currentModel;
+    float4x4 previousModel=motionInstances[instance].previousModel;
+    float4 objectHistory=motionInstances[instance].objectHistory;
+#elif defined(SHINKOU_MOTION_SKINNED_VERTEX)
 MotionVertex main(float3 position:POSITION0, float3 previousPosition:POSITION1) {
 #else
 MotionVertex main(float3 position:POSITION) {
@@ -56,6 +87,7 @@ MotionVertex main(float3 position:POSITION) {
     output.currentClip=mul(currentViewProjection,float4(worldPosition,1));
     output.previousClip=mul(previousViewProjection,mul(previousModel,float4(previousPosition,1)));
     output.position=output.currentClip;
+    output.hasHistory=objectHistory.x;
     return output;
 }
 #else
@@ -63,7 +95,7 @@ float4 main(MotionVertex input):SV_Target {
     float3 current=input.currentClip.xyz/max(abs(input.currentClip.w),1e-6);
     float3 previous=input.previousClip.xyz/max(abs(input.previousClip.w),1e-6);
     float2 velocity=(previous.xy-current.xy)*float2(0.5,-0.5);
-    float valid=objectHistory.x>0.5 && input.previousClip.w>0 && previous.z>=0 && previous.z<=1 ? 1.0:0.0;
+    float valid=input.hasHistory>0.5 && input.previousClip.w>0 && previous.z>=0 && previous.z<=1 ? 1.0:0.0;
     return float4(valid>0.5?velocity:float2(0,0),previous.z,valid);
 }
 #endif

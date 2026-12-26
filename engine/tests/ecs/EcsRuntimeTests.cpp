@@ -3,6 +3,7 @@
 #include "shinkou/ecs/EntityStore.h"
 #include "shinkou/ecs/Parallel.h"
 #include "shinkou/ecs/Registry.h"
+#include "BufferBlobTests.h"
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
@@ -246,11 +247,194 @@ void incremental_queries() {
           "incremental query failed after clear and new archetype");
     for (auto e : empty) check(!store.valid(e), "empty batch handle revived after clear");
 }
+
+struct Material : shinkou::ecs::ISharedComponentData {
+    int id{};
+    bool operator==(const Material &other) const noexcept { return id == other.id; }
+};
+struct Scene : shinkou::ecs::ISharedComponentData {
+    std::string name;
+    bool operator==(const Scene &other) const noexcept { return name == other.name; }
+};
+struct Active : shinkou::ecs::IEnableableComponent {};
+struct Moving : shinkou::ecs::IEnableableComponent { int speed{5}; };
+
+void shared_chunks() {
+    using namespace shinkou::ecs;
+    Registry registry;
+    auto &store = registry.store();
+    auto &shape = store.archetype<Position, Material, Scene, Active>();
+    check(shape.entity_stride() == sizeof(shinkou::Entity) + sizeof(Position),
+          "shared values or tags charged per row");
+    std::vector<shinkou::Entity> ids(2 * shape.capacity());
+    registry.create_batch(shape, ids.data(), ids.size());
+    const auto a = ids[0], b = ids[1], c = ids[2];
+    const auto red = Material{{}, 7};
+    const auto yard = Scene{{}, "yard"};
+    auto *original = store.locate(a).chunk;
+    static_assert(std::is_same_v<decltype(registry.get<Material>(a)), const Material &>);
+    check(original->full() && &registry.get<Material>(a) == &registry.get<Material>(b),
+          "one shared instance per chunk");
+    registry.get<Position>(a).value = 88;
+    registry.set_enabled<Active>(a, false);
+    store.set(a, red);
+    auto *redChunk = store.locate(a).chunk;
+    check(redChunk != original && redChunk->archetype == original->archetype &&
+              !registry.is_enabled<Active>(a) && registry.get<Position>(a).value == 88,
+          "shared regrouping lost state or changed signature");
+    check(store.locate(store.create(shape)).chunk == original, "shared hole in full chunk lost");
+    const auto unchanged = store.change_version();
+    registry.emplace_or_replace<Material>(a, red);
+    check(store.change_version() == unchanged && store.locate(a).chunk == redChunk,
+          "equal shared assignment moved or dirtied the entity");
+    store.set(b, red);
+    store.set(c, red);
+    store.set(b, yard);
+    store.set(c, yard);
+    check(store.locate(b).chunk == store.locate(c).chunk && store.locate(b).chunk != redChunk,
+          "tuple grouping ignored a second shared component");
+    store.emplace<Velocity>(b);
+    store.remove<Velocity>(b);
+    check(store.get<Scene>(b) == yard && store.get<Material>(b) == red &&
+              store.locate(b).chunk == store.locate(c).chunk, "migration lost shared tuple");
+    int rows = 0;
+    store.query<Material, Scene>().each<Material, Scene>(with_shared(yard),
+        [&](auto, const Material &material, const Scene &scene) {
+            check(material == red && scene == yard, "shared filter returned unrelated rows");
+            ++rows;
+        });
+    check(rows == 2, "shared filter count");
+    CommandBuffer commands(store);
+    commands.set_component(a, yard);
+    commands.set_enabled<Active>(a, true);
+    commands.remove_component<Material>(b);
+    commands.playback();
+    check(store.locate(a).chunk == store.locate(c).chunk && registry.is_enabled<Active>(a) &&
+              !store.has<Material>(b) && store.get<Scene>(b) == yard,
+          "deferred shared migration or enable failed");
+    registry.clear();
+    check(store.get<Scene>(store.create(shape)).name.empty(), "recycled chunk retained shared data");
+}
+
+void enableable_queries() {
+    using namespace shinkou::ecs;
+    EntityStore store;
+    auto &shape = store.archetype<Position, Active, Moving>();
+    auto &query = store.query<Position, Active, Moving>();
+    auto &inactive = store.query_with({type_id<Position>()}, {type_id<Active>()});
+    std::vector<shinkou::Entity> ids(3000);
+    store.create_batch(shape, ids.data(), ids.size());
+    check(query.entity_count() == ids.size() && !inactive.entity_count(), "default enabled mask");
+    const auto location = store.locate(ids[63]);
+    const auto order = location.chunk->orderVersion;
+    const auto structure = store.structure_version();
+    std::size_t expected = 0;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        store.set_enabled<Active>(ids[i], i % 3 != 0);
+        store.set_enabled<Moving>(ids[i], i % 5 != 0);
+        expected += i % 3 != 0 && i % 5 != 0;
+    }
+    check(store.has<Moving>(ids[0]) && store.get<const Moving>(ids[0]).speed == 5 &&
+              store.locate(ids[63]).chunk == location.chunk && store.locate(ids[63]).index == location.index &&
+              location.chunk->orderVersion == order && store.structure_version() == structure,
+          "bitmap toggle caused structural change");
+    check(query.entity_count() == expected && inactive.entity_count() == 1000, "all/none masks");
+    std::size_t visited = 0;
+    const auto visit = [&](Chunk &range) { visited += range.count; };
+    for (auto *chunk : query.chunks())
+        query.visit(*chunk, visit);
+    check(visited == expected, "direct query visit missed enabled ranges");
+    shinkou::jobs::JobSystem jobs(3);
+    parallel_chunks<Position>(jobs, query, 1, [](Chunk &chunk, Position *p) {
+        for (unsigned row = 0; row < chunk.count; ++row)
+            p[row].value = static_cast<int>(chunk.entities()[row].id);
+    });
+    ChunkPipeline pipeline;
+    pipeline.add<Position>(query, [](Chunk &chunk, Position *p) {
+        for (unsigned row = 0; row < chunk.count; ++row)
+            ++p[row].value;
+    }, 1);
+    pipeline.run(&jobs);
+    CommandBufferGroup group(store);
+    parallel_chunks_recorded<const Position>(jobs, query, 2, group,
+        [](Chunk &chunk, CommandBuffer &commands, const Position *p) {
+            for (unsigned row = 0; row < chunk.count; ++row)
+                commands.set_component(chunk.entities()[row], Result{p[row].value});
+        });
+    group.playback();
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const bool selected = i % 3 != 0 && i % 5 != 0;
+        const auto *result = store.try_get<const Result>(ids[i]);
+        check(store.is_enabled<Active>(ids[i]) == (i % 3 != 0) &&
+                  store.is_enabled<Moving>(ids[i]) == (i % 5 != 0), "swap-back corrupted masks");
+        check((result != nullptr) == selected &&
+                  store.get<const Position>(ids[i]).value == (selected ? int(ids[i].id) + 1 : 0) &&
+                  (!result || result->value == int(ids[i].id) + 1), "masked chunk slice misaligned");
+    }
+    store.remove<Active>(ids[0]);
+    check(inactive.entity_count() == 1000, "none lost entity without enableable type");
+    store.emplace<Active>(ids[0]);
+    check(store.is_enabled<Active>(ids[0]) && !store.is_enabled<Moving>(ids[0]), "new bit default");
+    store.destroy(ids[0]);
+    check(!store.set_enabled<Active>(ids[0], true), "stale entity toggle");
+    store.clear();
+    store.create_batch(shape, ids.data(), ids.size());
+    check(query.entity_count() == ids.size(), "recycled bitmap not reset");
+}
+
+void change_filters() {
+    using namespace shinkou::ecs;
+    Registry registry;
+    auto &store = registry.store();
+    auto &shape = store.archetype<Position, Velocity, Active>();
+    std::vector<shinkou::Entity> ids(2 * shape.capacity() + 1);
+    store.create_batch(shape, ids.data(), ids.size());
+    const auto e = ids.back();
+    auto &query = store.query<Position, Velocity>();
+    const auto initial = store.change_version();
+    check(type_id<const Position>() == type_id<Position>(), "const changed component identity");
+    std::as_const(registry).each<Position>([](auto, const auto &) {});
+    ChunkPipeline readers;
+    readers.add<const Velocity>(query, [](auto &, const Velocity *) {});
+    readers.run();
+    store.set_enabled<Active>(e, true);
+    check(store.change_version() == initial, "read or no-op toggle dirtied a column");
+    store.get<Position>(e).value = 27;
+    unsigned rows = 0;
+    query.each_changed<const Velocity>(initial, [&](auto, const Velocity &) { ++rows; });
+    query.each_changed<const Position>(initial, [&](auto entity, const Position &p) {
+        check(entity == e && p.value == 27, "wrong changed chunk");
+        ++rows;
+    });
+    check(rows == 1, "change filter leaked between columns");
+    const auto second = store.change_version();
+    query.each_chunk<Velocity>(changed<Position>(initial), [](Chunk &, Velocity *v) { v->value = 4; });
+    query.each_changed<const Position>(second, [&](auto, const Position &) { ++rows; });
+    check(rows == 1 && store.get<const Velocity>(e).value == 4 &&
+              store.locate(e).chunk->change_version(type_id<Velocity>()) > second,
+          "independent checkpoint or explicit write marking");
+    const auto beforeToggle = store.change_version();
+    store.set_enabled<Active>(e, false);
+    check(store.locate(e).chunk->change_version(type_id<Active>()) > beforeToggle &&
+              store.locate(e).chunk->change_version(type_id<Position>()) <= beforeToggle,
+          "enable change must dirty only its own type");
+    const auto beforeDestroy = store.change_version();
+    store.destroy(ids[0]);
+    rows = 0;
+    query.each_changed<const Position>(beforeDestroy, [&](auto, const Position &) { ++rows; });
+    check(rows == shape.capacity() - 1, "structural change missed source chunk");
+    const auto beforeReuse = store.change_version();
+    store.clear();
+    store.create(shape);
+    query.each_changed<const Position>(beforeReuse, [&](auto, const Position &) { ++rows; });
+    check(rows == shape.capacity(), "recycled chunk inherited stale version");
+}
 }
 
 int main() {
     try {
         storage_lifetimes();
+        run_buffer_blob_tests();
         command_lifetimes();
         dependency_graph(1);
         dependency_graph(4);
@@ -258,6 +442,9 @@ int main() {
         parallel_commands();
         bulk_entities();
         incremental_queries();
+        shared_chunks();
+        enableable_queries();
+        change_filters();
         std::puts("ecs runtime tests passed");
         return 0;
     } catch (const std::exception& e) {

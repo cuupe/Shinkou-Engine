@@ -2,6 +2,8 @@
 
 #include "shinkou/Math.h"
 #include <cstddef>
+#include <cstring>
+#include <type_traits>
 
 #if defined(__AVX2__) || defined(_M_AVX2)
 #include <immintrin.h>
@@ -54,135 +56,128 @@ struct Vec3SoaView {
     }
 };
 
-// Transforms four Vec3 values per SIMD iteration without changing the public
-// Vec3/Mat4 layout. Exact in-place input/output is supported.
+namespace detail {
+// A tiny projective coefficient can still matter at large coordinates. Use
+// the affine kernel only when the bottom row is exactly [0, 0, 0, 1].
+inline bool constant_unit_w(const Mat4 &m) noexcept {
+    return m.m[3] == 0 && m.m[7] == 0 && m.m[11] == 0 && m.m[15] == 1;
+}
+
+#if SHINKOU_MATH_HAS_SSE2
+struct Coordinates4 {
+    __m128 x, y, z;
+};
+
+inline Coordinates4 load_four(const Vec3 *points, std::size_t i) noexcept {
+    // Four packed Vec3s occupy exactly three registers. memcpy preserves
+    // object aliasing and handles a source with only float alignment.
+    static_assert(sizeof(Vec3) == 3 * sizeof(float) && std::is_trivially_copyable_v<Vec3>);
+    const auto *data = reinterpret_cast<const unsigned char *>(points + i);
+    __m128 a, b, c;
+    std::memcpy(&a, data, sizeof(a));
+    std::memcpy(&b, data + 16, sizeof(b));
+    std::memcpy(&c, data + 32, sizeof(c));
+    const auto ab = _mm_shuffle_ps(a, b, _MM_SHUFFLE(1, 0, 2, 1)); // y0 z0 y1 z1
+    const auto bc = _mm_shuffle_ps(b, c, _MM_SHUFFLE(2, 1, 3, 2)); // x2 y2 x3 y3
+    return {_mm_shuffle_ps(a, bc, _MM_SHUFFLE(2, 0, 3, 0)),
+            _mm_shuffle_ps(ab, bc, _MM_SHUFFLE(3, 1, 2, 0)),
+            _mm_shuffle_ps(ab, c, _MM_SHUFFLE(3, 0, 3, 1))};
+}
+
+inline void store_four(Vec3 *points, std::size_t i, Coordinates4 p) noexcept {
+    const auto xy = _mm_shuffle_ps(p.x, p.y, _MM_SHUFFLE(2, 0, 2, 0)); // x0 x2 y0 y2
+    const auto zx = _mm_shuffle_ps(p.z, p.x, _MM_SHUFFLE(3, 1, 2, 0)); // z0 z2 x1 x3
+    const auto yz = _mm_shuffle_ps(p.y, p.z, _MM_SHUFFLE(3, 1, 3, 1)); // y1 y3 z1 z3
+    const auto a = _mm_shuffle_ps(xy, zx, _MM_SHUFFLE(2, 0, 2, 0));
+    const auto b = _mm_shuffle_ps(yz, xy, _MM_SHUFFLE(3, 1, 2, 0));
+    const auto c = _mm_shuffle_ps(zx, yz, _MM_SHUFFLE(3, 1, 3, 1));
+    auto *data = reinterpret_cast<unsigned char *>(points + i);
+    std::memcpy(data, &a, sizeof(a));
+    std::memcpy(data + 16, &b, sizeof(b));
+    std::memcpy(data + 32, &c, sizeof(c));
+}
+
+inline Coordinates4 load_four(Vec3SoaConstView points, std::size_t i) noexcept {
+    return {_mm_loadu_ps(points.x + i), _mm_loadu_ps(points.y + i), _mm_loadu_ps(points.z + i)};
+}
+
+inline void store_four(Vec3SoaView points, std::size_t i, Coordinates4 p) noexcept {
+    _mm_storeu_ps(points.x + i, p.x);
+    _mm_storeu_ps(points.y + i, p.y);
+    _mm_storeu_ps(points.z + i, p.z);
+}
+
+enum class TransformMode { Direction, Affine, Projective };
+
+template <TransformMode Mode, class Input, class Output>
+inline void transform_four_wide(const Mat4 &matrix, Input input, Output output,
+                                std::size_t end) noexcept {
+    const Mat4 m = matrix;
+    for (std::size_t i = 0; i < end; i += 4) {
+        const auto p = load_four(input, i);
+        const auto row = [&](int r) {
+            const auto xy = _mm_add_ps(_mm_mul_ps(p.x, _mm_set1_ps(m.m[r])),
+                                       _mm_mul_ps(p.y, _mm_set1_ps(m.m[r + 4])));
+            const auto xyz = _mm_add_ps(xy, _mm_mul_ps(p.z, _mm_set1_ps(m.m[r + 8])));
+            if constexpr (Mode == TransformMode::Direction)
+                return xyz;
+            return _mm_add_ps(xyz, _mm_set1_ps(m.m[r + 12]));
+        };
+        Coordinates4 result{row(0), row(1), row(2)};
+        if constexpr (Mode == TransformMode::Projective) {
+            const auto w = row(3);
+            const auto one = _mm_set1_ps(1.0f);
+            const auto valid = _mm_cmpgt_ps(_mm_andnot_ps(_mm_set1_ps(-0.f), w),
+                                            _mm_set1_ps(Epsilon));
+            const auto safe = _mm_or_ps(_mm_and_ps(valid, w), _mm_andnot_ps(valid, one));
+            const auto inverseW = _mm_div_ps(one, safe);
+            result.x = _mm_mul_ps(result.x, inverseW);
+            result.y = _mm_mul_ps(result.y, inverseW);
+            result.z = _mm_mul_ps(result.z, inverseW);
+        }
+        store_four(output, i, result);
+    }
+}
+
+template <class Input, class Output>
+inline std::size_t transform_points_sse(const Mat4 &matrix, Input input, Output output,
+                                        std::size_t count) noexcept {
+    const auto end = count / 4 * 4;
+    if (constant_unit_w(matrix))
+        transform_four_wide<TransformMode::Affine>(matrix, input, output, end);
+    else
+        transform_four_wide<TransformMode::Projective>(matrix, input, output, end);
+    return end;
+}
+#endif
+} // namespace detail
+
+// Exact in-place input/output is safe. Each batch loads all coordinates before
+// writing any of them. Other overlapping ranges are unsupported.
 inline void TransformPointsSimd(const Mat4 &matrix, ConstArrayView<Vec3> input,
                                 ArrayView<Vec3> output) noexcept {
     if (input.size() != output.size())
         return;
-    // Keep the aliasing contract explicit. The SIMD loop is optimized for
-    // independent ranges; exact in-place transforms use a scalar snapshot so
-    // compiler vectorization cannot reorder a load past an overlapping store.
-    if (input.data() == output.data()) {
-        for (std::size_t index = 0; index < input.size(); ++index)
-            output[index] = TransformPoint(matrix, input[index]);
-        return;
-    }
-
+    std::size_t index = 0;
 #if SHINKOU_MATH_HAS_SSE2
-    const __m128 m0 = _mm_set1_ps(matrix.m[0]);
-    const __m128 m1 = _mm_set1_ps(matrix.m[1]);
-    const __m128 m2 = _mm_set1_ps(matrix.m[2]);
-    const __m128 m3 = _mm_set1_ps(matrix.m[3]);
-    const __m128 m4 = _mm_set1_ps(matrix.m[4]);
-    const __m128 m5 = _mm_set1_ps(matrix.m[5]);
-    const __m128 m6 = _mm_set1_ps(matrix.m[6]);
-    const __m128 m7 = _mm_set1_ps(matrix.m[7]);
-    const __m128 m8 = _mm_set1_ps(matrix.m[8]);
-    const __m128 m9 = _mm_set1_ps(matrix.m[9]);
-    const __m128 m10 = _mm_set1_ps(matrix.m[10]);
-    const __m128 m11 = _mm_set1_ps(matrix.m[11]);
-    const __m128 m12 = _mm_set1_ps(matrix.m[12]);
-    const __m128 m13 = _mm_set1_ps(matrix.m[13]);
-    const __m128 m14 = _mm_set1_ps(matrix.m[14]);
-    const __m128 m15 = _mm_set1_ps(matrix.m[15]);
-    const __m128 one = _mm_set1_ps(1.0f);
-    const __m128 epsilon = _mm_set1_ps(Epsilon);
-    const __m128 signMask = _mm_set1_ps(-0.0f);
-
-    const std::size_t simdCount = input.size() / 4 * 4;
-    for (std::size_t index = 0; index < simdCount; index += 4) {
-        const Vec3 &p0 = input[index + 0];
-        const Vec3 &p1 = input[index + 1];
-        const Vec3 &p2 = input[index + 2];
-        const Vec3 &p3 = input[index + 3];
-        const __m128 x = _mm_set_ps(p3.x, p2.x, p1.x, p0.x);
-        const __m128 y = _mm_set_ps(p3.y, p2.y, p1.y, p0.y);
-        const __m128 z = _mm_set_ps(p3.z, p2.z, p1.z, p0.z);
-
-        __m128 resultX =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m0), _mm_mul_ps(y, m4)), _mm_mul_ps(z, m8));
-        __m128 resultY =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m1), _mm_mul_ps(y, m5)), _mm_mul_ps(z, m9));
-        __m128 resultZ =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m2), _mm_mul_ps(y, m6)), _mm_mul_ps(z, m10));
-        __m128 resultW =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m3), _mm_mul_ps(y, m7)), _mm_mul_ps(z, m11));
-        resultX = _mm_add_ps(resultX, m12);
-        resultY = _mm_add_ps(resultY, m13);
-        resultZ = _mm_add_ps(resultZ, m14);
-        resultW = _mm_add_ps(resultW, m15);
-
-        const __m128 absoluteW = _mm_andnot_ps(signMask, resultW);
-        const __m128 validW = _mm_cmpgt_ps(absoluteW, epsilon);
-        const __m128 safeW = _mm_or_ps(_mm_and_ps(validW, resultW), _mm_andnot_ps(validW, one));
-        resultX = _mm_div_ps(resultX, safeW);
-        resultY = _mm_div_ps(resultY, safeW);
-        resultZ = _mm_div_ps(resultZ, safeW);
-
-        alignas(16) float xValues[4];
-        alignas(16) float yValues[4];
-        alignas(16) float zValues[4];
-        _mm_storeu_ps(xValues, resultX);
-        _mm_storeu_ps(yValues, resultY);
-        _mm_storeu_ps(zValues, resultZ);
-        for (std::size_t lane = 0; lane < 4; ++lane)
-            output[index + lane] = {xValues[lane], yValues[lane], zValues[lane]};
-    }
-    for (std::size_t index = simdCount; index < input.size(); ++index)
-        output[index] = TransformPoint(matrix, input[index]);
-#else
-    for (std::size_t index = 0; index < input.size(); ++index)
-        output[index] = TransformPoint(matrix, input[index]);
+    index = detail::transform_points_sse(matrix, input.data(), output.data(), input.size());
 #endif
+    for (; index < input.size(); ++index)
+        output[index] = TransformPoint(matrix, input[index]);
 }
 
-// Direction transform variant: identical layout and aliasing guarantees, but
-// deliberately omits translation and perspective division.
 inline void TransformVectorsSimd(const Mat4 &matrix, ConstArrayView<Vec3> input,
                                  ArrayView<Vec3> output) noexcept {
     if (input.size() != output.size())
         return;
+    std::size_t index = 0;
 #if SHINKOU_MATH_HAS_SSE2
-    const __m128 m0 = _mm_set1_ps(matrix.m[0]);
-    const __m128 m1 = _mm_set1_ps(matrix.m[1]);
-    const __m128 m2 = _mm_set1_ps(matrix.m[2]);
-    const __m128 m4 = _mm_set1_ps(matrix.m[4]);
-    const __m128 m5 = _mm_set1_ps(matrix.m[5]);
-    const __m128 m6 = _mm_set1_ps(matrix.m[6]);
-    const __m128 m8 = _mm_set1_ps(matrix.m[8]);
-    const __m128 m9 = _mm_set1_ps(matrix.m[9]);
-    const __m128 m10 = _mm_set1_ps(matrix.m[10]);
-    const std::size_t simdCount = input.size() / 4 * 4;
-    for (std::size_t index = 0; index < simdCount; index += 4) {
-        const Vec3 &p0 = input[index + 0];
-        const Vec3 &p1 = input[index + 1];
-        const Vec3 &p2 = input[index + 2];
-        const Vec3 &p3 = input[index + 3];
-        const __m128 x = _mm_set_ps(p3.x, p2.x, p1.x, p0.x);
-        const __m128 y = _mm_set_ps(p3.y, p2.y, p1.y, p0.y);
-        const __m128 z = _mm_set_ps(p3.z, p2.z, p1.z, p0.z);
-        const __m128 resultX =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m0), _mm_mul_ps(y, m4)), _mm_mul_ps(z, m8));
-        const __m128 resultY =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m1), _mm_mul_ps(y, m5)), _mm_mul_ps(z, m9));
-        const __m128 resultZ =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m2), _mm_mul_ps(y, m6)), _mm_mul_ps(z, m10));
-        alignas(16) float xValues[4];
-        alignas(16) float yValues[4];
-        alignas(16) float zValues[4];
-        _mm_storeu_ps(xValues, resultX);
-        _mm_storeu_ps(yValues, resultY);
-        _mm_storeu_ps(zValues, resultZ);
-        for (std::size_t lane = 0; lane < 4; ++lane)
-            output[index + lane] = {xValues[lane], yValues[lane], zValues[lane]};
-    }
-    for (std::size_t index = simdCount; index < input.size(); ++index)
-        output[index] = TransformVector(matrix, input[index]);
-#else
-    for (std::size_t index = 0; index < input.size(); ++index)
-        output[index] = TransformVector(matrix, input[index]);
+    index = input.size() / 4 * 4;
+    detail::transform_four_wide<detail::TransformMode::Direction>(
+        matrix, input.data(), output.data(), index);
 #endif
+    for (; index < input.size(); ++index)
+        output[index] = TransformVector(matrix, input[index]);
 }
 
 inline void LerpSimd(ConstArrayView<Vec3> a, ConstArrayView<Vec3> b, ArrayView<Vec3> output,
@@ -232,93 +227,45 @@ inline SHINKOU_MATH_NOINLINE void TransformPointsSoaSimd(const Mat4 &matrix, Vec
                                                          Vec3SoaView output) noexcept {
     if (!input.valid() || !output.valid() || input.count != output.count)
         return;
+    std::size_t index = 0;
 #if SHINKOU_MATH_HAS_AVX2 && !defined(__MINGW32__)
-    const __m256 m0 = _mm256_set1_ps(matrix.m[0]), m1 = _mm256_set1_ps(matrix.m[1]),
-                 m2 = _mm256_set1_ps(matrix.m[2]), m3 = _mm256_set1_ps(matrix.m[3]);
-    const __m256 m4 = _mm256_set1_ps(matrix.m[4]), m5 = _mm256_set1_ps(matrix.m[5]),
-                 m6 = _mm256_set1_ps(matrix.m[6]), m7 = _mm256_set1_ps(matrix.m[7]);
-    const __m256 m8 = _mm256_set1_ps(matrix.m[8]), m9 = _mm256_set1_ps(matrix.m[9]),
-                 m10 = _mm256_set1_ps(matrix.m[10]), m11 = _mm256_set1_ps(matrix.m[11]);
-    const __m256 m12 = _mm256_set1_ps(matrix.m[12]), m13 = _mm256_set1_ps(matrix.m[13]),
-                 m14 = _mm256_set1_ps(matrix.m[14]), m15 = _mm256_set1_ps(matrix.m[15]);
-    const __m256 one = _mm256_set1_ps(1.0f), epsilon = _mm256_set1_ps(Epsilon),
-                 signMask = _mm256_set1_ps(-0.0f);
-    const std::size_t vectorCount = input.count / 8 * 8;
-    for (std::size_t index = 0; index < vectorCount; index += 8) {
-        const __m256 x = _mm256_loadu_ps(input.x + index), y = _mm256_loadu_ps(input.y + index),
-                     z = _mm256_loadu_ps(input.z + index);
-        __m256 resultX = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, m0), _mm256_mul_ps(y, m4)),
-                                       _mm256_mul_ps(z, m8));
-        __m256 resultY = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, m1), _mm256_mul_ps(y, m5)),
-                                       _mm256_mul_ps(z, m9));
-        __m256 resultZ = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, m2), _mm256_mul_ps(y, m6)),
-                                       _mm256_mul_ps(z, m10));
-        __m256 resultW = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, m3), _mm256_mul_ps(y, m7)),
-                                       _mm256_mul_ps(z, m11));
-        resultX = _mm256_add_ps(resultX, m12);
-        resultY = _mm256_add_ps(resultY, m13);
-        resultZ = _mm256_add_ps(resultZ, m14);
-        resultW = _mm256_add_ps(resultW, m15);
-        const __m256 validW =
-            _mm256_cmp_ps(_mm256_andnot_ps(signMask, resultW), epsilon, _CMP_GT_OQ);
-        const __m256 safeW = _mm256_blendv_ps(one, resultW, validW);
-        _mm256_storeu_ps(output.x + index, _mm256_div_ps(resultX, safeW));
-        _mm256_storeu_ps(output.y + index, _mm256_div_ps(resultY, safeW));
-        _mm256_storeu_ps(output.z + index, _mm256_div_ps(resultZ, safeW));
-    }
-    for (std::size_t index = vectorCount; index < input.count; ++index) {
-        const Vec3 point = TransformPoint(matrix, {input.x[index], input.y[index], input.z[index]});
-        output.x[index] = point.x;
-        output.y[index] = point.y;
-        output.z[index] = point.z;
+    const Mat4 m = matrix;
+    const bool affine = detail::constant_unit_w(m);
+    const auto end = input.count / 8 * 8;
+    for (; index < end; index += 8) {
+        const auto x = _mm256_loadu_ps(input.x + index);
+        const auto y = _mm256_loadu_ps(input.y + index);
+        const auto z = _mm256_loadu_ps(input.z + index);
+        const auto row = [&](int r) {
+            const auto xy = _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(m.m[r])),
+                                          _mm256_mul_ps(y, _mm256_set1_ps(m.m[r + 4])));
+            const auto xyz = _mm256_add_ps(xy, _mm256_mul_ps(z, _mm256_set1_ps(m.m[r + 8])));
+            return _mm256_add_ps(xyz, _mm256_set1_ps(m.m[r + 12]));
+        };
+        auto resultX = row(0), resultY = row(1), resultZ = row(2);
+        if (!affine) {
+            const auto w = row(3);
+            const auto one = _mm256_set1_ps(1.0f);
+            const auto valid = _mm256_cmp_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.f), w),
+                                             _mm256_set1_ps(Epsilon), _CMP_GT_OQ);
+            const auto inverseW = _mm256_div_ps(one, _mm256_blendv_ps(one, w, valid));
+            resultX = _mm256_mul_ps(resultX, inverseW);
+            resultY = _mm256_mul_ps(resultY, inverseW);
+            resultZ = _mm256_mul_ps(resultZ, inverseW);
+        }
+        _mm256_storeu_ps(output.x + index, resultX);
+        _mm256_storeu_ps(output.y + index, resultY);
+        _mm256_storeu_ps(output.z + index, resultZ);
     }
 #elif SHINKOU_MATH_HAS_SSE2
-    const __m128 m0 = _mm_set1_ps(matrix.m[0]), m1 = _mm_set1_ps(matrix.m[1]),
-                 m2 = _mm_set1_ps(matrix.m[2]), m3 = _mm_set1_ps(matrix.m[3]);
-    const __m128 m4 = _mm_set1_ps(matrix.m[4]), m5 = _mm_set1_ps(matrix.m[5]),
-                 m6 = _mm_set1_ps(matrix.m[6]), m7 = _mm_set1_ps(matrix.m[7]);
-    const __m128 m8 = _mm_set1_ps(matrix.m[8]), m9 = _mm_set1_ps(matrix.m[9]),
-                 m10 = _mm_set1_ps(matrix.m[10]), m11 = _mm_set1_ps(matrix.m[11]);
-    const __m128 m12 = _mm_set1_ps(matrix.m[12]), m13 = _mm_set1_ps(matrix.m[13]),
-                 m14 = _mm_set1_ps(matrix.m[14]), m15 = _mm_set1_ps(matrix.m[15]);
-    const __m128 one = _mm_set1_ps(1.0f), epsilon = _mm_set1_ps(Epsilon),
-                 signMask = _mm_set1_ps(-0.0f);
-    const std::size_t vectorCount = input.count / 4 * 4;
-    for (std::size_t index = 0; index < vectorCount; index += 4) {
-        const __m128 x = _mm_loadu_ps(input.x + index), y = _mm_loadu_ps(input.y + index),
-                     z = _mm_loadu_ps(input.z + index);
-        __m128 resultX =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m0), _mm_mul_ps(y, m4)), _mm_mul_ps(z, m8));
-        __m128 resultY =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m1), _mm_mul_ps(y, m5)), _mm_mul_ps(z, m9));
-        __m128 resultZ =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m2), _mm_mul_ps(y, m6)), _mm_mul_ps(z, m10));
-        __m128 resultW =
-            _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, m3), _mm_mul_ps(y, m7)), _mm_mul_ps(z, m11));
-        resultX = _mm_add_ps(resultX, m12);
-        resultY = _mm_add_ps(resultY, m13);
-        resultZ = _mm_add_ps(resultZ, m14);
-        resultW = _mm_add_ps(resultW, m15);
-        const __m128 validW = _mm_cmpgt_ps(_mm_andnot_ps(signMask, resultW), epsilon);
-        const __m128 safeW = _mm_or_ps(_mm_and_ps(validW, resultW), _mm_andnot_ps(validW, one));
-        _mm_storeu_ps(output.x + index, _mm_div_ps(resultX, safeW));
-        _mm_storeu_ps(output.y + index, _mm_div_ps(resultY, safeW));
-        _mm_storeu_ps(output.z + index, _mm_div_ps(resultZ, safeW));
-    }
-    for (std::size_t index = vectorCount; index < input.count; ++index) {
-        const Vec3 point = TransformPoint(matrix, {input.x[index], input.y[index], input.z[index]});
-        output.x[index] = point.x;
-        output.y[index] = point.y;
-        output.z[index] = point.z;
-    }
-#else
-    for (std::size_t index = 0; index < input.count; ++index) {
-        const Vec3 point = TransformPoint(matrix, {input.x[index], input.y[index], input.z[index]});
-        output.x[index] = point.x;
-        output.y[index] = point.y;
-        output.z[index] = point.z;
-    }
+    index = detail::transform_points_sse(matrix, input, output, input.count);
 #endif
+    for (; index < input.count; ++index) {
+        const Vec3 point = TransformPoint(matrix, {input.x[index], input.y[index], input.z[index]});
+        output.x[index] = point.x;
+        output.y[index] = point.y;
+        output.z[index] = point.z;
+    }
 }
 
 inline SHINKOU_MATH_NOINLINE void LerpSoaSimd(Vec3SoaConstView a, Vec3SoaConstView b,

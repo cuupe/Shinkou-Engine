@@ -67,7 +67,8 @@ class SkinningRenderer {
     bool uses_compute(Entity mesh) const noexcept;
     // For custom graphs. StandardRenderPipeline::build_world handles this automatically.
     bool extract(Renderer &, const World &, RenderScene &, float aspectRatio,
-                 const RenderView *overrideView = nullptr, bool includeOffscreen = true);
+                 const RenderView *overrideView = nullptr, bool includeOffscreen = true,
+                 const RasterExtraction *raster = nullptr);
     void complete_frame(bool submitted);
     void release(Renderer &);
     const std::string &last_error() const noexcept {

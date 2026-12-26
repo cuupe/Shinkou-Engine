@@ -1,4 +1,5 @@
 #include "MmdMesh.h"
+#include "MmdIndices.h"
 #include "shinkou/render/Renderer.h"
 
 #include <algorithm>
@@ -371,7 +372,7 @@ bool MmdMesh::create(Renderer &renderer, StandardRenderPipeline &pipeline, World
                     return fail("MMD outline mask: " + renderer.last_error());
                 textures_.push_back(inkMask);
             }
-            std::vector<std::uint32_t> remap(initialVertices.size(), UINT32_MAX);
+            std::vector<std::uint32_t> remap(initialVertices.size()), sources;
             for (const auto &part : model.materials) {
                 if (!casts_outline(part))
                     continue;
@@ -379,28 +380,34 @@ bool MmdMesh::create(Renderer &renderer, StandardRenderPipeline &pipeline, World
                 const auto slot = found == tiles.end() ? 0u : found->second;
                 const auto first = model.indices.begin() + part.firstIndex;
                 const auto last = first + part.indexCount;
-                for (auto it = first; it != last; ++it)
-                    remap[*it] = UINT32_MAX;
-                const auto append = [&](std::uint32_t source) {
-                    auto &index = remap[source];
-                    if (index == UINT32_MAX) {
-                        index = static_cast<std::uint32_t>(initialVertices.size() + ink_.size());
-                        const auto &v = model.vertices[source];
-                        const float scale = std::isfinite(v.edgeScale) ? v.edgeScale : 0.f;
-                        const float width = .019f * std::clamp(part.edgeSize / .6f, .9f, 1.08f) *
-                                            std::clamp(scale, 0.f, 1.06f);
-                        const auto coord = [&](unsigned offset, float uv) {
-                            return (offset * tile + border + .5f + std::clamp(uv, 0.f, 1.f) * (interior - 1)) / side;
-                        };
-                        ink_.push_back({source, width,
-                                        {coord(slot % grid, v.uv.x), coord(slot / grid, v.uv.y)}});
-                    }
-                    shell.push_back(index);
+                // Pack the animated hull in source order so every frame reads
+                // the base vertices sequentially. Material seams need separate
+                // entries because both the mask coordinates and widths can vary.
+                const auto base = static_cast<std::uint32_t>(initialVertices.size() + ink_.size());
+                sources.clear();
+                for (auto it = first; it != last; ++it) {
+                    if (remap[*it] == base)
+                        continue;
+                    remap[*it] = base;
+                    sources.push_back(*it);
+                }
+                std::sort(sources.begin(), sources.end());
+                const auto coord = [&](unsigned offset, float uv) {
+                    return (offset * tile + border + .5f + std::clamp(uv, 0.f, 1.f) * (interior - 1)) / side;
                 };
+                for (const auto source : sources) {
+                    remap[source] = static_cast<std::uint32_t>(initialVertices.size() + ink_.size());
+                    const auto &v = model.vertices[source];
+                    const float scale = std::isfinite(v.edgeScale) ? v.edgeScale : 0.f;
+                    const float width = .019f * std::clamp(part.edgeSize / .6f, .9f, 1.08f) *
+                                        std::clamp(scale, 0.f, 1.06f);
+                    ink_.push_back({source, width,
+                                    {coord(slot % grid, v.uv.x), coord(slot / grid, v.uv.y)}});
+                }
                 for (auto it = first; it != last; it += 3) {
-                    append(it[0]);
-                    append(it[2]);
-                    append(it[1]);
+                    shell.push_back(remap[it[0]]);
+                    shell.push_back(remap[it[2]]);
+                    shell.push_back(remap[it[1]]);
                 }
             }
         }
@@ -421,13 +428,9 @@ bool MmdMesh::create(Renderer &renderer, StandardRenderPipeline &pipeline, World
             if (!alternate_) return fail("MMD previous pose: " + renderer.last_error());
         }
         upload_.data.swap(vb.initialData);
-        const auto baseBytes = model.indices.size() * sizeof(std::uint32_t);
-        BufferDesc ib{baseBytes + shell.size() * sizeof(std::uint32_t), sizeof(std::uint32_t), false, true};
-        ib.initialData.resize(ib.size);
-        std::memcpy(ib.initialData.data(), model.indices.data(), baseBytes);
-        if (!shell.empty())
-            std::memcpy(ib.initialData.data() + baseBytes, shell.data(), ib.size - baseBytes);
-        indices_ = renderer.create_buffer(ib);
+        const auto packed = pack_mmd_indices(model.indices, shell,
+                                             static_cast<std::uint32_t>(initialVertices.size()));
+        indices_ = renderer.create_buffer(packed.buffer);
         if (!indices_)
             return fail("MMD index buffer: " + renderer.last_error());
 
@@ -446,8 +449,9 @@ bool MmdMesh::create(Renderer &renderer, StandardRenderPipeline &pipeline, World
                                       c.x, c.y, c.z, c.w}];
             if (!surface) {
                 const auto texture = part.texture < 0 ? SurfaceTexture{} : textures.at(part.texture);
+                // The stage and locomotion rigs both stay below the tiling threshold.
                 surface = anime::create_material(renderer, pipeline, pbr_material(part, texture, mode),
-                                                 mode);
+                                                 mode, anime::LightSelection::Linear);
                 if (!surface)
                     return fail("MMD material " + part.name + ": " + pipeline.last_error());
                 materials_.push_back(surface);
@@ -476,13 +480,15 @@ bool MmdMesh::create(Renderer &renderer, StandardRenderPipeline &pipeline, World
             ink.baseColorTexture = inkMask;
             ink.alphaTest = static_cast<bool>(inkMask);
             ink.alphaCutoff = .65f;
-            const auto surface = anime::create_material(renderer, pipeline, ink, SurfaceShading::Ink);
+            const auto surface = anime::create_material(renderer, pipeline, ink, SurfaceShading::Ink,
+                                                        anime::LightSelection::Linear);
             if (!surface)
                 return fail("MMD ink material: " + pipeline.last_error());
             materials_.push_back(surface);
             MeshRendererComponent mesh{upload_.buffer, indices_, surface,
                                        static_cast<std::uint32_t>(shell.size())};
             mesh.firstIndex = static_cast<std::uint32_t>(model.indices.size());
+            mesh.vertexOffset = packed.outlineVertexOffset;
             mesh.boundsRadius = 0;
             groups.push_back(mesh);
         }
@@ -517,19 +523,34 @@ void MmdMesh::pack_vertices(const std::vector<PbrMeshVertex> &vertices,
 
 bool MmdMesh::update(Renderer &renderer, const std::vector<PbrMeshVertex> &vertices,
                      const anime::AnimeFacePose &face) {
-    if (!world_ || vertices.size() + ink_.size() != upload_.data.size() / sizeof(PbrMeshVertex))
+    return submit_update(renderer, face, prepare_update(current_pose(renderer), vertices));
+}
+
+const BufferDesc *MmdMesh::current_pose(const Renderer &renderer) const {
+    const auto *desc = renderer.resource_description(upload_.buffer);
+    return desc ? std::get_if<BufferDesc>(desc) : nullptr;
+}
+
+MmdMesh::PoseUpdate MmdMesh::prepare_update(const BufferDesc *current,
+                                            const std::vector<PbrMeshVertex> &vertices) {
+    if (!world_ || !current ||
+        vertices.size() + ink_.size() != upload_.data.size() / sizeof(PbrMeshVertex))
+        return PoseUpdate::Invalid;
+    if (current->initialData.size() == upload_.data.size() &&
+        !std::memcmp(current->initialData.data(), vertices.data(), vertices.size() * sizeof(PbrMeshVertex)))
+        return PoseUpdate::Stationary;
+    pack_vertices(vertices, upload_.data);
+    return PoseUpdate::Packed;
+}
+
+bool MmdMesh::submit_update(Renderer &renderer, const anime::AnimeFacePose &face, PoseUpdate update) {
+    if (update == PoseUpdate::Invalid)
         return false;
     for (auto &binding : faces_)
         if (!binding.update(renderer,face))
             return false;
-    const auto *desc = renderer.resource_description(upload_.buffer);
-    const auto *current = desc ? std::get_if<BufferDesc>(desc) : nullptr;
-    if (!current)
-        return false;
     const auto previous = upload_.buffer;
-    if (current->initialData.size() != upload_.data.size() ||
-        std::memcmp(current->initialData.data(), vertices.data(), vertices.size() * sizeof(PbrMeshVertex))) {
-        pack_vertices(vertices, upload_.data);
+    if (update == PoseUpdate::Packed) {
         if (alternate_) std::swap(upload_.buffer, alternate_);
         if (!renderer.update_buffer_and_swap(upload_)) {
             if (alternate_) std::swap(upload_.buffer, alternate_);

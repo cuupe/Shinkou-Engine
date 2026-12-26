@@ -33,12 +33,59 @@ void merge(RenderDescriptorValidationResult &target,
 }
 } // namespace
 
+PbrMaterialDesc make_pbr_material(const PbrLightingParameters &p) {
+    PbrMaterialDesc m;
+    m.baseColorFactor = {p.baseColor.x,p.baseColor.y,p.baseColor.z,1};
+    m.metallic = p.metallic;
+    m.roughness = p.roughness;
+    m.normalScale = p.normalScale;
+    m.occlusionStrength = p.occlusionStrength;
+    m.emissiveFactor = p.emissiveColor;
+    m.emissiveStrength = p.emissiveStrength;
+    m.clearCoat = p.clearCoat;
+    m.clearCoatRoughness = p.clearCoatRoughness;
+    return m;
+}
+
 RenderDescriptorValidationResult validate_pbr_material(const PbrMaterialDesc &material) {
     RenderDescriptorValidationResult result;
     const auto non_negative = [&result](float value, const char *name) {
         if (!finite(value) || value < 0.0f)
             result.errors.emplace_back(std::string(name) + " must be finite and non-negative");
     };
+    const auto unit = [](float x) { return x >= 0 && x <= 1; };
+    if (!unit(material.sheen) || !unit(material.sheenRoughness) ||
+        !unit(material.sheenColor.x) || !unit(material.sheenColor.y) || !unit(material.sheenColor.z))
+        add_error(result, "sheen, sheenRoughness and sheenColor must be in [0, 1]");
+    non_negative(material.absorption.x, "absorption.r");
+    non_negative(material.absorption.y, "absorption.g");
+    non_negative(material.absorption.z, "absorption.b");
+    if (!unit(material.clearCoat) || !unit(material.clearCoatRoughness) ||
+        !unit(std::abs(material.anisotropy)) || !unit(material.subsurface) ||
+        !unit(material.transmission) || !unit(material.thickness) ||
+        !(material.indexOfRefraction>=1 && material.indexOfRefraction<=3) ||
+        !unit(material.scatterColor.x) || !unit(material.scatterColor.y) ||
+        !unit(material.scatterColor.z) || !finite(material.lightmapScaleOffset.x) ||
+        !finite(material.lightmapScaleOffset.y) || !finite(material.lightmapScaleOffset.z) ||
+        !finite(material.lightmapScaleOffset.w))
+        add_error(result, "invalid PBR layer parameters");
+    const bool transparent = material.blend != SurfaceBlend::Opaque;
+    if (material.blend < SurfaceBlend::Opaque || material.blend > SurfaceBlend::WeightedOIT ||
+        (transparent && (material.alphaTest || material.instanced || material.lightmap)) ||
+        (material.instanced && material.lightmap) ||
+        (material.transmission>0 && (!transparent || material.blend==SurfaceBlend::Additive)))
+        add_error(result, "incompatible blend, transmission, cutout, lightmap or instancing");
+    validate_texture_handle(result,material.lightmap,"lightmap");
+    if (material.reflectionProbes.size()>4 ||
+        (!material.reflectionProbes.empty() && !material.ibl.prefilteredEnvironment))
+        add_error(result,"local reflections need one to four probes and an IBL atlas");
+    for (const auto &p : material.reflectionProbes) {
+        if (!finite(p.center.x) || !finite(p.center.y) || !finite(p.center.z) ||
+            !finite(p.halfSize.x) || !finite(p.halfSize.y) || !finite(p.halfSize.z) ||
+            std::min({p.halfSize.x,p.halfSize.y,p.halfSize.z})<=0 ||
+            !finite(p.blendDistance) || !(p.blendDistance>0))
+            add_error(result,"invalid reflection probe box");
+    }
     non_negative(material.indirectDiffuseScale, "indirectDiffuseScale");
     non_negative(material.baseColorFactor.x, "baseColorFactor.r");
     non_negative(material.baseColorFactor.y, "baseColorFactor.g");

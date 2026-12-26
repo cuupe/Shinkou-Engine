@@ -97,6 +97,9 @@ class AnimationController {
     }
     std::size_t state() const noexcept { return state_; }
     const Animator &animator() const noexcept { return animator_; }
+    // Post-sampling modifiers may edit this controller's pose without taking
+    // ownership of its player or changing playback and transition state.
+    Pose &output_pose() noexcept { return animator_.pose(); }
 
     // One edge per step. Larger priority wins, then specific source over AnyState,
     // then declaration order. Only the winner consumes its triggers. An active

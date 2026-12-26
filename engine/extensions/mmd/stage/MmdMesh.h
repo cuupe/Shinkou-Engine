@@ -34,6 +34,13 @@ class MmdMesh {
                 bool outline = true);
     bool update(render::Renderer &, const std::vector<render::PbrMeshVertex> &vertices,
                 const anime::AnimeFacePose &face);
+    // Snapshot the retained pose on the render thread. Only prepare_update
+    // runs on workers and it writes exclusively to this mesh's staging data.
+    enum class PoseUpdate { Invalid, Stationary, Packed };
+    const render::BufferDesc *current_pose(const render::Renderer &) const;
+    PoseUpdate prepare_update(const render::BufferDesc *current,
+                              const std::vector<render::PbrMeshVertex> &vertices);
+    bool submit_update(render::Renderer &, const anime::AnimeFacePose &, PoseUpdate);
     void set_pose(const math::Transform &, bool visible);
     void release(render::Renderer &);
 };

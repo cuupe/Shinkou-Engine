@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="engine-sun" x1="30%" y1="0%" x2="68%" y2="100%">
+      <stop stop-color="#FFDB52"/>
+      <stop offset=".5" stop-color="#FFAB17"/>
+      <stop offset="1" stop-color="#FF8105"/>
+    </linearGradient>
+    <linearGradient id="engine-fold" x1="45%" y1="0%" x2="52%" y2="100%">
+      <stop stop-color="#2335B6"/>
+      <stop offset="1" stop-color="#10206E"/>
+    </linearGradient>
+    <linearGradient id="engine-edge" x1="65%" y1="2%" x2="47%" y2="96%">
+      <stop stop-color="#67E4FF"/>
+      <stop offset=".5" stop-color="#25A4FF"/>
+      <stop offset="1" stop-color="#1954F7"/>
+    </linearGradient>
+    <linearGradient id="engine-face" x1="25%" y1="3%" x2="63%" y2="95%">
+      <stop stop-color="#396FFF"/>
+      <stop offset=".5" stop-color="#2A4DF4"/>
+      <stop offset="1" stop-color="#232ABF"/>
+    </linearGradient>
+    <g id="engine-blade">
+      <path fill="url(#engine-fold)"
+            d="M128 14 166 79.818 C182 107.531 180 134 164 158 A60 60 0 0 0 84 90.210Z"/>
+      <path fill="url(#engine-face)"
+            d="M128 14 166 79.818 C182 107.531 180 134 164 158 C165 99 136 59 84 90.210Z"/>
+      <path fill="url(#engine-edge)"
+            d="M128 14 166 79.818 C182 107.531 180 134 164 158 C172 112 149 61 128 14Z"/>
+    </g>
+  </defs>
+  <g transform="translate(0 7)">
+    <circle cx="128" cy="146" r="27" fill="url(#engine-sun)"/>
+    <path fill="#FFF" transform="translate(128 146) scale(.675)"
+          d="M0-30 C3-10 7-5 25 0 C7 5 3 10 0 30 C-3 10-7 5-25 0 C-7-5-3-10 0-30Z"/>
+    <use xlink:href="#engine-blade"/>
+    <use xlink:href="#engine-blade" transform="rotate(120 128 146)"/>
+    <use xlink:href="#engine-blade" transform="rotate(240 128 146)"/>
+  </g>
+</svg>

@@ -7,7 +7,12 @@ class DxrLighting {
   public:
     virtual ~DxrLighting() = default;
     virtual bool belongs_to(const IRenderBackend &) const noexcept = 0;
-    virtual bool native_transfer() const noexcept { return false; }
+    // Same-device producers can expose the padded RGBA16F pixel prefix as
+    // uint2 elements. The trailer with counters and probes stays private.
+    virtual unsigned output_pitch_pixels() const noexcept { return 0; }
+    virtual bool create_output_view(IRenderBackend &, ResourceHandle, const BufferDesc &) {
+        return false;
+    }
     virtual void copy_to(IRenderBackend &, ResourceHandle) = 0;
     virtual void resolve_counters(RayLightingStats &) noexcept = 0;
     virtual bool render(Renderer &, const RenderScene &, const RayMaterials &, const RenderView &,

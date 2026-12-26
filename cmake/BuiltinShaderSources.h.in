@@ -1,6 +1,7 @@
 #pragma once
 #include <string_view>
 namespace shinkou::render::detail {
+inline constexpr std::string_view screenSource = R"shinkou(@SHINKOU_SCREEN_SOURCE@)shinkou";
 inline constexpr std::string_view aaSource = @SHINKOU_AA_LITERALS@;
 inline constexpr std::string_view pbrSource = R"shinkou(@SHINKOU_PBR_SOURCE@)shinkou";
 inline constexpr std::string_view postSource = R"shinkou(@SHINKOU_POST_SOURCE@)shinkou";

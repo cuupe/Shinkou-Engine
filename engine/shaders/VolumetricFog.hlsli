@@ -74,7 +74,7 @@ float spot_integral(float3 p,float3 ray,float lo,float hi,LightData light,
     // The shadow projection is linear in homogeneous space. Transform
     // the interval once and advance along it before the perspective divide.
     float4 projectedOrigin=0, projectedStep=0;
-    if (slot<8) {
+    if (slot<SHINKOU_SHADOW_TILES) {
         float3 start=light.position.xyz+(p+ray*(lo+dt))*light.parameters.x;
         projectedOrigin=mul(shadowViewProjection[slot],float4(start,1));
         projectedStep=mul(shadowViewProjection[slot],float4(ray*(dt*light.parameters.x),0));
@@ -89,7 +89,7 @@ float spot_integral(float3 p,float3 ray,float lo,float hi,LightData light,
         float d2 = saturate(dot(p,p)+t*t);
         float weight = beam*(1-d2)*(1-d2);
         column += weight;
-        if (slot<8 && (s&1)==0)
+        if (slot<SHINKOU_SHADOW_TILES && (s&1)==0)
             visibility = spot_projected(slot,projectedOrigin+projectedStep*s,0,true);
         energy += visibility*weight*exp2(-1.442695*opticalRadius*(hi-t))/(.009+d2);
     }
@@ -113,23 +113,34 @@ float4 fog_integral(float3 world, uint count) {
     float3 ray = eye/max(distanceToEye,1e-6);
     float3 inscatter = 0;
     float depth = 0;
+#ifndef SHINKOU_LINEAR_LIGHTS
+    LightMask mask = light_mask(world,count);
+#endif
     [loop] for (uint i=0; i<count; ++i) {
+#ifndef SHINKOU_LINEAR_LIGHTS
+        i = next_light(mask,i);
+        if (i>=count) break;
+#endif
         LightData light = lights[i];
         float range = light.parameters.x;
         if (light.position.w < .5 || range <= .0001 || light.colorIntensity.w <= 0) continue;
         float3 origin = (world-light.position.xyz)/range;
         float center = -dot(origin,ray);
+        // Since span <= 1, neither rejected interval can survive the
+        // exact segment clipping below. Keep its original arithmetic.
+        float end = distanceToEye/range-center;
+        if (center <= -1 || end <= -1) continue;
         float3 p = origin+ray*center;
         float perp2 = dot(p,p);
         if (perp2 >= 1) continue;
         float span = sqrt(1-perp2);
         float lo = max(-center,-span);
-        float hi = min(distanceToEye/range-center,span);
+        float hi = min(end,span);
         if (hi <= lo) continue;
         float energy, column, midpoint;
         float opticalRadius = density*range;
         [branch] if (light.position.w > 1.5) {
-            uint slot = light.parameters.z>.5 ? spot_slot(i) : 8;
+            uint slot = light.parameters.z>.5 ? spot_slot(i) : SHINKOU_SHADOW_TILES;
             energy = spot_integral(p,ray,lo,hi,light,opticalRadius,slot,column,midpoint);
         } else {
             // Closed-form integral of a finite-core inverse-square point
@@ -143,6 +154,8 @@ float4 fog_integral(float3 world, uint count) {
         }
         if (energy <= 0) continue;
         float3 samplePos = light.position.xyz + (p+ray*midpoint)*range;
+        if (light.position.w<1.5 && light.parameters.z>.5)
+            energy *= spot_visibility(spot_slot(i)+cube_face(samplePos-light.position.xyz),samplePos,0);
         float modulation = fog_wisps(samplePos,lightingParameters.w);
         // A shared local medium should not go opaque when spots overlap.
         depth = max(depth,opticalRadius*column*modulation);

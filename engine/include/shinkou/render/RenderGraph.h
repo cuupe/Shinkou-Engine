@@ -8,6 +8,10 @@
 #include <string>
 #include <unordered_map>
 
+namespace shinkou::jobs {
+class JobSystem;
+}
+
 namespace shinkou::render {
 struct RenderPassTiming {
     std::string name;
@@ -22,6 +26,8 @@ struct RenderPassTiming {
 struct RenderGraphDiagnostics {
     std::uint64_t compileNanoseconds{0};
     std::uint64_t executeNanoseconds{0};
+    std::uint64_t transientCreateNanoseconds{}, transientRetireNanoseconds{};
+    std::uint64_t frameBeginNanoseconds{}, frameEndNanoseconds{}, recorderNanoseconds{};
     std::size_t passCount{0};
     std::size_t resourceCount{0};
     std::size_t physicalTextureCount{0};
@@ -71,6 +77,7 @@ struct RenderQueueBatch {
 class RenderGraph {
   public:
     using PassCallback = std::function<void(IRenderBackend &, const RenderPassContext &)>;
+    using BufferViewFactory = std::function<bool(IRenderBackend &, ResourceHandle, const BufferDesc &)>;
     // The callable and captured data must be immutable/thread-safe. Only the
     // supplied command list may be mutated during worker recording.
     using RecordCallback = std::function<void(RenderCommandList &, const RenderPassContext &)>;
@@ -93,6 +100,7 @@ class RenderGraph {
         ResourceHandle physicalHandle{};
         ResourceDesc description;
         bool external{false};
+        BufferViewFactory createView{};
     };
     struct PassDependency {
         std::size_t producer{0};
@@ -131,9 +139,15 @@ class RenderGraph {
     void import_texture(ResourceHandle, const TextureDesc &);
     ResourceHandle create_depth_stencil(const TextureDesc &);
     ResourceHandle create_buffer(const BufferDesc &);
+    ResourceHandle create_buffer(BufferDesc &&);
+    // Bind an existing producer allocation for graphics shader reads. Only a
+    // live graph creates the view. The backend retires it with the frame and
+    // must retain the allocation through completion. Failure owns no handle.
+    ResourceHandle create_buffer_view(const BufferDesc &, BufferViewFactory);
     ResourceHandle create_shader(const ShaderDesc &);
     ResourceHandle create_pipeline(const PipelineDesc &);
     ResourceHandle create_material(const MaterialDesc &);
+    ResourceHandle create_material(MaterialDesc &&);
     // A returned node is valid until the graph is mutated.
     const ResourceNode *find_resource(ResourceHandle handle) const noexcept;
     bool contains_resource(ResourceHandle) const noexcept;
@@ -155,8 +169,10 @@ class RenderGraph {
     const std::vector<PassDependency> &explicit_dependencies() const noexcept {
         return explicitDependencies_;
     }
+    // The recording pool is borrowed only until execute returns.
     void execute(IRenderBackend &backend, std::string *error = nullptr,
-                 const std::function<void(IRenderBackend &)> &beforePresent = {});
+                 const std::function<void(IRenderBackend &)> &beforePresent = {},
+                 jobs::JobSystem *recordingJobs = nullptr);
     void reset();
     const std::vector<Pass> &passes() const noexcept {
         return passes_;

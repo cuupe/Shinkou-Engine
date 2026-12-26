@@ -91,6 +91,19 @@ int main() {
     renderer.begin_graph();assert(viewport.render(renderer,world,3200,1800,{}));
     assert(viewport.texture().id!=first.id && !renderer.resource_description(first));
     assert(viewport.pick(world,renderer,{}, {1600,900})==object.id());
+    // An odd firstIndex and a negative base vertex must pick the same triangle
+    // when the shared geometry uses 16-bit indices.
+    const std::uint16_t packed[] = {UINT16_MAX, 1, 2, 3};
+    render::BufferDesc compact{sizeof(packed), sizeof(packed[0]), false, true};
+    compact.initialData.resize(sizeof(packed));
+    std::memcpy(compact.initialData.data(), packed, sizeof(packed));
+    auto &mesh = world.ecs().get<render::MeshRendererComponent>(entity);
+    mesh.indexBuffer = renderer.create_buffer(compact);
+    mesh.firstIndex = 1;
+    mesh.vertexOffset = -1;
+    renderer.begin_graph();
+    assert(viewport.render(renderer, world, 3200, 1800, {}));
+    assert(viewport.pick(world, renderer, {}, {1600, 900}) == object.id());
     auto snapshot=std::make_shared<EditorModelPreviewSnapshot>();
     snapshot->vertices=std::make_shared<const std::vector<math::Vec3>>(std::begin(vertices),std::end(vertices));
     snapshot->indices=std::make_shared<const std::vector<std::uint32_t>>(std::begin(indices),std::end(indices));

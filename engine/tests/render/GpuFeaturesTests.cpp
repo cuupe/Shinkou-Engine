@@ -1,5 +1,7 @@
 #include "shinkou/render/GraphicsSettings.h"
+#include "shinkou/render/StaticMeshPage.h"
 #include "shinkou/render/WindowsGpu.h"
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -399,6 +401,36 @@ int main(int argc, char **argv) try {
             check(image.initialData.size() == 64 * 48 * 8 && image.initialData[pixel + 1] > 0 &&
                       image.initialData[pixel + 3] == 0,
                   "offscreen reflected emitter");
+            const auto split_world = [&](shinkou::World &split, ResourceHandle receiver,
+                                         ResourceHandle source) {
+                auto &ecs = split.ecs();
+                const auto face = ecs.create();
+                ecs.emplace<TransformComponent>(face, TransformComponent{});
+                ecs.emplace<MeshRendererComponent>(face, MeshRendererComponent{vb, ib, receiver, 3});
+                StaticMeshPageComponent page;
+                page.detail = StaticMeshPage::build({{ecs.create(), {vb, ib, source, 3},
+                    shinkou::math::TransformMatrix(back.local)}});
+                ecs.emplace<StaticMeshPageComponent>(ecs.create(), page);
+            };
+            {
+                shinkou::World split;
+                split_world(split, surface, red);
+                RenderScene raster, rays;
+                RasterExtraction extraction{};
+                extraction.shadows.enabled = false;
+                extraction.rayScene = &rays;
+                for (unsigned step = 0; step < 2; ++step) {
+                    raster.extract_raster(split, renderer, extraction, &view);
+                    check(raster.meshes().size() == 1 && raster.stats().rejectedPages == 1 &&
+                          raster.shadow_meshes().empty() && rays.shadow_meshes().size() == 2,
+                          "reference rays widened raster extraction");
+                    TextureDesc splitImage;
+                    check(integrator.render(renderer, rays, view, rt, 64, 48, 0, splitImage, error), error);
+                    check(splitImage.initialData == image.initialData &&
+                          integrator.stats().reusedGeometry == (step != 0),
+                          "split reference reflection or geometry reuse mismatch");
+                }
+            }
             if ((api == BackendApi::DirectX12 || api == BackendApi::Vulkan) && caps.supportsRayTracing) {
                 const auto nativeApi=api==BackendApi::Vulkan ? RayExecution::VulkanRayQuery : RayExecution::DXR11;
                 // A conventional game scene: a mirror and a moving emissive
@@ -429,10 +461,23 @@ int main(int argc, char **argv) try {
                 check(integrator.stats().indirect>0 && !integrator.stats().reflections &&
                       image.initialData.at(pixel+1)>0 && image.initialData.at(pixel+3)==0,
                       "offscreen diffuse red bounce missing");
+                const auto diffuse = image.initialData;
+                check(!integrator.stats().reusedIrradiance, "first probe build was skipped");
+                check(integrator.render(renderer,scene,view,active,64,48,3,image,error),error);
+                check(integrator.stats().reusedIrradiance && !integrator.stats().indirect &&
+                      integrator.stats().primary==64*48 && image.initialData==diffuse,
+                      "static lighting did not reuse the exact world-space irradiance");
+                auto movedTransform = transform;
+                movedTransform.position.x += .2f;
+                const auto movedView = make_render_view(camera, movedTransform, 4.f/3);
+                check(integrator.render(renderer,scene,movedView,active,64,48,4,image,error),error);
+                check(integrator.stats().reusedIrradiance && !integrator.stats().indirect &&
+                      image.initialData != diffuse, "moving camera reused screen pixels or rebuilt probes");
                 emitter.emissiveFactor={0,0,8};
                 integrator.set_material(red,emitter);
                 check(integrator.render(renderer,scene,view,active,64,48,3,image,error),error);
-                check(image.initialData.at(pixel+1)==0 && image.initialData.at(pixel+5)>0,
+                check(!integrator.stats().reusedIrradiance && integrator.stats().indirect>0 &&
+                      image.initialData.at(pixel+1)==0 && image.initialData.at(pixel+5)>0,
                       "diffuse probes retained old light color");
                 active.indirectStrength=0;
                 check(integrator.render(renderer,scene,view,active,64,48,4,image,error),error);
@@ -455,15 +500,52 @@ int main(int argc, char **argv) try {
                 integrator.set_material(red,emitter);
                 check(integrator.render(renderer,scene,view,active,63,47,6,image,error),error);
                 check(image.initialData.at(center+5)>0,"candidate alpha change not visible");
+                // Force a fragmented BLAS. The mirror and emitter move to a
+                // later geometry with a nonzero triangle base and mixed opacity.
+                {
+                    const auto reference = image.initialData;
+                    shinkou::World fragmented;
+                    auto &objects = fragmented.ecs();
+                    for (unsigned i=0;i<4096;++i) {
+                        const auto dummy=objects.create();
+                        TransformComponent off;
+                        off.local.position={1000.f+float(i)*4,0,0};
+                        objects.emplace<TransformComponent>(dummy,off);
+                        objects.emplace<MeshRendererComponent>(dummy,MeshRendererComponent{vb,ib,i%2?red:surface,3});
+                    }
+                    for (auto src : {object,behind}) {
+                        const auto dst=objects.create();
+                        objects.emplace<TransformComponent>(dst,world.ecs().get<TransformComponent>(src));
+                        objects.emplace<MeshRendererComponent>(dst,world.ecs().get<MeshRendererComponent>(src));
+                    }
+                    RenderScene mixed;
+                    mixed.extract(fragmented,renderer,4.f/3,&view);
+                    check(integrator.render(renderer,mixed,view,active,63,47,7,image,error),error);
+                    check(integrator.stats().triangles==4098 && image.initialData==reference,
+                          "fragmented geometry changed opaque or cutout hit");
+                    emitter.baseColorFactor.w=0;
+                    integrator.set_material(red,emitter);
+                    check(integrator.render(renderer,mixed,view,active,63,47,8,image,error),error);
+                    check(image.initialData.at(center+5)==0,"fragmented material ignored alpha change");
+                    emitter.baseColorFactor.w=1;
+                    integrator.set_material(red,emitter);
+                }
                 std::cout << "Native mirror, dynamic geometry, GI, cutout and row pitch verified" << std::endl;
 
-                // Validate the actual render graph and its copy-to-sample transition
-                // with an offscreen emitter. No CPU initialData is supplied to it.
+                // A 63-pixel row in the producer occupies 64 uint2 elements.
+                // Only pixels are visible to the graph, not counters or probes.
                 auto nativeDesc=d;
                 nativeDesc.rayLighting=active;
                 nativeDesc.rayLighting.realtimeDxr=false;
                 nativeDesc.rayLighting.realtimeHardware=true;
                 nativeDesc.rayLighting.maxDimension=63;
+                nativeDesc.ssr = true;
+                RenderFeatureGraphExecutor screenReflection;
+                screenReflection.stage = RenderFeatureGraphStage::SSR;
+                screenReflection.name = "ssr";
+                screenReflection.sceneRequirement = SceneRequirement::Full;
+                screenReflection.record = [](auto &, const auto &) {};
+                nativeDesc.executors.push_back(screenReflection);
                 StandardRenderPipeline native;
                 check(native.initialize(renderer,nativeDesc),native.last_error());
                 auto mirror=native.create_material(renderer,mat);
@@ -477,6 +559,18 @@ int main(int argc, char **argv) try {
                     scene.extract(world,renderer,4.f/3,&view);
                     renderer.begin_graph();
                     check(native.build(renderer,scene,output),native.last_error());
+                    unsigned views = 0;
+                    for (const auto &node : renderer.graph().resources()) {
+                        if (!node.createView) continue;
+                        const auto &buffer = std::get<BufferDesc>(node.description);
+                        check(buffer.structuredBuffer && buffer.stride == 8 &&
+                              buffer.size == 64 * 47 * 8 && buffer.initialData.empty(),
+                              "invalid native HDR view range");
+                        ++views;
+                    }
+                    check(views == 1, "missing direct HDR view");
+                    for (const auto &pass : renderer.graph().passes())
+                        check(pass.name != "ray_lighting_transfer", "unexpected HDR texture copy");
                     check(renderer.execute_graph(renderer.graph(),&error),error);
                     native.complete_frame(true);
                     const auto &actual=native.ray_lighting_stats();
@@ -492,6 +586,99 @@ int main(int argc, char **argv) try {
                         else if (step==1) check(blue+4<litBlue,"stale or missing GPU reflection");
                         else check(blue==litBlue,"non-deterministic GPU reflection");
                     }
+                }
+                {
+                    shinkou::World split;
+                    split_world(split, mirror, light);
+                    for (unsigned step = 0; step < 3; ++step) {
+                        renderer.begin_graph();
+                        check(native.build_world(renderer, split, output, 1.f / 60, &view),
+                              native.last_error());
+                        const auto &visible = native.world_scene();
+                        check(visible.meshes().size() == 1 && visible.shadow_meshes().empty() &&
+                              visible.stats().rejectedPages == 1 && visible.stats().rayMeshes == 2 &&
+                              visible.stats().rayPagesReused == unsigned(step != 0),
+                              "offscreen emitter was lost or entered the raster set");
+                        check(renderer.execute_graph(renderer.graph(), &error), error);
+                        native.complete_frame(true);
+                        const auto &actual = native.ray_lighting_stats();
+                        check(actual.execution == nativeApi && actual.gpuTransfer &&
+                              actual.triangles == 2 && actual.reusedGeometry == (step != 0),
+                              "native ray geometry reuse mismatch");
+                        if (caps.supportsTextureReadback) {
+                            TextureReadback pixels;
+                            check(renderer.read_texture({output}, pixels), renderer.last_error());
+                            check(pixels.data.at(48 * pixels.rowPitch + 64 * 4 + 2) == litBlue,
+                                  "split native reflection differs from full extraction");
+                        }
+                    }
+                    // Turning ray reflections off restores the SSR override and
+                    // its Full requirement. Discard and retry with rays enabled.
+                    for (bool activeRays : {false, true}) {
+                        native.set_ray_lighting_active(activeRays);
+                        renderer.begin_graph();
+                        check(native.build_world(renderer, split, output, 1.f / 60, &view),
+                              native.last_error());
+                        const auto &extracted = native.world_scene();
+                        check(extracted.stats().rayMeshes == (activeRays ? 2u : 0u) &&
+                              extracted.stats().rejectedPages == unsigned(activeRays) &&
+                              extracted.shadow_meshes().size() == (activeRays ? 0u : 2u),
+                              "ray switch did not restore SSR extraction scope");
+                        native.complete_frame(false);
+                    }
+                }
+                if (caps.supportsTextureReadback) {
+                    // No counter reads, texture readbacks or idle waits between
+                    // submissions. Equal neighbours also exercise static reuse.
+                    constexpr bool visible[]{false, true, false, true, true, false, false, true};
+                    std::array<ResourceHandle, std::size(visible)> targets{};
+                    for (auto &out : targets) {
+                        out = renderer.create_texture(target);
+                        check(bool(out), renderer.last_error());
+                    }
+                    shinkou::World animated;
+                    auto add = [&](TransformComponent pose, ResourceHandle material) {
+                        auto id = animated.ecs().create();
+                        animated.ecs().emplace<TransformComponent>(id, pose);
+                        animated.ecs().emplace<MeshRendererComponent>(
+                            id, MeshRendererComponent{vb, ib, material, 3});
+                        return id;
+                    };
+                    add({}, mirror);
+                    const auto moving = add(back, light);
+                    constexpr unsigned extra = 32;
+                    for (std::size_t i = 0; i < targets.size(); ++i) {
+                        if (i == 2) {
+                            // Grow the shared geometry, BLAS and scratch while
+                            // the preceding submission can still use them.
+                            for (unsigned j = 0; j < extra; ++j) {
+                                TransformComponent distant;
+                                distant.local.position.x = 100.f + 2.f * j;
+                                add(distant, mirror);
+                            }
+                        }
+                        animated.ecs().get<TransformComponent>(moving).local.position.x =
+                            visible[i] ? 0.f : 40.f;
+                        scene.extract(animated, renderer, 4.f / 3, &view);
+                        renderer.begin_graph();
+                        check(native.build(renderer, scene, targets[i]), native.last_error());
+                        check(renderer.execute_graph(renderer.graph(), &error), error);
+                        native.complete_frame(true);
+                    }
+                    const auto &last = native.ray_lighting_stats();
+                    check(last.gpuTransfer && last.execution == nativeApi &&
+                              last.triangles == 2 + extra && last.primary == 63 * 47 &&
+                              last.hits > 20 && last.reflections > 0,
+                          "lighting counters do not describe the final submission");
+                    for (std::size_t i = 0; i < targets.size(); ++i) {
+                        TextureReadback pixels;
+                        check(renderer.read_texture({targets[i]}, pixels), renderer.last_error());
+                        const int blue = pixels.data.at(48 * pixels.rowPitch + 64 * 4 + 2);
+                        check(visible[i] ? blue == litBlue : blue + 4 < litBlue,
+                              "stale in-flight ray result at frame " + std::to_string(i));
+                        renderer.destroy_resource(targets[i]);
+                    }
+                    std::cout << name << " lighting frame reuse and geometry growth verified\n";
                 }
                 renderer.wait_idle();
                 native.release(renderer);
@@ -571,12 +758,87 @@ int main(int argc, char **argv) try {
     }
     if (raysOnly) {
         const auto stats=renderer.stats();
+        std::cout << "pipeline_cache_hits=" << stats.pipelineCacheHits << '\n';
         std::cout<<"validation="<<caps.supportsValidation<<" messages="<<stats.validationMessages<<std::endl;
         for (const auto &message:stats.validationDiagnostics) {
             check(message.rfind("error:",0)!=0,message);
             std::cout<<message<<std::endl;
         }
         return 0;
+    }
+    if (hw.supports_msaa(4) && caps.supportsTextureReadback) {
+        // The eighth, dark light switches on the MSAA prepass without changing
+        // illumination. A half-covered foreground must still reveal the back.
+        auto settings = quality_preset(QualityPreset::Low);
+        settings.width = settings.height = 1024;
+        settings.renderScale = 1;
+        settings.presentationFormat = "rgba8";
+        settings.depthPrepass = true;
+        settings.exposure = false;
+        settings.antiAliasing.mode = Mode::MSAA;
+        settings.antiAliasing.samples = 4;
+        StandardRenderPipeline pipeline;
+        check(pipeline.initialize(renderer, settings), pipeline.last_error());
+        const auto output = renderer.create_texture({1024, 1024, 1, 1, "rgba8", true});
+        shinkou::World world;
+        auto &ecs = world.ecs();
+        const auto add = [&](float z) {
+            const auto id = ecs.create();
+            TransformComponent t;
+            t.local.position.z = z;
+            ecs.emplace<TransformComponent>(id, t);
+            return id;
+        };
+        CameraComponent projection;
+        projection.orthographic = true;
+        projection.orthographicSize = 2;
+        ecs.emplace<CameraComponent>(add(-5), projection);
+        PbrMaterialDesc mat;
+        mat.doubleSided = true;
+        mat.baseColorFactor = {0, 0, 0, 1};
+        mat.emissiveFactor = {0, 1, 0};
+        const auto back = pipeline.create_material(renderer, mat);
+        mat.alphaTest = true;
+        mat.baseColorFactor.w = mat.alphaCutoff;
+        mat.emissiveFactor = {1, 0, 0};
+        const auto front = pipeline.create_material(renderer, mat);
+        check(back && front && output, pipeline.last_error());
+        const auto rear = add(1);
+        ecs.emplace<MeshRendererComponent>(rear, MeshRendererComponent{vb, ib, back, 3});
+        ecs.emplace<MeshRendererComponent>(add(0), MeshRendererComponent{vb, ib, front, 3});
+        LightComponent dark;
+        dark.intensity = 0;
+        dark.castsShadow = false;
+        for (unsigned i = 0; i < 7; ++i)
+            ecs.emplace<LightComponent>(add(0), dark);
+        RenderScene scene;
+        const auto frame = [&](unsigned expected) {
+            scene.extract(world, renderer, 1);
+            renderer.begin_graph();
+            check(pipeline.build(renderer, scene, output), pipeline.last_error());
+            check(renderer.execute_graph(renderer.graph(), &error), error);
+            pipeline.complete_frame(true);
+            unsigned passes = 0;
+            for (const auto &pass : renderer.graph().pass_timings())
+                if (pass.name == "msaa_depth_prepass") {
+                    check(pass.drawCalls == 1, "alpha coverage leaked into MSAA depth");
+                    ++passes;
+                }
+            check(passes == expected, "unexpected MSAA depth prepass count");
+            TextureReadback image;
+            check(renderer.read_texture({output}, image), renderer.last_error());
+            return image;
+        };
+        const auto original = frame(0);
+        ecs.emplace<LightComponent>(add(0), dark);
+        const auto optimized = frame(1);
+        const auto center = 512 * optimized.rowPitch + 512 * 4;
+        check(optimized.data[center] > 10 && optimized.data[center + 1] > 10 &&
+              original.data == optimized.data, "MSAA prepass changed partial coverage");
+        ecs.get<TransformComponent>(rear).visible = false;
+        frame(0);
+        pipeline.release(renderer);
+        renderer.destroy_resource(output);
     }
     unsigned msaaEdges=0;
     for (auto mode : {Mode::Off, Mode::FXAA, Mode::SMAA, Mode::TAA, Mode::TAAU, Mode::SSAA,

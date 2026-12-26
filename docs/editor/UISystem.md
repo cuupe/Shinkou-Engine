@@ -15,7 +15,14 @@
 
 ## 游戏界面组件
 
-[GameUi.h](../../engine/include/shinkou/components/GameUi.h) 定义三种可保存的场景组件。World 创建时注册，编辑器按世界实例和结构版本缓存拥有这些组件的对象。游戏视图只处理已激活对象上的启用组件，文字和进度条按视口左上角的逻辑像素定位并裁剪。
+[GameUi.h](../../engine/include/shinkou/components/GameUi.h) 和 [GameUiComponents.h](../../engine/include/shinkou/components/GameUiComponents.h) 提供九种可保存的场景组件。World 创建时注册，编辑器按世界实例和结构版本缓存拥有这些组件的对象。没有布局组件时，原有文字和进度条继续按视口左上角的逻辑像素定位并裁剪。
+
+- `GameUI.RectTransform` 用归一化锚点、枢轴、偏移和尺寸定义矩形。锚点不重合时，尺寸是拉伸后的增量。Y 轴向下。
+- `GameUI.Panel` 绘制带圆角的背景。`GameUI.LayoutGroup` 以行、列或网格排列直接子项，支持内边距、间距、滚动偏移和可见区域裁剪。禁用控件保留位置，停用物体释放位置。
+- `GameUI.Button` 通过 `consume_click()` 逐次读取点击。`GameUI.Slider` 支持横向、竖向、连续和步进取值，通过 `consume_changed()` 消费用户修改。游戏标签页路由指针，切换标签、失焦和 DPI 改变会取消捕获。
+- `GameUI.Image` 支持拉伸、等比完整显示和等比覆盖。游戏标签页使用项目索引与现有图片预览服务，按可见路径异步请求，最长边 512 像素，每视图最多缓存 64 项。运行时可用 `bind(key, pixels)` 绑定不可变预乘 BGRA8 快照，该绑定优先于预览。场景只保存资源 URI 和布局。
+
+编辑器的 GameObject 菜单可直接创建按钮、滑块、图片、面板和布局组，同时添加可编辑的矩形。独立宿主为每个视口保留一个 `GameUiRuntime`。调用 `layout`、`paint` 生成现有 UI 指令，或用 `render` 一次完成。向 `process_input` 传入像素坐标事件和 DPI 比例，返回 true 表示事件已处理。可在 `paint` 传入自己的 `GameUiImageSource`，只查询可见且未显式绑定的图片。
 
 - `GameUI.Text` 提供文本、位置和字号。
 - `GameUI.Meter` 提供进度、位置、宽高，进度取值 0 到 1。

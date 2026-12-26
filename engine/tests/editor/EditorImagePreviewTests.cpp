@@ -1,4 +1,6 @@
 #include "shinkou/editor/EditorImagePreview.h"
+#include "../../src/editor/view/EditorGameUiImages.h"
+#include <thread>
 
 #include <cassert>
 #include <chrono>
@@ -57,6 +59,25 @@ int main() {
     const auto outside = shinkou::editor::load_editor_image_preview(
         files, "../outside.png", 8, 12);
     assert(!outside.snapshot && !outside.error.empty());
+    using namespace shinkou::editor;
+    EditorGameUiImages images;
+    auto index = EditorAssetIndex::build(files.list("assets", true), 1);
+    images.begin(files, index);
+    if (images.resolve("../outside.png") || images.resolve("assets/missing.png"))
+        return 1;
+    if (result.snapshot) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!images.resolve(result.path) && std::chrono::steady_clock::now() < limit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            images.begin(files, index);
+        }
+        auto image = images.resolve(result.path);
+        if (!image || image->width != 1 || images.resolve(result.path) != image)
+            return 1;
+        images.begin(files, EditorAssetIndex::build({}, 2));
+        if (images.resolve(result.path))
+            return 1;
+    }
     std::filesystem::remove_all(root, cleanup);
     std::cout << "Editor image preview provider passed\n";
     return 0;

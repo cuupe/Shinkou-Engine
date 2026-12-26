@@ -12,6 +12,10 @@ public sealed class GameObject
 {
     private readonly World world;
     private readonly List<ScriptComponent> components = new();
+    // Invalidate before callbacks, never mutate an array already being visited.
+    // The next traversal sees additions. Removed instances ignore further updates.
+    private ScriptComponent[]? componentSnapshot;
+    private ScriptComponent[] ComponentSnapshot => componentSnapshot ??= components.ToArray();
     private readonly Dictionary<Type, ScriptComponent> componentLookup = new();
     private readonly List<GameObject> children = new();
     private GameObject? parent;
@@ -82,13 +86,8 @@ public sealed class GameObject
 
     public T AddComponent<T>() where T : ScriptComponent, new()
     {
-        if (componentLookup.ContainsKey(typeof(T)))
-            throw new InvalidOperationException($"GameObject '{Name}' already has {typeof(T).Name}.");
-        var component = new T();
-        components.Add(component);
-        componentLookup.Add(typeof(T), component);
-        component.Attach(this);
-        return component;
+        EnsureCanAdd(typeof(T));
+        return AttachComponent(new T());
     }
 
     public ScriptComponent? AddComponent(string registeredName)
@@ -100,28 +99,107 @@ public sealed class GameObject
     public ScriptComponent AddComponent(ScriptComponent component)
     {
         ArgumentNullException.ThrowIfNull(component);
-        if (component.IsAttached)
+        if (component.IsAttached || component.LifecycleState != LifecycleState.Constructing)
             throw new InvalidOperationException("A script component can only be attached once.");
-        if (componentLookup.ContainsKey(component.GetType()))
-            throw new InvalidOperationException($"GameObject '{Name}' already has {component.GetType().Name}.");
+        EnsureCanAdd(component.GetType());
+        return AttachComponent(component);
+    }
+
+    private void EnsureCanAdd(Type type)
+    {
+        if (destroyRequested)
+            throw new InvalidOperationException("Cannot add components to a destroyed game object.");
+        if (componentLookup.ContainsKey(type) && !type.IsDefined(typeof(AllowMultipleComponentsAttribute), false))
+            throw new InvalidOperationException($"GameObject '{Name}' already has {type.Name}.");
+    }
+
+    private T AttachComponent<T>(T component) where T : ScriptComponent
+    {
+        var type = component.GetType();
+        if (componentLookup.TryGetValue(type, out var last))
+        {
+            while (last.NextOfType is { } next)
+                last = next;
+            last.NextOfType = component;
+        }
+        else
+        {
+            componentLookup.Add(type, component);
+        }
         components.Add(component);
-        componentLookup.Add(component.GetType(), component);
+        componentSnapshot = null;
         component.Attach(this);
         return component;
     }
 
+    /// <summary>Returns the first attached instance, including disabled instances.</summary>
     public T? GetComponent<T>() where T : ScriptComponent =>
         componentLookup.TryGetValue(typeof(T), out var component) ? (T)component : null;
 
-    public bool RemoveComponent<T>() where T : ScriptComponent
+    /// <summary>Snapshots instances of exactly T in attachment order, including disabled ones.</summary>
+    public T[] GetComponents<T>() where T : ScriptComponent
     {
-        if (!componentLookup.TryGetValue(typeof(T), out var component))
+        if (!componentLookup.TryGetValue(typeof(T), out var first))
+            return Array.Empty<T>();
+        var count = 0;
+        for (var current = first; current is not null; current = current.NextOfType)
+            ++count;
+        var result = new T[count];
+        var index = 0;
+        for (var current = first; current is not null; current = current.NextOfType)
+            result[index++] = (T)current;
+        return result;
+    }
+
+    /// <summary>Reuses the caller's list for repeated queries.</summary>
+    public void GetComponents<T>(List<T> results) where T : ScriptComponent
+    {
+        ArgumentNullException.ThrowIfNull(results);
+        results.Clear();
+        componentLookup.TryGetValue(typeof(T), out var current);
+        for (; current is not null; current = current.NextOfType)
+            results.Add((T)current);
+    }
+
+    public bool RemoveComponent<T>() where T : ScriptComponent =>
+        GetComponent<T>() is { } component && RemoveComponent(component);
+
+    public bool RemoveComponent(ScriptComponent component)
+    {
+        ArgumentNullException.ThrowIfNull(component);
+        if (destroyRequested || component is TransformComponent || !component.IsAttached ||
+            !ReferenceEquals(component.GameObject, this))
             return false;
-        if (activeInHierarchy && component.Enabled)
+
+        // Unlink by identity before invoking callbacks. Scripts may implement
+        // value equality or remove a sibling in OnDisable/OnDetach.
+        var type = component.GetType();
+        componentLookup.TryGetValue(type, out var current);
+        ScriptComponent? previous = null;
+        while (current is not null && !ReferenceEquals(current, component))
+        {
+            previous = current;
+            current = current.NextOfType;
+        }
+        if (current is null)
+            return false;
+        if (previous is not null)
+            previous.NextOfType = component.NextOfType;
+        else if (component.NextOfType is { } next)
+            componentLookup[type] = next;
+        else
+            componentLookup.Remove(type);
+        component.NextOfType = null;
+        var index = 0;
+        while (!ReferenceEquals(components[index], component))
+            ++index;
+        components.RemoveAt(index);
+        componentSnapshot = null;
+        // A preceding sibling may remove this instance while hierarchy
+        // activation is still propagating. Use the instance's previous state.
+        if (component.LifecycleState == LifecycleState.Alive && component.Enabled)
             component.NotifyActiveState(false);
         component.Dispose();
-        componentLookup.Remove(typeof(T));
-        components.Remove(component);
         return true;
     }
 
@@ -162,19 +240,16 @@ public sealed class GameObject
         return EcsEntity.IsValid ? world.Ecs.TryGet<T>(EcsEntity) : default;
     }
 
+    public T[] GetEcsComponents<T>() where T : ScriptComponent => GetComponents<T>();
+
+    public void GetEcsComponents<T>(List<T> results) where T : ScriptComponent => GetComponents(results);
+
+    public bool RemoveEcsComponent(ScriptComponent component) => RemoveComponent(component);
+
     public bool RemoveEcsComponent<T>() where T : notnull
     {
         if (typeof(ScriptComponent).IsAssignableFrom(typeof(T)))
-        {
-            if (!componentLookup.TryGetValue(typeof(T), out var component))
-                return false;
-            if (activeInHierarchy && component.Enabled)
-                component.NotifyActiveState(false);
-            component.Dispose();
-            componentLookup.Remove(typeof(T));
-            components.Remove(component);
-            return true;
-        }
+            return componentLookup.TryGetValue(typeof(T), out var component) && RemoveComponent(component);
         return EcsEntity.IsValid && world.Ecs.Remove<T>(EcsEntity);
     }
 
@@ -194,9 +269,8 @@ public sealed class GameObject
         if (!activeInHierarchy || destroyRequested)
             return;
         Transform.UpdateWorld(parentWorld);
-        foreach (var component in components.ToArray())
-            if (component.LifecycleState != LifecycleState.DestroyRequested)
-                component.Update(deltaSeconds);
+        foreach (var component in ComponentSnapshot)
+            component.Update(deltaSeconds);
         foreach (var child in children.ToArray())
             child.UpdateRecursive(deltaSeconds, Transform.WorldMatrix);
     }
@@ -221,10 +295,11 @@ public sealed class GameObject
             child.DisposeRecursive();
         children.Clear();
         DisableEcs();
-        foreach (var component in components.ToArray())
+        foreach (var component in ComponentSnapshot)
             component.Dispose();
         components.Clear();
         componentLookup.Clear();
+        componentSnapshot = null;
         state = LifecycleState.Destroyed;
         Destroyed?.Invoke(this);
     }
@@ -236,7 +311,7 @@ public sealed class GameObject
         {
             activeInHierarchy = next;
             state = next ? LifecycleState.Alive : LifecycleState.Inactive;
-            foreach (var component in components)
+            foreach (var component in ComponentSnapshot)
                 component.NotifyActiveState(next);
         }
         foreach (var child in children)

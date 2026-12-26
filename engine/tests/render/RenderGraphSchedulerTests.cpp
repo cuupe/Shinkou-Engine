@@ -1,9 +1,10 @@
 #include "shinkou/render/RenderGraphScheduler.h"
+#include "shinkou/jobs/JobSystem.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
-#include <mutex>
+#include <stdexcept>
 #include <thread>
 
 using namespace shinkou::render;
@@ -21,6 +22,58 @@ RenderGraph independentGraph() {
     graph.add_pass("compute", {}, {}, [](auto&, const auto&) {}, RenderQueue::Compute);
     graph.add_pass("copy", {}, {}, [](auto&, const auto&) {}, RenderQueue::Copy);
     return graph;
+}
+
+bool check_borrowed_workers() {
+    shinkou::jobs::JobSystem jobs(3);
+    RenderGraph graph;
+    for (int i = 0; i < 8; ++i) {
+        graph.add_pass(std::to_string(i), {}, {}, [](auto &, const auto &) {});
+        if (i >= 4)
+            graph.add_dependency(i - 4, i);
+    }
+    if (!graph.compile())
+        return false;
+    RenderGraphScheduler scheduler;
+    RenderGraphScheduler::Options options;
+    options.jobs = &jobs;
+    options.maxConcurrency = 2;
+    std::atomic<int> active{0}, peak{0}, completed{0};
+    std::vector<std::atomic<int>> visits(8);
+    for (auto &counter : visits)
+        counter.store(0);
+    FunctionCommandRecordingExecutor executor([&](const CommandRecordingTask &task) {
+        if (!jobs.is_worker_thread() || (task.passIndex >= 4 && completed.load() != 4))
+            throw std::runtime_error("wrong pool or dependency level");
+        ++visits[task.passIndex];
+        update_peak(peak, ++active);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        --active;
+        if (task.passIndex < 4)
+            ++completed;
+        return CommandRecordingResult{CommandRecordingStatus::Recorded, {}, {}};
+    });
+    const auto plan = scheduler.prepare(graph, executor, options);
+    if (!plan.valid || plan.usedFallback || peak.load() > 2 || active.load() ||
+        std::any_of(visits.begin(), visits.end(), [](const auto &n) { return n.load() != 1; }))
+        return false;
+
+    // The first group finishes even if a sibling fails. The next independent
+    // group and all dependent levels must stay undispatched.
+    std::atomic<int> calls{0};
+    FunctionCommandRecordingExecutor failing([&](const CommandRecordingTask &task) {
+        ++calls;
+        if (task.passIndex == 0)
+            throw std::runtime_error("recorder failure");
+        return CommandRecordingResult{CommandRecordingStatus::Recorded, {}, {}};
+    });
+    const auto failed = scheduler.prepare(graph, failing, options);
+    return failed.valid && failed.usedFallback && calls.load() == 2 && !jobs.take_exception() &&
+           failed.results.at(0).status == CommandRecordingStatus::Failed &&
+           failed.results.at(0).diagnostic.find("recorder failure") != std::string::npos &&
+           failed.results.at(1).status == CommandRecordingStatus::Recorded &&
+           failed.results.at(2).status == CommandRecordingStatus::Fallback &&
+           failed.fallbackPassIndices.size() == 7;
 }
 }
 
@@ -135,6 +188,20 @@ int main() {
     if (!mainOnlyPlan.usedFallback || dispatched.load() != 0 || mainOnlyPlan.fallbackPassIndices.size() != 1) {
         std::cerr << "main-thread resource constraint was ignored\n";
         return 9;
+    }
+    if (!check_borrowed_workers()) {
+        std::cerr << "borrowed job pool dispatch, concurrency or failure handling failed\n";
+        return 10;
+    }
+    exclusiveOptions.resourcePolicy = [](ResourceHandle, ResourceUsage) -> CommandResourceAccessMode {
+        throw std::runtime_error("policy failure");
+    };
+    const auto policyFailure = scheduler.prepare(resourceGraph, shouldNotRun, exclusiveOptions);
+    if (!policyFailure.usedFallback || dispatched.load() ||
+        policyFailure.results.at(0).diagnostic.find("policy failure") == std::string::npos ||
+        policyFailure.results.at(1).status != CommandRecordingStatus::Fallback) {
+        std::cerr << "resource policy failure reached dispatch\n";
+        return 11;
     }
     return 0;
 }

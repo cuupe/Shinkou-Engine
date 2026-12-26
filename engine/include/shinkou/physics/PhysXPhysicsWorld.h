@@ -44,6 +44,10 @@ class PhysXPhysicsWorld final : public IPhysicsWorld {
     bool set_angular_velocity(BodyId, math::Vec3 velocity) override;
     bool add_force(BodyId, math::Vec3 force) override;
     bool add_torque(BodyId, math::Vec3 torque) override;
+    bool add_impulse_at_point(BodyId, math::Vec3 impulse, math::Vec3 worldPoint) override;
+    JointId create_joint(const JointDesc &) override;
+    void destroy_joint(JointId) override;
+    bool is_joint_valid(JointId) const noexcept override;
     bool set_kinematic_target(BodyId, math::Vec3 position, math::Quat rotation) override;
 
     void set_gravity(math::Vec3 gravity) noexcept override;

@@ -22,6 +22,7 @@ jobs.submit([]{ ... }, &counter);           // counted
 jobs.submit_batch(bodies, count, &counter); // many jobs, one queue transaction
 jobs.parallel_for(count, grain, [](std::size_t i){ ... });
 jobs.wait(counter);                         // helps while it waits
+jobs.wait_for_workers(counter);             // external caller stays out of the queue
 jobs.run_pending(64);                       // frame-budgeted drain
 jobs.wait_idle();
 ```
@@ -75,8 +76,15 @@ per job, so do not pre-`add()` for a job that is also submitted with that counte
 | Task pool | Chunked slab (`kChunkTasks` per chunk). Chunk memory is owned by the pool for its whole lifetime, so a task pointer can never dangle. |
 | Worker magazine | Up to `kLocalFreeTarget` recycled tasks per worker. Keeps the pool lock out of the hot path. |
 | Producer magazine | Same, per thread, for producer threads that are not workers. Keyed by a process-unique system id, not by address. |
-| Idle protocol | Long pause-spin while work flows, then a condition variable with a 1 ms timeout, so a lost wakeup is a latency blip and never a hang. Wakeups are coalesced through `notifyPending_`. |
-| Steal batching | A thief moves up to `kStealBatch` tasks per lock acquisition, taking at most half of the victim's queue so it can never strip a worker bare. Extras park in a per-worker buffer; `buffered_` keeps `wait_idle()` from returning while one is non-empty. |
+| Idle protocol | After a bounded spin, workers register and recheck the queue under the sleep mutex. Parked workers have no periodic timer. Batch submissions wake up to one sleeper per job. |
+| Counter waits | A separate condition variable handles completion. Waiters can still run pending tasks and recheck every millisecond if an external thread completes the counter manually. |
+| Steal batching | A thief takes up to `kStealBatch` tasks, capped at half the victim queue rounded up. It keeps extra tasks in a local buffer. |
+| Idle accounting | `outstanding_` counts tasks from reservation through execution or cancellation, including tasks in transit and buffered steals. |
+
+The pool reserves the whole batch before publishing any chunk. If allocation
+or callable copying throws, published chunks still run. The pool recycles
+unpublished tasks and releases their reservations. Wait for published jobs
+before destroying any state they reference, including their counter.
 
 ### Two decisions worth remembering
 
@@ -180,7 +188,7 @@ compiles and runs in about three seconds total, which makes it usable as a fast
 inner loop while tuning the pool.
 
 ```
-ctest -R shinkou_jobs_tests                    # 122 checks, ~1 s
+ctest -R shinkou_jobs_tests
 shinkou_jobs_tests --stress 50                 # same binary, 50 adversarial rounds
 ```
 
@@ -196,12 +204,33 @@ propagation from helpers and from the calling thread, cancellation, single-worke
 determinism, multi-producer submission, task-storage release via
 `shared_ptr::use_count`, system restart (no state reuse across identically
 addressed systems), `submit_batch` (single batch, multi-batch, larger than one
-worker ring, called from inside a job, carrying an exception), destructor drain,
-`run_pending`, re-entrant wait, and an informational throughput probe.
+worker ring, parked consumers, nested calls, failed copies and exceptions), destructor drain,
+`run_pending`, idle checks with nested jobs, short tails, re-entrant waits and a
+throughput probe.
+
+## Render graph recording
+
+`Engine::tick` passes the world's optional pool to `Renderer::submit`.
+Standalone renderers can pass a pool to `submit` or `execute_graph`, and
+`RenderGraphScheduler::prepare` accepts one in `Options::jobs`. The caller owns
+the pool until the call returns. Graphs without an injected pool share a lazy
+pool capped at eight workers. Single tasks run inline.
+
+Independent recorders use `submit_batch` within each dependency level. The
+submission thread calls `wait_for_workers` to avoid executing unrelated work
+or parallel recorders. A waiter on a worker of the same pool still helps,
+so nested work can progress with one worker. The pool must be able to finish
+the batch independently of the submitting thread. A custom policy that turns
+shared reads into exclusive accesses splits conflicting groups before dispatch.
+
+`shinkou_render_scheduler_benchmarks` measures planning and software recording
+for 64 passes with 16 commands each, after 8 warmup iterations. It reports
+median and p95 time in microseconds over 120 samples. Graph compilation,
+native replay and GPU work are outside the timed interval.
 
 ## Follow-ups
 
-1. Migrate `MathParallel`, `RenderGraphScheduler`, `PhysXPhysicsWorld` and
+1. Migrate `MathParallel`, `PhysXPhysicsWorld` and
    `RendererDiagnosticsService` onto this pool, one at a time, with the existing
    tests as the safety net.
 2. Optional thread names for profilers/debuggers.

@@ -110,6 +110,9 @@ class RenderGraphScheduler {
         using ResourcePolicy =
             std::function<CommandResourceAccessMode(ResourceHandle, ResourceUsage)>;
         ResourcePolicy resourcePolicy;
+        // Borrowed until prepare returns. With no supplied pool, parallel groups
+        // share a bounded lazy pool. Single tasks stay on the calling thread.
+        jobs::JobSystem *jobs{nullptr};
     };
 
     // Builds only dependency levels, recording tasks, queue batches and the
@@ -124,6 +127,19 @@ class RenderGraphScheduler {
                                  ICommandRecordingExecutor &executor) const;
     CommandRecordingPlan prepare(const RenderGraph &graph, ICommandRecordingExecutor &executor,
                                  const Options &options) const;
+
+  private:
+    friend class RenderGraph;
+    // Synchronous execution borrows metadata and returns command lists in replay order.
+    struct RecordedPass {
+        std::size_t index{};
+        RenderCommandList commands;
+    };
+    static bool prepare_recorders(RenderGraph &graph, std::vector<RecordedPass> &recorded,
+                                  jobs::JobSystem *recordingJobs);
+    static CommandRecordingPlan record_tasks(const RenderGraph &graph, CommandRecordingPlan plan,
+                                             ICommandRecordingExecutor &executor,
+                                             const Options &options);
 };
 
 } // namespace shinkou::render

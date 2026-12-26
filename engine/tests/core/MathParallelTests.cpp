@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -10,6 +11,102 @@
 
 namespace {
 bool near(float lhs, float rhs, float epsilon = 0.001f) { return std::abs(lhs - rhs) <= epsilon; }
+
+using namespace shinkou::math;
+
+bool matches(Vec3 value, Vec3 expected) {
+    for (int axis = 0; axis < 3; ++axis) {
+        const float a = value[axis], b = expected[axis];
+        if (a == b || (std::isnan(a) && std::isnan(b)))
+            continue;
+        if (!std::isfinite(a) || !std::isfinite(b) ||
+            std::abs(a - b) > 1.0e-5f * std::max(1.0f, std::abs(b)))
+            return false;
+    }
+    return true;
+}
+
+bool check_batch(ParallelExecutor &executor, const Mat4 &matrix, std::size_t n,
+                 std::size_t grain) {
+    // Offset by one element so the SIMD input and output can be unaligned.
+    const Vec3 guard{-7, 13, 42};
+    std::vector<Vec3> input(n + 2, guard), output(n + 2, guard);
+    std::vector<float> x(n + 2, guard.x), y(n + 2, guard.y), z(n + 2, guard.z);
+    for (std::size_t i = 1; i <= n; ++i) {
+        input[i] = {float(i) * .25f, 3 - float(i), float(i % 31) - 7};
+        if (i == 1)
+            input[i] = {1.0e8f, 1.0e-30f, 0};
+        if (i == 2 || i == 3)
+            input[i].z = i == 2 ? Epsilon : -Epsilon;
+        if (i == 4)
+            input[i].z = std::nextafter(Epsilon, 1.0f);
+        if (i == 5)
+            input[i].x = std::numeric_limits<float>::infinity();
+        if (i == 6)
+            input[i].y = std::numeric_limits<float>::quiet_NaN();
+        x[i] = input[i].x;
+        y[i] = input[i].y;
+        z[i] = input[i].z;
+    }
+    auto inPlace = input;
+    const ConstArrayView<Vec3> source{input.data() + 1, n};
+    const ArrayView<Vec3> destination{output.data() + 1, n};
+    const Vec3SoaConstView soa{x.data() + 1, y.data() + 1, z.data() + 1, n};
+    const Vec3SoaView soaTarget{x.data() + 1, y.data() + 1, z.data() + 1, n};
+    TransformPointsSimd(matrix, source, destination);
+    ParallelTransformPoints(executor, matrix, {inPlace.data() + 1, n}, {inPlace.data() + 1, n},
+                            grain);
+    ParallelTransformPointsSoa(executor, matrix, soa, soaTarget, grain);
+    for (std::size_t i = 0; i < n + 2; ++i) {
+        const auto expected = i && i <= n ? TransformPoint(matrix, input[i]) : guard;
+        if (!matches(output[i], expected) || !matches(inPlace[i], expected) ||
+            !matches({x[i], y[i], z[i]}, expected))
+            return false;
+    }
+    ParallelTransformVectors(executor, matrix, source, destination, grain);
+    for (std::size_t i = 0; i < n + 2; ++i) {
+        const auto expected = i && i <= n ? TransformVector(matrix, input[i]) : guard;
+        if (!matches(output[i], expected))
+            return false;
+    }
+    return true;
+}
+
+bool check_transform_ranges(ParallelExecutor &executor) {
+    const auto affine = TransformMatrix({{2, -5, 7}, FromAxisAngle({1, 2, 3}, .7f), {-2, 3, .5f}});
+    auto almostAffine = affine;
+    almostAffine.m[3] = 1.0e-7f;
+    auto invalid = affine;
+    invalid.m[15] = std::numeric_limits<float>::quiet_NaN();
+    for (const auto &m : {affine, almostAffine, Perspective(1, 1, .01f, 200), Mat4{}, invalid}) {
+        for (std::size_t n = 0; n <= 19; ++n)
+            if (!check_batch(executor, m, n, 9))
+                return false;
+        if (!check_batch(executor, m, 32771, 0) || !check_batch(executor, m, 257, 33))
+            return false;
+    }
+    // The tiny projective coefficient changes W to 11 at this scale.
+    auto projective = Mat4::Identity();
+    projective.m[3] = 1.0e-7f;
+    if (!matches(TransformPoint(projective, {1.0e8f, 11, 22}), {1.0e8f / 11, 1, 2}))
+        return false;
+    Vec3 sentinel{11, 22, 33};
+    ParallelTransformPoints(executor, affine, {}, {});
+    ParallelTransformPoints(executor, affine, {}, {&sentinel, 1});
+    ParallelTransformPointsSoa(executor, affine, {}, {&sentinel.x, &sentinel.y, &sentinel.z, 1});
+    if (!matches(sentinel, {11, 22, 33}))
+        return false;
+    std::atomic<int> ranges{0};
+    std::vector<unsigned> hits(41);
+    const auto track = [&](std::size_t begin, std::size_t end) {
+        ++ranges;
+        for (auto i = begin; i < end; ++i)
+            ++hits.at(i);
+    };
+    executor.for_each_range(0, track, 8);
+    executor.for_each_range(hits.size(), track, 8);
+    return ranges.load() == 6 && std::all_of(hits.begin(), hits.end(), [](auto h) { return h == 1; });
+}
 }
 
 int main() {
@@ -36,6 +133,10 @@ int main() {
     std::vector<Vec3> input(count), output(count), lerped(count);
     for (std::size_t index = 0; index < count; ++index) input[index] = {static_cast<float>(index), 1.0f, -2.0f};
     ParallelExecutor executor({2, 64, true});
+    if (!check_transform_ranges(executor)) {
+        std::cerr << "SIMD batch result, tail, in-place update or range scheduling failed\n";
+        return 62;
+    }
     for (int iteration = 0; iteration < 8; ++iteration) {
         ParallelTransformPoints(executor, Translation({2, 3, 4}), {input.data(), input.size()}, {output.data(), output.size()});
         ParallelLerp(executor, {input.data(), input.size()}, {output.data(), output.size()}, {lerped.data(), lerped.size()}, 0.5f);

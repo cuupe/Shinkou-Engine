@@ -48,6 +48,9 @@ class Registry {
     void reserve(std::size_t entityCapacity) {
         store_.reserve(entityCapacity);
     }
+    std::uint64_t entity_lifetime_version() const noexcept {
+        return store_.entity_lifetime_version();
+    }
     std::size_t alive_count() const noexcept {
         return store_.alive_count();
     }
@@ -88,23 +91,33 @@ class Registry {
         }
     };
 
-    template <class... Components> View<Components...> view() const {
+    template <class... Components> View<Components...> view() {
         return View<Components...>{&store_.query<Components...>()};
+    }
+    template <class... Components> View<const Components...> view() const {
+        return View<const Components...>{&store_.query<Components...>()};
     }
 
     template <class T> bool has(Entity entity) const {
         return store_.has<T>(entity);
     }
 
-    template <class T, class... Args> T &emplace(Entity entity, Args &&...args) {
+    template <class T> bool is_enabled(Entity entity) const noexcept {
+        return store_.is_enabled<T>(entity);
+    }
+    template <class T> bool set_enabled(Entity entity, bool enabled) noexcept {
+        return store_.set_enabled<T>(entity, enabled);
+    }
+
+    template <class T, class... Args> ComponentAccess<T> &emplace(Entity entity, Args &&...args) {
         return store_.emplace<T>(entity, std::forward<Args>(args)...);
     }
 
-    template <class T, class... Args> T &emplace_or_replace(Entity entity, Args &&...args) {
+    template <class T, class... Args> ComponentAccess<T> &emplace_or_replace(Entity entity, Args &&...args) {
         return store_.emplace_or_replace<T>(entity, std::forward<Args>(args)...);
     }
 
-    template <class T> T &get(Entity entity) {
+    template <class T> ComponentAccess<T> &get(Entity entity) {
         return store_.get<T>(entity);
     }
 
@@ -112,7 +125,7 @@ class Registry {
         return store_.get<T>(entity);
     }
 
-    template <class T> T *try_get(Entity entity) {
+    template <class T> ComponentAccess<T> *try_get(Entity entity) {
         return store_.try_get<T>(entity);
     }
 
@@ -124,6 +137,9 @@ class Registry {
         store_.remove<T>(entity);
     }
 
+    template <class... Components, class Fn> void each(Fn &&fn) {
+        view<Components...>().each(std::forward<Fn>(fn));
+    }
     template <class... Components, class Fn> void each(Fn &&fn) const {
         view<Components...>().each(std::forward<Fn>(fn));
     }

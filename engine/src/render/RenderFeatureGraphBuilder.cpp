@@ -1,16 +1,46 @@
 #include "shinkou/render/RenderFeatureGraphBuilder.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 
 namespace shinkou::render {
 namespace {
 using Stage = RenderFeatureGraphStage;
 using Domain = RenderImageDomain;
 constexpr auto InvalidPass = static_cast<std::size_t>(-1);
+constexpr auto StageCount = static_cast<std::size_t>(Stage::Upscale) + 1;
+
+const std::vector<RenderPipelineStage> &pipeline_stages(const RenderFeatureGraphDesc &desc) {
+    if (!desc.stages.empty())
+        return desc.stages;
+    static const auto defaults = RenderFeatureGraphBuilder::default_stages();
+    return defaults;
+}
+
+bool reserved_name(std::string_view name) {
+    constexpr std::string_view reserved[]{"$color", "depth", "hdr_color", "shadow_atlas",
+                                          "light_buffer", "cluster_buffer", "cluster_light_indices",
+                                          "taa_history", "exposure_history"};
+    for (const auto value : reserved)
+        if (name == value)
+            return true;
+    return false;
+}
+
+RenderGraph stage_graph(RenderGraph &graph) {
+    auto staged = graph;
+    // After begin_graph(), both objects describe the same empty graph. Build
+    // into the one retaining last frame's vector capacities. The caller keeps
+    // its original contents and generation on failure, even during callbacks.
+    if (graph.passes().empty() && graph.resources().empty())
+        std::swap(graph, staged);
+    return staged;
+}
 
 bool writes(ResourceUsage usage) {
     return usage == ResourceUsage::ShaderWrite || usage == ResourceUsage::StorageWrite ||
@@ -101,8 +131,8 @@ PostProcessStageDesc parameters(const RenderFeatureGraphDesc &desc,
     return result;
 }
 struct NamedResource {
-    ResourceHandle handle;
-    ResourceDesc description;
+    // Aliases share the plan's immutable layout even if its vector reallocates.
+    std::size_t index{};
     Domain domain{Domain::Data};
     bool available{false};
     std::string producer;
@@ -127,18 +157,18 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
     const auto &d = desc.display;
     if (outputWidth > 16384 || outputHeight > 16384 ||
         static_cast<unsigned>(desc.encoding) > static_cast<unsigned>(DisplayEncoding::HDR10) ||
-        static_cast<unsigned>(d.toneMapper) > static_cast<unsigned>(ToneMapper::Linear) ||
+        static_cast<unsigned>(d.toneMapper) > static_cast<unsigned>(ToneMapper::PbrNeutral) ||
         !(d.peakNits >= d.paperWhiteNits && d.peakNits <= 10000 && d.paperWhiteNits >= 80 &&
           d.paperWhiteNits <= 500 && d.sharpness >= 0 && d.sharpness <= 1 && d.contrast >= 0 &&
           d.contrast <= 2 && d.saturation >= 0 && d.saturation <= 2))
         throw std::runtime_error("invalid display settings or output dimensions");
     if (desc.shadows.enabled &&
         (!desc.shadows.atlasSize || desc.shadows.cascadeCount < 1 ||
-         desc.shadows.cascadeCount > 8 || !std::isfinite(desc.shadows.maxDistance) ||
+         desc.shadows.cascadeCount > 8 || !desc.shadows.maxTiles || desc.shadows.maxTiles > MaxShadowTiles || !std::isfinite(desc.shadows.maxDistance) ||
          desc.shadows.maxDistance <= 0 || !std::isfinite(desc.shadows.bias) ||
          desc.shadows.bias < 0))
         throw std::runtime_error("invalid shadow settings");
-    std::set<std::pair<PostProcessStageKind, std::string>> configurations;
+    std::set<std::pair<PostProcessStageKind, std::string_view>> configurations;
     for (const auto &config : desc.postProcessStages) {
         std::string failure;
         if (!validate_post_process_parameters(config, failure))
@@ -146,27 +176,23 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         if (!configurations.emplace(config.kind, config.name).second)
             throw std::runtime_error("duplicate post-process configuration");
     }
-    auto stages = desc.stages.empty() ? RenderFeatureGraphBuilder::default_stages() : desc.stages;
-    std::set<std::string> names;
-    const std::set<std::string> reserved{"$color",
-                                         "depth",
-                                         "hdr_color",
-                                         "shadow_atlas",
-                                         "light_buffer",
-                                         "cluster_buffer",
-                                         "cluster_light_indices",
-                                         "taa_history",
-                                         "exposure_history"};
+    const auto &stages = pipeline_stages(desc);
+    // The authored names live through describe(). Reuse the validation table
+    // to check dependencies while walking the pipeline in authored order.
+    std::map<std::string_view, bool> completed;
     for (const auto &node : stages) {
-        if (node.name.empty() || reserved.count(node.name) || !names.insert(node.name).second ||
-            static_cast<unsigned>(node.stage) > static_cast<unsigned>(Stage::Upscale))
+        if (node.name.empty() || reserved_name(node.name) ||
+            !completed.try_emplace(node.name, false).second ||
+            static_cast<std::size_t>(node.stage) >= StageCount)
             throw std::runtime_error("pipeline stage names must be valid, unique and not reserved");
     }
     auto requests = desc.featureRequests;
-    if (requests.empty())
+    if (requests.empty()) {
+        requests.reserve(static_cast<unsigned>(Stage::Present) + 1);
         for (unsigned index = 0; index <= static_cast<unsigned>(Stage::Present); ++index)
             if (const auto requested = feature(static_cast<Stage>(index)))
                 requests.push_back({*requested, false, true});
+    }
     if (!desc.stages.empty())
         for (auto &request : requests) {
             const bool present = std::any_of(stages.begin(), stages.end(), [&](const auto &node) {
@@ -211,15 +237,26 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         }
         return true;
     };
-    const auto selected = [&](Stage kind) {
-        return std::any_of(stages.begin(), stages.end(),
-                           [&](const auto &node) { return node.stage == kind && active(node); });
-    };
+    std::array<bool, StageCount> enabledKinds{};
+    std::size_t activeCount = 0;
+    for (const auto &node : stages)
+        if (active(node)) {
+            enabledKinds[static_cast<std::size_t>(node.stage)] = true;
+            ++activeCount;
+        }
+    const auto selected = [&](Stage kind) { return enabledKinds[static_cast<std::size_t>(kind)]; };
+    plan.passes.reserve(stages.size());
+    // Estimate one output per active stage, plus scene targets, additional
+    // cluster buffers and history pairs. Repeated stages can still grow this.
+    plan.resources.reserve(desc.resources.size() + 2 + activeCount +
+                           2 * (selected(Stage::ClusterCulling) + selected(Stage::TAA) +
+                                selected(Stage::Exposure)));
     std::map<std::string, NamedResource> resources;
-    const auto resource = [&](std::string name, ResourceDesc description, ResourceKind kind,
+    const auto resource = [&](const std::string &name, ResourceDesc description, ResourceKind kind,
                               Domain domain, ResourceHandle supplied = ResourceHandle{},
                               bool available = false) {
-        if (resources.count(name))
+        const auto [entry, inserted] = resources.try_emplace(name);
+        if (!inserted)
             throw std::runtime_error("pipeline resource name collision: " + name);
         ResourceHandle handle = supplied;
         if (handle)
@@ -231,9 +268,8 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             handle = graph.create_buffer(std::get<BufferDesc>(description));
         if (!handle || !graph.contains_resource(handle))
             throw std::runtime_error("cannot create/import resource '" + name + "'");
-        resources[name] = {handle, description, domain, available, {}};
+        entry->second = {plan.resources.size(), domain, available, {}};
         plan.resources.push_back({name, handle, std::move(description), bool(supplied)});
-        return name;
     };
     auto depth = desc.depthDescription;
     depth.width = desc.width;
@@ -248,15 +284,23 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
     if (!valid_texture(hdr) || hdr.width != desc.width || hdr.height != desc.height ||
         hdr.format != "rgba16f")
         throw std::runtime_error("invalid scene color layout");
-    resource("hdr_color", hdr, ResourceKind::Texture2D, Domain::LinearHDR, desc.sceneColor,
-             externalScene);
+    resource("hdr_color", std::move(hdr), ResourceKind::Texture2D, Domain::LinearHDR,
+             desc.sceneColor, externalScene);
+    const bool captureSurface = desc.surfaceData && !externalScene && selected(Stage::Opaque) &&
+                                selected(Stage::SSR);
+    if (captureSurface) {
+        auto surface = image(desc.width, desc.height, Domain::Data);
+        surface.format = "rgba8";
+        surface.hdr = false;
+        resource("surface_data", std::move(surface), ResourceKind::Texture2D, Domain::Data);
+    }
     for (const auto &external : desc.resources) {
-        if (!external.handle || external.name.empty() || reserved.count(external.name) ||
-            names.count(external.name) || resources.count(external.name))
+        if (!external.handle || external.name.empty() || reserved_name(external.name) ||
+            completed.count(external.name) || resources.count(external.name))
             throw std::runtime_error(
                 "external pipeline resources require valid handles and unique names");
-        resource(external.name, resource_metadata(external.description), external.handle.kind, external.domain,
-                 external.handle, true);
+        resource(external.name, resource_metadata(external.description), external.handle.kind,
+                 external.domain, external.handle, true);
     }
     if (selected(Stage::ShadowCascades)) {
         auto shadow = desc.shadowTarget ? desc.shadowDescription : depth;
@@ -267,7 +311,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         shadow.depthStencil = true;
         if (!valid_texture(shadow))
             throw std::runtime_error("invalid shadow atlas layout");
-        resource("shadow_atlas", shadow, ResourceKind::DepthStencil, Domain::Data,
+        resource("shadow_atlas", std::move(shadow), ResourceKind::DepthStencil, Domain::Data,
                  desc.shadowTarget);
     }
     if (selected(Stage::ClusterCulling)) {
@@ -286,7 +330,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         if (!values.empty())
             std::memcpy(lights.initialData.data(), values.data(),
                         values.size() * sizeof(GpuLightData));
-        resource("light_buffer", lights, ResourceKind::Buffer, Domain::Data, {}, true);
+        resource("light_buffer", std::move(lights), ResourceKind::Buffer, Domain::Data, {}, true);
         BufferDesc clusters;
         clusters.size = bins * 8;
         clusters.stride = 8;
@@ -297,16 +341,18 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         resource("cluster_light_indices", clusters, ResourceKind::Buffer, Domain::Data);
     }
     std::string currentColor = "hdr_color";
-    std::set<std::string> completed;
-    if (externalScene)
-        completed = {"depth_prepass", "opaque"};
-    std::map<Stage, std::string> latest;
-    const auto kind_before = [&](Stage kind) -> std::string {
-        const auto found = latest.find(kind);
-        if (found == latest.end())
+    if (externalScene) {
+        completed["depth_prepass"] = true;
+        completed["opaque"] = true;
+    }
+    std::array<const std::string *, StageCount> latestNames{};
+    const auto latest = [&](Stage kind) { return latestNames[static_cast<std::size_t>(kind)]; };
+    const auto kind_before = [&](Stage kind) -> const std::string & {
+        const auto *name = latest(kind);
+        if (!name)
             throw std::runtime_error(std::string("stage requires an earlier enabled stage: ") +
                                      to_string(kind));
-        return found->second;
+        return *name;
     };
     bool presented = false;
     for (const auto &node : stages) {
@@ -325,6 +371,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         }
         if (presented)
             throw std::runtime_error("Present must be the last enabled pipeline stage");
+        pass.accesses.reserve(node.inputs.size() + (node.stage == Stage::Custom ? 0 : 2));
         pass.description.dependsOn = node.dependsOn;
         pass.postProcess = parameters(desc, node);
         const bool imageStage = node.stage == Stage::SSAO || node.stage == Stage::SSR ||
@@ -341,36 +388,38 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         if (node.stage == Stage::Custom)
             pass.queue = node.queue;
         const auto access = [&](const std::string &reference, ResourceUsage usage,
-                                std::string alias = {}) {
-            const auto key = reference == "$color" ? currentColor : reference;
+                                const std::string &alias = {}) -> const NamedResource & {
+            const auto &key = reference == "$color" ? currentColor : reference;
             const auto found = resources.find(key);
             if (found == resources.end() || (!writes(usage) && !found->second.available))
                 throw std::runtime_error(
                     "stage '" + node.name +
                     "' references a missing or not-yet-produced resource: " + key);
             const auto &value = found->second;
+            const auto &layout = plan.resources[value.index];
             if (!writes(usage))
                 append_unique(pass.description.dependsOn, value.producer);
             if (std::any_of(pass.accesses.begin(), pass.accesses.end(),
-                            [&](const auto &item) { return item.resource.id == value.handle.id; }))
+                            [&](const auto &item) { return item.resource.id == layout.handle.id; }))
                 throw std::runtime_error(
                     "stage '" + node.name +
                     "' aliases input/output or binds a resource more than once: " + key);
-            pass.accesses.push_back({value.handle, usage});
-            RenderFeatureGraphResourceContract contract{alias.empty() ? key : alias, value.handle,
-                                                        value.description, usage};
+            pass.accesses.push_back({layout.handle, usage});
+            RenderFeatureGraphResourceContract contract{alias.empty() ? key : alias, layout.handle,
+                                                        layout.description, usage};
             (writes(usage) ? pass.description.outputs : pass.description.inputs)
                 .push_back(std::move(contract));
+            return value;
         };
         const auto produce = [&](const std::string &key) {
-            resources.at(key).available = true;
-            resources.at(key).producer = node.name;
+            auto &value = resources.at(key);
+            value.available = true;
+            value.producer = node.name;
         };
         const auto source = [&]() {
-            const auto key = node.source == "$color" ? currentColor : node.source;
-            access(key, ResourceUsage::ShaderRead);
-            pass.description.inputDomain = resources.at(key).domain;
-            return key;
+            const auto &input = access(node.source, ResourceUsage::ShaderRead);
+            pass.description.inputDomain = input.domain;
+            return input.index;
         };
         const auto color_output = [&](Domain domain, bool replace, std::uint32_t width = 0,
                                       std::uint32_t height = 0, const char *format = nullptr) {
@@ -392,7 +441,7 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
                    compute ? ResourceUsage::StorageWrite : ResourceUsage::ColorAttachment);
             produce(node.name);
             pass.description.outputDomain = domain;
-            pass.postProcess.output = output;
+            pass.postProcess.output = std::move(output);
             if (replace)
                 currentColor = node.name;
         };
@@ -435,6 +484,10 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             produce("depth");
             access("hdr_color", ResourceUsage::ColorAttachment);
             produce("hdr_color");
+            if (captureSurface) {
+                access("surface_data", ResourceUsage::ColorAttachment1);
+                produce("surface_data");
+            }
             currentColor = "hdr_color";
             resources[node.name] = resources.at(currentColor);
             break;
@@ -446,19 +499,20 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             append_unique(pass.description.dependsOn, resources.at("depth").producer);
             auto output = desc.motionVectorTarget ? desc.motionVectorDescription
                                                   : image(desc.width, desc.height, Domain::Data);
-            resource(node.name, output, ResourceKind::Texture2D, Domain::Data,
+            resource(node.name, std::move(output), ResourceKind::Texture2D, Domain::Data,
                      desc.motionVectorTarget);
             access(node.name, ResourceUsage::ColorAttachment);
             produce(node.name);
             break;
         }
         case Stage::Sky: {
-            const auto key = node.source == "$color" ? currentColor : node.source;
+            const auto &key = node.source == "$color" ? currentColor : node.source;
             const auto found = resources.find(key);
             if (found == resources.end() || !found->second.available ||
                 found->second.domain != Domain::LinearHDR || !resources.at("depth").available)
                 throw std::runtime_error("sky requires earlier HDR scene color and depth");
-            const auto *texture = std::get_if<TextureDesc>(&found->second.description);
+            const auto *texture =
+                std::get_if<TextureDesc>(&plan.resources[found->second.index].description);
             if (!texture || !texture->renderTarget || texture->width != desc.width ||
                 texture->height != desc.height)
                 throw std::runtime_error("sky target must match scene depth dimensions");
@@ -474,12 +528,12 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         case Stage::Upscale:
         case Stage::Dlss: {
             // Vendor upscalers record compute on the graphics queue. Its destination is a UAV.
-            const auto key = source();
-            const auto *layout = std::get_if<TextureDesc>(&resources.at(key).description);
-            if ((node.stage == Stage::Dlss ? !desc.capabilities.supportsDlss :
+            const auto input = source();
+            if (const auto *layout = std::get_if<TextureDesc>(&plan.resources[input].description);
+                (node.stage == Stage::Dlss ? !desc.capabilities.supportsDlss :
                  !(desc.capabilities.hardware.fsrRuntime || desc.capabilities.hardware.xessRuntime)) ||
-                selected(Stage::TAA) || latest.count(Stage::Upscale) ||
-                latest.count(Stage::Dlss) || !layout || layout->width != desc.width ||
+                selected(Stage::TAA) || latest(Stage::Upscale) ||
+                latest(Stage::Dlss) || !layout || layout->width != desc.width ||
                 layout->height != desc.height ||
                 pass.description.inputDomain != Domain::LinearHDR || desc.width > outputWidth ||
                 desc.height > outputHeight || node.output)
@@ -505,6 +559,8 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             if (node.stage == Stage::SSR || node.stage == Stage::TAA ||
                 node.stage == Stage::MotionBlur)
                 access("depth", ResourceUsage::ShaderRead, "depth");
+            if (node.stage == Stage::SSR && captureSurface)
+                access("surface_data", ResourceUsage::ShaderRead);
             if ((node.stage == Stage::MotionBlur || node.stage == Stage::TAA) &&
                 selected(Stage::MotionVectors))
                 access(kind_before(Stage::MotionVectors), ResourceUsage::ShaderRead,
@@ -515,8 +571,8 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
                 throw std::runtime_error("motion blur requires an earlier motion-vector stage or a "
                                          "named external motion input");
             const bool temporal = node.stage == Stage::TAA;
-            const bool fullSize = latest.count(Stage::Dlss) || latest.count(Stage::Upscale) ||
-                (desc.temporalUpscale && (temporal || latest.count(Stage::TAA)));
+            const bool fullSize = latest(Stage::Dlss) || latest(Stage::Upscale) ||
+                (desc.temporalUpscale && (temporal || latest(Stage::TAA)));
             const auto *exposure =
                 std::get_if<ExposureStageParameters>(&pass.postProcess.parameters);
             const bool temporalExposure =
@@ -616,10 +672,12 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
             access(input.resource, input.usage, input.name);
         for (const auto &dependency : pass.postProcess.dependsOn)
             append_unique(pass.description.dependsOn, dependency);
-        for (const auto &dependency : pass.description.dependsOn)
-            if (!completed.count(dependency))
+        for (const auto &dependency : pass.description.dependsOn) {
+            const auto found = completed.find(dependency);
+            if (found == completed.end() || !found->second)
                 throw std::runtime_error("stage '" + node.name +
                                          "' requires an earlier enabled stage: " + dependency);
+        }
         pass.postProcess.compute = compute;
         pass.description.postProcess = pass.postProcess;
         pass.description.queue = pass.queue;
@@ -629,8 +687,8 @@ RenderFeatureGraphPlan describe(RenderGraph &graph, const RenderFeatureGraphDesc
         pass.description.reason = pass.reason;
         if (pass.fallback)
             plan.diagnostics.push_back(pass.name + ": " + pass.reason);
-        completed.insert(node.name);
-        latest[node.stage] = node.name;
+        completed.at(node.name) = true;
+        latestNames[static_cast<std::size_t>(node.stage)] = &node.name;
         plan.passes.push_back(std::move(pass));
     }
     plan.valid = true;
@@ -679,6 +737,7 @@ const char *to_string(RenderFeatureGraphStage stage) noexcept {
 }
 std::vector<RenderPipelineStage> RenderFeatureGraphBuilder::default_stages() {
     std::vector<RenderPipelineStage> result;
+    result.reserve(static_cast<unsigned>(Stage::Present) + 1);
     for (unsigned i = 0; i <= static_cast<unsigned>(Stage::Present); ++i) {
         RenderPipelineStage node;
         node.stage = static_cast<Stage>(i);
@@ -689,7 +748,7 @@ std::vector<RenderPipelineStage> RenderFeatureGraphBuilder::default_stages() {
 }
 RenderFeatureGraphPlan RenderFeatureGraphBuilder::plan(RenderGraph &graph,
                                                        const RenderFeatureGraphDesc &desc) {
-    auto staged = graph;
+    auto staged = stage_graph(graph);
     try {
         auto result = describe(staged, desc);
         if (result.valid)
@@ -703,7 +762,7 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::plan(RenderGraph &graph,
 }
 RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
                                                         const RenderFeatureGraphDesc &desc) {
-    auto staged = graph;
+    auto staged = stage_graph(graph);
     RenderFeatureGraphPlan result;
     try {
         // The staged copy is already isolated until compilation succeeds.
@@ -719,12 +778,14 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
         result.error = std::move(error);
         return result;
     };
-    std::set<std::pair<Stage, std::string>> executorNames;
-    for (const auto &executor : desc.executors)
-        if ((!executor.prepare && !executor.record) ||
-            !executorNames.emplace(executor.stage, executor.name).second)
-            return fail("render feature executors must be non-empty and unique by kind/name");
-    std::vector<std::size_t> previous;
+    {
+        std::set<std::pair<Stage, std::string_view>> executorNames;
+        for (const auto &executor : desc.executors)
+            if ((!executor.prepare && !executor.record) ||
+                !executorNames.emplace(executor.stage, executor.name).second)
+                return fail("render feature executors must be non-empty and unique by kind/name");
+    }
+    const RenderFeatureGraphPass *previous = nullptr;
     for (auto &pass : result.passes) {
         if (!pass.enabled)
             continue;
@@ -751,9 +812,36 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
         }
         if (!commands.error.empty())
             return fail("stage '" + pass.name + "' preparation failed: " + commands.error);
-        commands.accesses.insert(commands.accesses.end(), executor->accesses.begin(),
-                                 executor->accesses.end());
-        for (const auto &access : commands.accesses) {
+        if (commands.reuseShadowAtlas) {
+            const auto *atlas = staged.find_resource(desc.shadowTarget);
+            if (pass.stage != Stage::ShadowCascades || !atlas || !atlas->external ||
+                atlas->handle.kind != ResourceKind::DepthStencil ||
+                pass.accesses.size() != 1 || pass.accesses.front().resource.id != atlas->handle.id ||
+                pass.accesses.front().usage != ResourceUsage::DepthStencil ||
+                staged.passes().size() != begin || commands.record || commands.recordCommands ||
+                !commands.expandedPasses.empty() || !commands.accesses.empty() ||
+                !executor->accesses.empty())
+                return fail("shadow reuse requires an unchanged imported depth atlas");
+            // The next real stage still depends on the preceding real stage.
+            // Sampling passes retain their explicit ShaderRead accesses.
+            pass.enabled = pass.description.enabled = false;
+            pass.reason = pass.description.reason = "reused persistent shadow atlas";
+            pass.accesses.clear();
+            pass.description.outputs.clear();
+            continue;
+        }
+        if (!commands.accesses.empty())
+            commands.accesses.insert(commands.accesses.end(), executor->accesses.begin(),
+                                     executor->accesses.end());
+        const auto &extra = commands.accesses.empty() ? executor->accesses : commands.accesses;
+        pass.accesses.reserve(pass.accesses.size() + extra.size());
+        if (!extra.empty()) {
+            const auto outputs = static_cast<std::size_t>(std::count_if(
+                extra.begin(), extra.end(), [](const auto &access) { return writes(access.usage); }));
+            pass.description.inputs.reserve(pass.description.inputs.size() + extra.size() - outputs);
+            pass.description.outputs.reserve(pass.description.outputs.size() + outputs);
+        }
+        for (const auto &access : extra) {
             if (std::any_of(pass.accesses.begin(), pass.accesses.end(), [&](const auto &existing) {
                     return existing.resource.id == access.resource.id;
                 }))
@@ -786,18 +874,20 @@ RenderFeatureGraphPlan RenderFeatureGraphBuilder::build(RenderGraph &graph,
                 pass.stage == Stage::MotionVectors || pass.stage == Stage::Sky)
                 staged.set_depth_clear(pass.passIndex, false);
         }
-        if (begin == staged.passes().size())
+        if (staged.passes().size() <= begin)
             return fail("stage has no executable passes: " + pass.name);
+        pass.passIndices.reserve(staged.passes().size() - begin);
         for (auto i = begin; i < staged.passes().size(); ++i)
             pass.passIndices.push_back(i);
         if (pass.passIndex == InvalidPass)
             pass.passIndex = pass.passIndices.back();
         // Preserve authored stage order even for side effects, separate queues,
         // expanded subgraphs and passes without shared resource hazards.
-        for (const auto from : previous)
-            for (const auto to : pass.passIndices)
-                staged.add_dependency(from, to);
-        previous = pass.passIndices;
+        if (previous)
+            for (const auto from : previous->passIndices)
+                for (const auto to : pass.passIndices)
+                    staged.add_dependency(from, to);
+        previous = &pass;
         for (const auto &output : pass.description.outputs) {
             const bool produced =
                 std::any_of(pass.passIndices.begin(), pass.passIndices.end(), [&](auto index) {

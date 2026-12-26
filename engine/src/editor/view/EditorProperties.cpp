@@ -67,6 +67,7 @@ void EditorView::inspector_choices(Box r, const EditorInspectorField &f) {
         qa["choice:" + f.componentName + ":" + f.label] = r;
     control(r, "field:" + f.id, [this, index, id = f.id, items = f.choices](World &) {
         choiceField = id;
+        colorPalette = false;
         choiceList = items;
         choiceIndex = index;
         scroll["choice"].offset = float(index > 2 ? index - 2 : 0) * row;
@@ -76,12 +77,20 @@ void EditorView::choose(std::size_t index) {
     if (choiceList && index < choiceList->size() && !choiceField.empty() &&
         inspected == e.layout_.selectedObject) {
         const auto &v = (*choiceList)[index].value;
-        if (choiceField.size() >= 6 && choiceField.substr(choiceField.size() - 6) == ":color") {
-            PropertyValue color;
-            if (parse_property_text(PropertyType::Vec3, v, color))
-                e.edit_inspector_value(choiceField, color);
-        } else
-            e.edit_field(choiceField, v);
+        const auto &fields = e.uiModel_.inspector_fields();
+        const auto field = std::find_if(fields.begin(), fields.end(),
+                                        [&](const auto &f) { return f.id == choiceField; });
+        PropertyValue parsed;
+        if (field != fields.end() && field->editable &&
+            (colorPalette || choiceList == field->choices) &&
+            parse_property_text(colorPalette ? PropertyType::Vec3 : field->type, v, parsed)) {
+            if (const auto *color = std::get_if<shinkou::Color>(&field->data);
+                color && colorPalette) {
+                const auto rgb = std::get<math::Vec3>(parsed);
+                parsed = shinkou::Color{rgb.x, rgb.y, rgb.z, color->a};
+            }
+            e.edit_inspector_value(choiceField, parsed);
+        }
     }
     choiceField.clear();
     choiceList.reset();
@@ -137,7 +146,7 @@ void EditorView::choices_popup(Box bounds) {
         if (j == choiceIndex || b.contains(mouse))
             canvas.rect(b, j == choiceIndex ? c.selected : c.raised, 2);
         float indent = 6;
-        if (choiceField.size() >= 6 && choiceField.substr(choiceField.size() - 6) == ":color") {
+        if (colorPalette) {
             PropertyValue parsed;
             if (parse_property_text(PropertyType::Vec3, (*choiceList)[j].value, parsed)) {
                 auto rgb = std::get<math::Vec3>(parsed);

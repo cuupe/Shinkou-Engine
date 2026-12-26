@@ -2,6 +2,7 @@
 
 #include "shinkou/render/RenderGraph.h"
 #include "shinkou/render/ShaderCompiler.h"
+#include <list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -11,6 +12,7 @@ namespace shinkou::render {
 class Renderer {
     // Internal factory access only. Native handles stay inside the render module.
     friend class RayLighting;
+    friend class DlssGraphBackend;
     std::unique_ptr<IRenderBackend> backend_;
     RenderGraph graph_;
 
@@ -22,12 +24,15 @@ class Renderer {
         // acquire_* call holds an additional reference until release_resource.
         std::size_t sharedOwners{};
         bool cachedOwner{};
+        std::uint8_t trackedShaderSlots{};
+        std::size_t incomingReferences{};
+        std::uint64_t dataRevision{}, gpuWrite{};
     };
 
   private:
-    std::vector<PersistentResource> persistentResources_;
-    // Preserve creation order for device recovery. Indices survive vector growth.
-    std::unordered_map<std::uint32_t, std::size_t> persistentIndex_;
+    // Stable iterators allow constant-time unlink and ordered device recovery.
+    std::list<PersistentResource> persistentResources_;
+    std::unordered_map<std::uint32_t, std::list<PersistentResource>::iterator> persistentIndex_;
     std::unordered_map<std::uint32_t, std::vector<ShaderBinding>> pipelineBindings_;
     std::unordered_map<std::string, ResourceHandle> pipelineCache_;
     std::unordered_map<std::string, ResourceHandle> shaderCache_;
@@ -35,7 +40,7 @@ class Renderer {
         BindlessTableDesc description{};
         BindlessTableHandle handle{};
         BindlessTableHandle backendHandle{};
-        std::vector<std::pair<std::uint32_t, ResourceHandle>> entries;
+        std::unordered_map<std::uint32_t, ResourceHandle> entries;
     };
     std::vector<PersistentBindlessTable> persistentBindlessTables_;
     // Persistent renderer resources use a separate namespace from graph-owned
@@ -46,6 +51,7 @@ class Renderer {
     bool imguiReady_{false};
     bool initialized_{false};
     std::uint64_t deviceGeneration_{};
+    std::uint64_t nextDataRevision_{1};
     bool editorFrameActive_{false};
     EditorViewportSeam editorViewport_{};
     std::string lastError_;
@@ -53,9 +59,11 @@ class Renderer {
     RenderBackendConfig config_{};
     ResourceHandle allocate_persistent_resource(ResourceKind kind) noexcept;
     ResourceHandle register_resource(ResourceKind kind, ResourceDesc description);
+    void track_dependencies(PersistentResource &owner, bool add) noexcept;
     bool validate_material_bindings(const MaterialDesc &description, std::string &error);
     PersistentResource *find_persistent_resource(ResourceHandle handle) noexcept;
     const PersistentResource *find_persistent_resource(ResourceHandle handle) const noexcept;
+    void track_graph_writes(const RenderGraph &) noexcept;
     BufferDesc *upload_buffer(const BufferUpdate &update, bool exchange);
     bool restore_persistent_state(IRenderBackend &backend);
     ResourceHandle cached_shader(const ShaderDesc &);
@@ -129,12 +137,20 @@ class Renderer {
     bool update_material(ResourceHandle material, const MaterialDesc &description);
     bool update_material_binding(ResourceHandle material, const DescriptorBinding &binding);
     const ResourceDesc *resource_description(ResourceHandle handle) const noexcept;
+    // Identifies retained buffer/texture bytes within this renderer. GPU-only
+    // writes never change a CPU snapshot. A missing resource returns zero.
+    std::uint64_t retained_data_revision(ResourceHandle handle) const noexcept;
+    // Conservative submission stamp. Zero means no graph write has been observed.
+    // A GPU write does not refresh the retained CPU bytes.
+    std::uint64_t last_gpu_write(ResourceHandle handle) const noexcept;
     void destroy_resource(ResourceHandle handle);
     bool update_buffer(const BufferUpdate &update);
     // Full uploads only. Requires a complete retained CPU copy. On success
     // update.data owns the previous bytes for reuse; failure leaves both intact.
     bool update_buffer_and_swap(BufferUpdate &update);
     bool update_texture(const TextureUpdate &update);
+    // Replace a complete BC mip chain without changing material handles.
+    bool replace_texture_mips(ResourceHandle texture, TextureDesc description);
     bool read_texture(const TextureReadbackRequest &request, TextureReadback &result);
     bool generate_mips(ResourceHandle texture);
     BindlessTableHandle create_bindless_table(const BindlessTableDesc &description);
@@ -161,7 +177,8 @@ class Renderer {
     // Executes an explicitly supplied graph through the active renderer. This
     // is the public graph seam for tools and tests; callers do not need (and
     // must not obtain) the concrete backend object.
-    bool execute_graph(RenderGraph &graph, std::string *error = nullptr);
+    bool execute_graph(RenderGraph &graph, std::string *error = nullptr,
+                       jobs::JobSystem *recordingJobs = nullptr);
     // High-level UI capture seam. Upper layers must not reach through the
     // renderer to call backend-specific services directly.
     void request_ui_capture() noexcept;
@@ -169,6 +186,7 @@ class Renderer {
     // This keeps resource-lifetime synchronization inside the renderer facade
     // instead of exposing a concrete backend to tools and examples.
     void wait_idle() noexcept;
-    void submit();
+    // Borrow an existing pool for software recording during this call only.
+    void submit(jobs::JobSystem *recordingJobs = nullptr);
 };
 } // namespace shinkou::render

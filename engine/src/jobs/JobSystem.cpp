@@ -28,9 +28,10 @@ struct JobSystemAccess final {
     static bool cancelled(const Counter &counter) noexcept {
         return counter.cancelled_.load(std::memory_order_acquire);
     }
-    // Decrements and returns true exactly once: when the counter reaches zero.
-    static bool complete(Counter &counter) noexcept {
-        return counter.complete(1);
+    // Final check after registering a sleeping waiter. The fast spin path
+    // can continue to use the public acquire load.
+    static bool completed(const Counter &counter) noexcept {
+        return counter.remaining_.load(std::memory_order_seq_cst) <= 0;
     }
 };
 
@@ -77,7 +78,7 @@ constexpr unsigned kPauseBudget = 32;
 // Long enough that a steadily fed pool never pays a wakeup per job, short enough
 // that a genuinely idle engine stops burning a core quickly.
 constexpr unsigned kHotSpin = 2048;
-// Sample the shared work counter once per 64 pauses while spinning.
+// Sample the shared work counter once per 256 pauses while spinning.
 constexpr unsigned kSpinSampleMask = 255u;
 
 // parallel_for runs on the caller first and only fans out after this much inline
@@ -223,7 +224,7 @@ class TaskPool final {
 // too early). Making that safe needs hazard pointers or a never-recycled buffer,
 // and neither is worth the complexity here: an uncontended spin lock costs a
 // few nanoseconds, while a double-take is a silent correctness bug.
-class WorkDeque final {
+class alignas(64) WorkDeque final {
   public:
     WorkDeque() : slots_(kDequeCapacity, nullptr) {
     }
@@ -354,10 +355,10 @@ struct detail::JobSystemImpl final {
 
     using Function = JobSystem::Function;
     void submit(Function fn, Counter *done);
-    void submit_batch(const Function *jobs, std::size_t count, Counter *done);
-    void submit_batch(const Function &job, std::size_t count, Counter *done);
-    void enqueue_batch(Task **batch, std::size_t count, Counter *done, Worker *worker);
-    void wait(Counter &counter);
+    void submit_batch(const Function *jobs, std::size_t count, Counter *done, bool repeat);
+    void enqueue_batch(Task **batch, std::size_t count, Worker *worker);
+    void notify_waiters(bool all);
+    void wait(Counter &counter, bool help);
     std::size_t run_pending(std::size_t maxJobs);
     void wait_idle();
     std::exception_ptr take_exception() noexcept;
@@ -374,7 +375,7 @@ struct detail::JobSystemImpl final {
     Task *pop_overflow() noexcept;
     void push_overflow(Task *task);
     void push_overflow_batch(Task **tasks, std::size_t count);
-    void wake_one();
+    void wake_workers(std::size_t count);
     void wake_all();
     void record_exception(std::exception_ptr error);
     void drain_all();
@@ -401,14 +402,16 @@ struct detail::JobSystemImpl final {
     std::mutex sleepMutex_{};
     std::condition_variable sleepCv_{};
     std::atomic<int> sleeping_{0};
-    std::atomic<bool> notifyPending_{false};
+    std::mutex completionMutex_{};
+    std::condition_variable completionCv_{};
     std::atomic<std::uint32_t> submitCursor_{0};
     std::atomic<int> waiters_{0};
-    std::atomic<std::size_t> queued_{0};
-    std::atomic<std::size_t> active_{0};
-    // Tasks claimed by a worker but parked in its local steal buffer. Counted so
-    // wait_idle() cannot return while a buffer still holds work.
-    std::atomic<std::size_t> buffered_{0};
+    // Workers poll queued_ while idle. Keep that line separate from steals,
+    // completion accounting and the sleep/wake handshake.
+    alignas(64) std::atomic<std::size_t> queued_{0};
+    // Includes tasks in transit between a deque, a steal buffer and execution.
+    // A claim must never make the pool transiently look idle.
+    alignas(64) std::atomic<std::size_t> outstanding_{0};
     std::atomic<std::uint32_t> stealCursor_{0};
     std::atomic<bool> stopping_{false};
 
@@ -577,7 +580,8 @@ void detail::JobSystemImpl::submit(Function fn, Counter *done) {
         done->add(1);
     }
 
-    queued_.fetch_add(1, std::memory_order_relaxed);
+    outstanding_.fetch_add(1, std::memory_order_relaxed);
+    queued_.fetch_add(1, std::memory_order_seq_cst);
     // Spread external submissions across worker deques (round robin). Funnelling
     // every producer into one shared queue makes all idle workers fight over a
     // single lock; handing each worker its own inbox removes that contention.
@@ -593,83 +597,58 @@ void detail::JobSystemImpl::submit(Function fn, Counter *done) {
     if (!placed)
         push_overflow(task);
 
-    if (sleeping_.load(std::memory_order_relaxed) > 0 ||
-        waiters_.load(std::memory_order_relaxed) > 0) {
-        wake_one();
-    }
+    wake_workers(1);
 }
 
-void detail::JobSystemImpl::submit_batch(const Function *jobs, std::size_t count, Counter *done) {
-    if (jobs == nullptr || count == 0)
+void detail::JobSystemImpl::submit_batch(const Function *jobs, std::size_t count, Counter *done,
+                                          bool repeat) {
+    if (!jobs || !count)
         return;
 
-    if (done != nullptr) {
-        // Attach once for the whole batch; every unit is reserved below, before
-        // the corresponding tasks are published.
-        if (JobSystemAccess::owner(*done) != owner_)
-            JobSystemAccess::attach(*done, owner_);
-    }
-
-    Worker *worker = current_worker();
-    std::size_t offset = 0;
-    while (offset < count) {
-        const std::size_t chunk = (std::min)(kTaskBatch, count - offset);
-
-        Task *batch[kTaskBatch];
-        for (std::size_t i = 0; i < chunk; ++i) {
-            Task *task = acquire_task();
-            task->fn = jobs[offset + i];
-            task->counter = done;
-            task->next = nullptr;
-            batch[i] = task;
-        }
-        enqueue_batch(batch, chunk, done, worker);
-        offset += chunk;
-    }
-
-    if (sleeping_.load(std::memory_order_relaxed) > 0 ||
-        waiters_.load(std::memory_order_relaxed) > 0) {
-        wake_one();
-    }
-}
-
-void detail::JobSystemImpl::submit_batch(const Function &job, std::size_t count, Counter *done) {
-    if (count == 0)
-        return;
-
-    if (done != nullptr) {
-        if (JobSystemAccess::owner(*done) != owner_)
-            JobSystemAccess::attach(*done, owner_);
-    }
-
-    Worker *worker = current_worker();
-    std::size_t offset = 0;
-    while (offset < count) {
-        const std::size_t chunk = (std::min)(kTaskBatch, count - offset);
-
-        Task *batch[kTaskBatch];
-        for (std::size_t i = 0; i < chunk; ++i) {
-            Task *task = acquire_task();
-            task->fn = job; // one callable queued `chunk` times
-            task->counter = done;
-            task->next = nullptr;
-            batch[i] = task;
-        }
-        enqueue_batch(batch, chunk, done, worker);
-        offset += chunk;
-    }
-
-    if (sleeping_.load(std::memory_order_relaxed) > 0 ||
-        waiters_.load(std::memory_order_relaxed) > 0) {
-        wake_one();
-    }
-}
-
-void detail::JobSystemImpl::enqueue_batch(Task **batch, std::size_t count, Counter *done,
-                                          Worker *worker) {
-    if (done != nullptr)
+    // Reserve the entire batch before publishing the first chunk. Otherwise a
+    // fast consumer could transiently drive the completion counter to zero.
+    if (done) {
+        JobSystemAccess::attach(*done, owner_);
         done->add(static_cast<std::int64_t>(count));
-    queued_.fetch_add(count, std::memory_order_relaxed);
+    }
+    outstanding_.fetch_add(count, std::memory_order_relaxed);
+
+    Worker *worker = current_worker();
+    std::size_t offset = 0;
+    while (offset < count) {
+        const std::size_t chunk = (std::min)(kTaskBatch, count - offset);
+        Task *batch[kTaskBatch];
+        std::size_t acquired = 0;
+        try {
+            for (std::size_t i = 0; i < chunk; ++i) {
+                Task *task = acquire_task();
+                batch[acquired++] = task;
+                task->fn = jobs[repeat ? 0 : offset + i];
+                task->counter = done;
+                task->next = nullptr;
+            }
+        } catch (...) {
+            // Allocation or callable copy failed. Earlier chunks are already
+            // visible and must still run, even when every worker is parked.
+            for (std::size_t i = 0; i < acquired; ++i)
+                recycle_task(batch[i]);
+            const auto unsubmitted = count - offset;
+            if (done && done->complete(static_cast<std::int64_t>(unsubmitted)))
+                notify_waiters(true);
+            outstanding_.fetch_sub(unsubmitted, std::memory_order_release);
+            if (offset)
+                wake_workers(offset);
+            throw;
+        }
+        enqueue_batch(batch, chunk, worker);
+        offset += chunk;
+    }
+
+    wake_workers(count);
+}
+
+void detail::JobSystemImpl::enqueue_batch(Task **batch, std::size_t count, Worker *worker) {
+    queued_.fetch_add(count, std::memory_order_seq_cst);
 
     // One lock acquisition for the whole chunk, on both the local and the
     // overflow path. That single transaction is what removes the per-job
@@ -756,7 +735,6 @@ Task *detail::JobSystemImpl::take_task(Worker *self) {
     }
 
     if (self->bufferCount > 0) {
-        buffered_.fetch_sub(1, std::memory_order_relaxed);
         return self->buffer[--self->bufferCount];
     }
     if (Task *task = self->deque.pop()) {
@@ -770,8 +748,6 @@ Task *detail::JobSystemImpl::take_task(Worker *self) {
             queued_.fetch_sub(stolen, std::memory_order_relaxed);
             for (std::size_t i = 1; i < stolen; ++i)
                 self->buffer[self->bufferCount++] = batch[i];
-            if (stolen > 1)
-                buffered_.fetch_add(stolen - 1, std::memory_order_relaxed);
             return batch[0];
         }
     }
@@ -793,20 +769,19 @@ void detail::JobSystemImpl::execute(Task *task) {
         }
     }
     recycle_task(task);
-    if (counter != nullptr && JobSystemAccess::complete(*counter)) {
-        // The waiter may be blocked on a counter, not on queued work.
-        if (waiters_.load(std::memory_order_relaxed) > 0)
-            wake_all();
-    }
+    if (counter && counter->complete())
+        notify_waiters(true);
+    outstanding_.fetch_sub(1, std::memory_order_release);
 }
 
 bool detail::JobSystemImpl::try_run_one() {
-    Task *task = take_task(current_worker());
+    Worker *worker = current_worker();
+    if ((!worker || !worker->bufferCount) && queued_.load(std::memory_order_acquire) == 0)
+        return false;
+    Task *task = take_task(worker);
     if (task == nullptr)
         return false;
-    active_.fetch_add(1, std::memory_order_relaxed);
     execute(task);
-    active_.fetch_sub(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -822,9 +797,7 @@ void detail::JobSystemImpl::worker_main(Worker &worker) {
         // shared counter may well read zero while this worker still has plenty.
         if (worker.bufferCount > 0 || queued_.load(std::memory_order_acquire) > 0) {
             if (Task *task = take_task(&worker)) {
-                active_.fetch_add(1, std::memory_order_relaxed);
                 execute(task);
-                active_.fetch_sub(1, std::memory_order_relaxed);
                 continue;
             }
         }
@@ -834,10 +807,8 @@ void detail::JobSystemImpl::worker_main(Worker &worker) {
         // Stay hot through a burst, then sleep. The long spin is what keeps a
         // steadily fed pool from paying a wakeup per job.
         //
-        // The shared counter is sampled every kSpinSample pauses rather than on
-        // every iteration: a tight loop of reads from N cores makes the
-        // producer's single increment pay a cache-line transfer, which costs far
-        // more than the latency the sample rate adds.
+        // Sample the queue periodically. Polling on every pause makes the
+        // producer pay for a cache-line transfer from every spinning core.
         bool foundWork = false;
         for (unsigned spin = 0; spin < kHotSpin; ++spin) {
             if ((spin & kSpinSampleMask) == 0u && queued_.load(std::memory_order_relaxed) > 0) {
@@ -849,29 +820,27 @@ void detail::JobSystemImpl::worker_main(Worker &worker) {
         if (foundWork)
             continue;
 
-        sleeping_.fetch_add(1, std::memory_order_relaxed);
-        // Re-arm notifications for whoever submits next.
-        notifyPending_.store(false, std::memory_order_release);
-        {
-            std::unique_lock<std::mutex> lock(sleepMutex_);
-            // A timeout makes a lost wakeup a latency blip instead of a hang.
-            sleepCv_.wait_for(lock, kIdleSlice, [this] {
-                return stopping_.load(std::memory_order_relaxed) ||
-                       queued_.load(std::memory_order_relaxed) > 0;
-            });
-        }
-        notifyPending_.store(false, std::memory_order_release);
-        sleeping_.fetch_sub(1, std::memory_order_relaxed);
+        // Publish intent to sleep before the last queue check. Paired with
+        // the producer's queue increment and sleeper check (both seq_cst),
+        // either the worker sees work or the producer enters sleepMutex_.
+        // There is no idle timer waking every worker once per millisecond.
+        std::unique_lock<std::mutex> lock(sleepMutex_);
+        sleeping_.fetch_add(1, std::memory_order_seq_cst);
+        sleepCv_.wait(lock, [this] {
+            return stopping_.load(std::memory_order_acquire) ||
+                   queued_.load(std::memory_order_seq_cst) > 0;
+        });
+        sleeping_.fetch_sub(1, std::memory_order_seq_cst);
     }
 
     tls_worker = nullptr;
     tls_system = nullptr;
 }
 
-void detail::JobSystemImpl::wait(Counter &counter) {
+void detail::JobSystemImpl::wait(Counter &counter, bool help) {
     unsigned spins = 0;
     while (counter.remaining() > 0) {
-        if (try_run_one()) {
+        if (help && try_run_one()) {
             spins = 0;
             continue;
         }
@@ -880,12 +849,18 @@ void detail::JobSystemImpl::wait(Counter &counter) {
             continue;
         }
         spins = 0;
-        waiters_.fetch_add(1, std::memory_order_relaxed);
+        waiters_.fetch_add(1, std::memory_order_seq_cst);
         {
-            std::unique_lock<std::mutex> lock(sleepMutex_);
-            sleepCv_.wait_for(lock, kIdleSlice, [&counter] { return counter.remaining() <= 0; });
+            // A counter can also be completed manually, outside this pool.
+            // Keep a bounded recheck for that case. A completion waiter must
+            // never consume the wakeup intended for a sleeping worker.
+            std::unique_lock<std::mutex> lock(completionMutex_);
+            completionCv_.wait_for(lock, kIdleSlice, [&] {
+                return JobSystemAccess::completed(counter) ||
+                       (help && queued_.load(std::memory_order_seq_cst) > 0);
+            });
         }
-        waiters_.fetch_sub(1, std::memory_order_relaxed);
+        waiters_.fetch_sub(1, std::memory_order_seq_cst);
     }
 }
 
@@ -895,9 +870,7 @@ std::size_t detail::JobSystemImpl::run_pending(std::size_t maxJobs) {
         Task *task = take_task(current_worker());
         if (task == nullptr)
             break;
-        active_.fetch_add(1, std::memory_order_relaxed);
         execute(task);
-        active_.fetch_sub(1, std::memory_order_relaxed);
         ++ran;
     }
     return ran;
@@ -905,9 +878,7 @@ std::size_t detail::JobSystemImpl::run_pending(std::size_t maxJobs) {
 
 void detail::JobSystemImpl::wait_idle() {
     unsigned spins = 0;
-    while (queued_.load(std::memory_order_acquire) > 0 ||
-           active_.load(std::memory_order_acquire) > 0 ||
-           buffered_.load(std::memory_order_acquire) > 0) {
+    while (outstanding_.load(std::memory_order_acquire) > 0) {
         if (try_run_one()) {
             spins = 0;
             continue;
@@ -929,23 +900,16 @@ void detail::JobSystemImpl::drain_all() {
             // owner never reaches once it stops taking work.
             while (worker->bufferCount > 0) {
                 Task *task = worker->buffer[--worker->bufferCount];
-                buffered_.fetch_sub(1, std::memory_order_relaxed);
-                active_.fetch_add(1, std::memory_order_relaxed);
                 execute(task);
-                active_.fetch_sub(1, std::memory_order_relaxed);
                 progress = true;
             }
             while (Task *task = worker->deque.pop()) {
-                active_.fetch_add(1, std::memory_order_relaxed);
                 execute(task);
-                active_.fetch_sub(1, std::memory_order_relaxed);
                 progress = true;
             }
         }
         while (Task *task = pop_overflow()) {
-            active_.fetch_add(1, std::memory_order_relaxed);
             execute(task);
-            active_.fetch_sub(1, std::memory_order_relaxed);
             progress = true;
         }
         if (!progress)
@@ -968,16 +932,43 @@ std::exception_ptr detail::JobSystemImpl::take_exception() noexcept {
     return result;
 }
 
-void detail::JobSystemImpl::wake_one() {
-    // Coalesced: a submit storm must not turn into one kernel wakeup per job.
-    // The flag is re-armed by a worker as it goes back to sleep, so a burst of
-    // submissions costs at most one wakeup per sleeping worker.
-    if (notifyPending_.exchange(true, std::memory_order_acq_rel))
+void detail::JobSystemImpl::notify_waiters(bool all) {
+    // Pair the zero transition (or queue publication) with waiter registration.
+    if (waiters_.load(std::memory_order_seq_cst) == 0)
         return;
     {
-        std::lock_guard<std::mutex> guard(sleepMutex_);
+        std::lock_guard<std::mutex> guard(completionMutex_);
     }
-    sleepCv_.notify_one();
+    if (all)
+        completionCv_.notify_all();
+    else
+        completionCv_.notify_one();
+}
+
+void detail::JobSystemImpl::wake_workers(std::size_t count) {
+    if (sleeping_.load(std::memory_order_seq_cst) == 0) {
+        // A worker waiting on nested work can still help drain this queue.
+        notify_waiters(false);
+        return;
+    }
+    std::size_t sleepers;
+    {
+        std::lock_guard<std::mutex> guard(sleepMutex_);
+        sleepers = static_cast<std::size_t>(sleeping_.load(std::memory_order_relaxed));
+    }
+    if (!sleepers) {
+        notify_waiters(false);
+        return;
+    }
+    // One short batch can occupy the entire pool. Wake enough consumers
+    // immediately, but avoid broadcasting two tasks to a large idle pool.
+    if (count >= sleepers && sleepers > 1) {
+        sleepCv_.notify_all();
+    } else {
+        const auto wakes = (std::min)(count, sleepers);
+        for (std::size_t i = 0; i < wakes; ++i)
+            sleepCv_.notify_one();
+    }
 }
 
 void detail::JobSystemImpl::wake_all() {
@@ -1015,15 +1006,19 @@ void JobSystem::submit(Function fn, Counter *done) {
 }
 
 void JobSystem::submit_batch(const Function *jobs, std::size_t count, Counter *done) {
-    impl_->submit_batch(jobs, count, done);
+    impl_->submit_batch(jobs, count, done, false);
 }
 
 void JobSystem::submit_batch(const Function &job, std::size_t count, Counter *done) {
-    impl_->submit_batch(job, count, done);
+    impl_->submit_batch(&job, count, done, true);
 }
 
 void JobSystem::wait(Counter &counter) {
-    impl_->wait(counter);
+    impl_->wait(counter, true);
+}
+
+void JobSystem::wait_for_workers(Counter &counter) {
+    impl_->wait(counter, is_worker_thread());
 }
 
 std::size_t JobSystem::run_pending(std::size_t maxJobs) {
@@ -1072,7 +1067,7 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
         grain = 1;
     if (grain > count)
         grain = count;
-    const std::size_t chunks = (count + grain - 1) / grain;
+    const std::size_t chunks = 1 + (count - 1) / grain;
 
     // A single chunk (or an explicit serial request) stays on the caller: no
     // counter, no tasks, no hand-off latency.
@@ -1084,7 +1079,8 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
         return;
     }
 
-    std::atomic<std::size_t> next{0};
+    alignas(64) std::atomic<std::size_t> next{0};
+    std::size_t completed = 0;
 
     // Start inline and only escalate once the work proves big enough to pay for a
     // hand-off. A 256-item call that used to spend ~1.6 us on wakeups now just
@@ -1095,7 +1091,6 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
     // finished well before it is worth asking the time.
     {
         const auto begin = std::chrono::steady_clock::now();
-        std::size_t completed = 0;
         for (;;) {
             if (!parallel_for_one_chunk(count, grain, fn, next))
                 return;
@@ -1106,6 +1101,14 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
             if (elapsed >= std::chrono::nanoseconds(kEscalateAfterNs))
                 break;
         }
+    }
+
+    // The inline probe already consumed part (possibly all) of the range.
+    const auto remaining = chunks - completed;
+    if (remaining <= 1) {
+        if (remaining)
+            parallel_for_one_chunk(count, grain, fn, next);
+        return;
     }
 
     std::mutex errorMutex;
@@ -1119,8 +1122,8 @@ void JobSystem::parallel_for_fn(std::size_t count, std::size_t grain,
                 error = std::current_exception();
         }
     };
-    const std::size_t helpers = (std::min)(chunks - 1, impl_->workerCount_);
-    Counter counter;
+    const std::size_t helpers = (std::min)(remaining - 1, impl_->workerCount_);
+    alignas(64) Counter counter;
     if (helpers > 0) {
         // One queue transaction for all helpers, and one callable instead of an
         // array of them: every helper runs the identical chunk loop. The old
@@ -1150,7 +1153,7 @@ bool Counter::complete(std::int64_t count) noexcept {
         if (current <= 0)
             return false;
         const std::int64_t next = current > count ? current - count : 0;
-        if (remaining_.compare_exchange_weak(current, next, std::memory_order_acq_rel,
+        if (remaining_.compare_exchange_weak(current, next, std::memory_order_seq_cst,
                                              std::memory_order_acquire)) {
             return next == 0;
         }

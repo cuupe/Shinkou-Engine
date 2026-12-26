@@ -8,7 +8,6 @@
 #include <exception>
 #include <mutex>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -73,15 +72,25 @@ class ParallelExecutor {
     void shutdown() noexcept;
 
     template <class Function>
-    void for_each(std::size_t count, Function &&function, std::size_t grainSize = 0) {
-        using Callable = std::remove_reference_t<Function>;
-        Callable *callable = &function;
+    void for_each_range(std::size_t count, Function &&function, std::size_t grainSize = 0) {
+        // Borrow the callable for this synchronous operation, including const
+        // lambdas and function references. Serial execution gets one full range.
+        auto body = [&](std::size_t begin, std::size_t end) { function(begin, end); };
         const auto invoke = [](void *context, std::size_t begin, std::size_t end) {
-            auto &fn = *static_cast<Callable *>(context);
-            for (std::size_t index = begin; index < end; ++index)
-                fn(index);
+            (*static_cast<decltype(body) *>(context))(begin, end);
         };
-        run_erased(count, grainSize, invoke, callable);
+        run_erased(count, grainSize, invoke, &body);
+    }
+
+    template <class Function>
+    void for_each(std::size_t count, Function &&function, std::size_t grainSize = 0) {
+        for_each_range(
+            count,
+            [&](std::size_t begin, std::size_t end) {
+                for (auto index = begin; index < end; ++index)
+                    function(index);
+            },
+            grainSize);
     }
 };
 
@@ -91,22 +100,41 @@ inline void ParallelFor(ParallelExecutor &executor, std::size_t count, Function 
     executor.for_each(count, std::forward<Function>(function), grainSize);
 }
 
+namespace detail {
+// Preserve the existing grain convention (default in blocks, explicit in
+// points). One SIMD call handles the entire claimed range, including any tail.
+template <std::size_t Width, class Function>
+void simd_ranges(ParallelExecutor &executor, std::size_t count, std::size_t grain,
+                 Function &&function) {
+    if (!count)
+        return;
+    // On the default pool, a few tens of thousands of packed points can
+    // finish within one worker wakeup. Keep explicit grain requests intact.
+    if (!grain && count <= 32768) {
+        function(0, count);
+        return;
+    }
+    const auto blocks = count / Width + (count % Width != 0);
+    const auto blockGrain = grain == 0 ? 0 : std::max<std::size_t>(1, grain / Width);
+    executor.for_each_range(
+        blocks,
+        [&](std::size_t first, std::size_t last) {
+            const auto begin = first * Width;
+            const auto end = last == blocks ? count : last * Width;
+            function(begin, end - begin);
+        },
+        blockGrain);
+}
+} // namespace detail
+
 inline void ParallelTransformPoints(ParallelExecutor &executor, const Mat4 &matrix,
                                     ConstArrayView<Vec3> input, ArrayView<Vec3> output,
                                     std::size_t grainSize = 0) {
     if (input.size() != output.size())
         return;
-    const std::size_t blockCount = input.size() / 4 + (input.size() % 4 != 0 ? 1 : 0);
-    const std::size_t blockGrain = grainSize == 0 ? 0 : std::max<std::size_t>(1, grainSize / 4);
-    executor.for_each(
-        blockCount,
-        [&](std::size_t block) {
-            const std::size_t begin = block * 4;
-            const std::size_t count = std::min<std::size_t>(4, input.size() - begin);
-            TransformPointsSimd(matrix, {input.data() + begin, count},
-                                {output.data() + begin, count});
-        },
-        blockGrain);
+    detail::simd_ranges<4>(executor, input.size(), grainSize, [&](auto begin, auto count) {
+        TransformPointsSimd(matrix, {input.data() + begin, count}, {output.data() + begin, count});
+    });
 }
 
 inline void ParallelTransformPointsScalar(ParallelExecutor &executor, const Mat4 &matrix,
@@ -125,17 +153,9 @@ inline void ParallelTransformVectors(ParallelExecutor &executor, const Mat4 &mat
                                      std::size_t grainSize = 0) {
     if (input.size() != output.size())
         return;
-    const std::size_t blockCount = input.size() / 4 + (input.size() % 4 != 0 ? 1 : 0);
-    const std::size_t blockGrain = grainSize == 0 ? 0 : std::max<std::size_t>(1, grainSize / 4);
-    executor.for_each(
-        blockCount,
-        [&](std::size_t block) {
-            const std::size_t begin = block * 4;
-            const std::size_t count = std::min<std::size_t>(4, input.size() - begin);
-            TransformVectorsSimd(matrix, {input.data() + begin, count},
-                                 {output.data() + begin, count});
-        },
-        blockGrain);
+    detail::simd_ranges<4>(executor, input.size(), grainSize, [&](auto begin, auto count) {
+        TransformVectorsSimd(matrix, {input.data() + begin, count}, {output.data() + begin, count});
+    });
 }
 
 inline void ParallelTransformPointsSoa(ParallelExecutor &executor, const Mat4 &matrix,
@@ -143,18 +163,10 @@ inline void ParallelTransformPointsSoa(ParallelExecutor &executor, const Mat4 &m
                                        std::size_t grainSize = 0) {
     if (!input.valid() || !output.valid() || input.count != output.count)
         return;
-    const std::size_t blockCount = input.count / 8 + (input.count % 8 != 0 ? 1 : 0);
-    const std::size_t blockGrain = grainSize == 0 ? 0 : std::max<std::size_t>(1, grainSize / 8);
-    executor.for_each(
-        blockCount,
-        [&](std::size_t block) {
-            const std::size_t begin = block * 8;
-            const std::size_t count = std::min<std::size_t>(8, input.count - begin);
-            TransformPointsSoaSimd(matrix,
-                                   {input.x + begin, input.y + begin, input.z + begin, count},
-                                   {output.x + begin, output.y + begin, output.z + begin, count});
-        },
-        blockGrain);
+    detail::simd_ranges<8>(executor, input.count, grainSize, [&](auto begin, auto count) {
+        TransformPointsSoaSimd(matrix, {input.x + begin, input.y + begin, input.z + begin, count},
+                               {output.x + begin, output.y + begin, output.z + begin, count});
+    });
 }
 
 inline void ParallelLerp(ParallelExecutor &executor, ConstArrayView<Vec3> a, ConstArrayView<Vec3> b,
@@ -171,17 +183,10 @@ inline void ParallelLerpSimd(ParallelExecutor &executor, ConstArrayView<Vec3> a,
                              std::size_t grainSize = 0) {
     if (a.size() != b.size() || a.size() != output.size())
         return;
-    const std::size_t blockCount = a.size() / 4 + (a.size() % 4 != 0 ? 1 : 0);
-    const std::size_t blockGrain = grainSize == 0 ? 0 : std::max<std::size_t>(1, grainSize / 4);
-    executor.for_each(
-        blockCount,
-        [&](std::size_t block) {
-            const std::size_t begin = block * 4;
-            const std::size_t count = std::min<std::size_t>(4, a.size() - begin);
-            LerpSimd({a.data() + begin, count}, {b.data() + begin, count},
-                     {output.data() + begin, count}, weight);
-        },
-        blockGrain);
+    detail::simd_ranges<4>(executor, a.size(), grainSize, [&](auto begin, auto count) {
+        LerpSimd({a.data() + begin, count}, {b.data() + begin, count},
+                 {output.data() + begin, count}, weight);
+    });
 }
 
 inline void ParallelLerpSoa(ParallelExecutor &executor, Vec3SoaConstView a, Vec3SoaConstView b,
@@ -189,18 +194,11 @@ inline void ParallelLerpSoa(ParallelExecutor &executor, Vec3SoaConstView a, Vec3
     if (!a.valid() || !b.valid() || !output.valid() || a.count != b.count ||
         a.count != output.count)
         return;
-    const std::size_t blockCount = a.count / 8 + (a.count % 8 != 0 ? 1 : 0);
-    const std::size_t blockGrain = grainSize == 0 ? 0 : std::max<std::size_t>(1, grainSize / 8);
-    executor.for_each(
-        blockCount,
-        [&](std::size_t block) {
-            const std::size_t begin = block * 8;
-            const std::size_t count = std::min<std::size_t>(8, a.count - begin);
-            LerpSoaSimd({a.x + begin, a.y + begin, a.z + begin, count},
-                        {b.x + begin, b.y + begin, b.z + begin, count},
-                        {output.x + begin, output.y + begin, output.z + begin, count}, weight);
-        },
-        blockGrain);
+    detail::simd_ranges<8>(executor, a.count, grainSize, [&](auto begin, auto count) {
+        LerpSoaSimd({a.x + begin, a.y + begin, a.z + begin, count},
+                    {b.x + begin, b.y + begin, b.z + begin, count},
+                    {output.x + begin, output.y + begin, output.z + begin, count}, weight);
+    });
 }
 
 } // namespace shinkou::math

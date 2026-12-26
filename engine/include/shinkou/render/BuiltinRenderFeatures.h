@@ -8,6 +8,20 @@
 
 namespace shinkou::render {
 
+struct FilmSettings {
+    float focusDistance{8}, focusHalfRange{.5f}, maxBlurPixels{}, aperture{1};
+    unsigned samples{12};
+    float vignette{}, chromaticAberrationPixels{};
+    ResourceHandle gradingLut{};
+    float gradingStrength{}, lutDomain{1};
+    // Use a separate near/far gather before applying the camera response.
+    bool layeredDof{};
+    bool enabled() const noexcept {
+        return maxBlurPixels!=0 || vignette!=0 || chromaticAberrationPixels!=0 || gradingStrength!=0;
+    }
+    bool valid() const noexcept;
+};
+
 // Renderer-owned native programs for the standard image-processing stages.
 // Scene geometry and clustered culling retain their explicit stage executors.
 class BuiltinRenderFeatures {
@@ -25,8 +39,17 @@ class BuiltinRenderFeatures {
     };
     std::shared_ptr<const ProgramLayouts> layouts_;
     ResourceHandle sampler_{}, black_{}, white_{}, motionPack_{};
-    PipelineDesc motionPackDesc_{}, rayCompositeDesc_{};
-    ResourceHandle rayComposite_{}, fogIntegral_{}, fogResolve_{};
+    PipelineDesc motionPackDesc_{};
+    std::array<PipelineDesc, 2> rayCompositeDesc_{};
+    std::array<ResourceHandle, 2> rayComposite_{};
+    ResourceHandle fogIntegral_{}, fogResolve_{};
+    ResourceHandle copy_{}, resolveOit_{}, film_{};
+    struct ScreenPrograms {
+        ResourceHandle reduce{}, trace{}, velocity{}, neighbor{}, blur{}, split{}, gather{}, merge{};
+    } screen_;
+    bool install_layered_dof(Renderer &, RenderFeatureGraphDesc &, const FilmSettings &);
+    bool image_program(Renderer &, ResourceHandle &, const char *, const char *format = "rgba16f",
+                       bool dual = false);
     SamplerDesc samplerDescription_{};
     TextureDesc blackDescription_{}, whiteDescription_{};
     AntiAliasingSettings aa_{};
@@ -39,6 +62,11 @@ class BuiltinRenderFeatures {
                     AntiAliasingSettings aa = {});
     void release(Renderer &renderer);
     bool install(RenderFeatureGraphDesc &description) const;
+    bool install_screen(Renderer &, RenderFeatureGraphDesc &, bool tileMotion);
+    bool install_film(Renderer &, RenderFeatureGraphDesc &, const FilmSettings &);
+    bool prepare_transparency(Renderer &, bool oit);
+    void composite(Renderer &, RenderGraph &, ResourceHandle source, ResourceHandle target,
+                   ResourceHandle accumulated = {}, bool clear = false) const;
     bool install_fog(Renderer &, RenderFeatureGraphDesc &, const ForwardRenderer &,
                      std::size_t lightCount, bool halfResolution = true);
     bool install_ray_lighting(Renderer &, RenderFeatureGraphDesc &, TextureDesc lighting,

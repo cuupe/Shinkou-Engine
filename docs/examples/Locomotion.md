@@ -68,11 +68,16 @@ ctest --test-dir $build -R '^shinkou_locomotion_tests$' --output-on-failure
 # 隐藏窗口，固定动作与镜头输入，适合比较不同版本
 & "$build/shinkou_locomotion.exe" --probe out/locomotion-bench --benchmark | Out-String
 
+# 高刷新率下使用相同时间线，记录 12 秒模拟时间
+& "$build/shinkou_locomotion.exe" --probe out/locomotion-144 --benchmark-hz 144 | Out-String
+
 # 前台实玩，按 Esc 正常退出后写出最近 16384 帧
 & "$build/shinkou_locomotion.exe" --trace out/locomotion-live | Out-String
 ```
 
-离屏基准预热 90 帧，随后记录 720 帧。固定模拟步长为 1/60 秒，渲染分辨率为 1280 × 720，关闭垂直同步，保留正常画质、物理和阴影。测试包括连续跑动、折返、松键收步、闪避与连击。没有逐帧回读或写盘。比较版本时应在相同供电和后台负载下分多轮运行，比较中位数、P95、P99 和超出目标帧预算的次数。
+离屏基准默认预热 90 帧，随后记录 720 帧。固定模拟步长为 1/60 秒，渲染分辨率为 1280 × 720，关闭垂直同步，保留正常画质、物理和阴影。测试包括连续跑动、折返、松键收步、闪避与连击。没有逐帧回读或写盘。比较版本时应在相同供电和后台负载下分多轮运行，比较中位数、P95、P99 和超出目标帧预算的次数。
+
+`--benchmark-hz` 接受 60 到 1000 的整数，自动启用隐藏基准，仍需指定 `--probe`。输入按同一条 60 Hz 时间线推进，相机角速度保持不变。144 Hz 测试预热 216 帧，采样 1,728 帧。按 `total_ms > 1000 / Hz` 统计超预算帧，并按 `steps` 区分执行物理步与未执行物理步的帧。该参数只设置模拟时间增量，程序不主动限速。
 
 | 列 | 读法 |
 | --- | --- |
@@ -81,8 +86,9 @@ ctest --test-dir $build -R '^shinkou_locomotion_tests$' --output-on-failure
 | `total_ms` | 本帧从输入更新到提交完成的 CPU 墙钟耗时，含呈现，不含启动、事件轮询及最后等待 GPU 空闲 |
 | `animation_ms` | 镜头、输入、动作状态和动画采样。前台模式还可能包含调整窗口尺寸的开销 |
 | `physics_ms`、`steps` | 角色刚体模拟开销及本帧的 60 Hz 物理步数 |
-| `skin_ms`、`mesh_ms` | 除物理外的姿态计算和蒙皮，以及镜头跟随、网格处理与上传 |
+| `skin_ms` | 除物理外的姿态更新、生成蒙皮矩阵、顶点形变、裙摆修正和等待并行任务收尾的合计时间 |
+| `mesh_ms` | 镜头跟随、网格处理及上传 |
 | `build_ms`、`submit_ms` | 构造渲染图及执行提交，提交列已扣除呈现 |
-| `present_ms` | DirectX 11 的 Present 调用时间，可能包括同步等待 |
+| `present_ms` | DirectX 11 的 Present 调用时间，可能包括垂直同步等待。CPU 提前完成工作时，这一列可能增加，与任务池等待分开看 |
 
 这些时间反映 CPU 侧耗时。前台模式保留垂直同步，离屏数字无法直接换算为屏幕显示帧率。

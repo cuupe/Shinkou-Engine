@@ -256,6 +256,18 @@ float InputSystem::action_value(std::string_view name) const {
     const auto it = actionValues_.find(std::string(name));
     return it == actionValues_.end() ? 0.0f : it->second;
 }
+bool InputSystem::read_action(const std::string &key, float &value, ActionState &state) const noexcept {
+    const auto v = actionValues_.find(key);
+    const auto s = actionStates_.find(key);
+    if (!initialized_ || v == actionValues_.end() || s == actionStates_.end()) {
+        value = 0;
+        state = ActionState::Up;
+        return false;
+    }
+    value = v->second;
+    state = s->second;
+    return true;
+}
 bool InputSystem::is_down(std::string_view name) const {
     const auto state = action(name);
     return state == ActionState::Pressed || state == ActionState::Held;

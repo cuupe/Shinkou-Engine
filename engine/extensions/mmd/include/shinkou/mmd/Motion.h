@@ -23,6 +23,21 @@ struct MotionPhysicsStats {
     std::size_t clothVertices{}, clothEdges{}, clothContacts{}, clothInsideBefore{}, clothInsideAfter{};
     float penetrationBefore{}, penetrationAfter{};
     double clothMilliseconds{};
+    std::size_t clothSelfCandidates{}, clothSelfContacts{};
+    float clothSelfDepth{}; // deepest corrected vertex/triangle overlap, in model units
+    std::size_t clothSelfEdgeCandidates{}, clothSelfEdgeContacts{};
+    float clothSelfEdgeDepth{};
+    struct ContinuousContacts {
+        std::size_t candidates{}, capsuleContacts{}, faceContacts{}, edgeContacts{};
+        float firstTime{1}; // normalized time within the last sample interval
+    } clothCcd;
+    struct LayerResiduals {
+        bool measured{}, stalled{};
+        unsigned passes{};
+        std::size_t capsulePairs{}, facePairs{}, edgePairs{}, sweepPairs{};
+        float initialDepth{}, depth{}, tolerance{};
+        bool converged() const noexcept { return measured && depth <= tolerance; }
+    } clothLayers;
 };
 
 // One player per instance. The PMX model is borrowed, immutable and must
@@ -61,6 +76,15 @@ class MotionPlayer {
     bool set_physics_enabled(bool enabled);
     // Adds surface constraints after skinning. Requires physics to be enabled.
     void set_cloth_enabled(bool enabled) noexcept;
+    // Optional vertex/triangle contacts within this player's cloth surface.
+    // Off by default. Changing the setting resets cloth inertia on the next sample.
+    // Include edge interiors for long or narrow triangles at additional cost.
+    void set_cloth_self_collision_enabled(bool enabled, bool includeEdges = false) noexcept;
+    // Sweep moving body capsules and any enabled self contacts between poses.
+    void set_cloth_continuous_collision_enabled(bool enabled) noexcept;
+    // Extra contact iterations for compressed layers. Zero passes measures only.
+    void set_cloth_contact_refinement_enabled(bool enabled, unsigned maxPasses = 24,
+                                              float relativeTolerance = 1.e-4f) noexcept;
     MotionPhysicsStats physics_stats() const noexcept;
     // Absolute time in seconds, clamped to the motion. Output is in PMX model space.
     void sample(float seconds, std::vector<render::PbrMeshVertex> &output);

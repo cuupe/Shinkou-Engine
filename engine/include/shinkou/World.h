@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace shinkou {
@@ -83,6 +84,7 @@ class World {
         std::string name;
         std::function<std::unique_ptr<Component>()> create;
         std::function<Component *(GameObject &)> createInObject;
+        bool allowMultiple{};
     };
 
     struct Statistics {
@@ -105,6 +107,7 @@ class World {
     // index.  One array read, no hash, no per-frame map.
     std::vector<GameObject *> entityObjects_;
     std::unordered_map<ComponentId, Component *> componentLookup_;
+    std::unordered_map<std::type_index, std::vector<Component *>> componentsByType_;
     std::unordered_map<std::string, ComponentTypeDescriptor> componentTypes_;
     std::vector<std::unique_ptr<SceneObject>> legacyObjects_;
     jobs::JobSystem *jobSystem_{nullptr};
@@ -121,6 +124,8 @@ class World {
     // phase costs nothing until something is edited or animated.
     std::vector<ObjectId> pendingTransformUpdates_;
     std::vector<std::vector<GameObject *>> dirtyTransformLevels_;
+    ecs::Archetype *transformArchetype_{nullptr};
+    std::uint64_t localTransformVersion_{0};
     ObjectId nextObjectId_{1};
     ComponentId nextComponentId_{1};
     std::size_t ecsObjectCount_{0};
@@ -148,6 +153,8 @@ class World {
     void bind_entity_object(Entity entity, GameObject *object) noexcept;
     void unbind_entity_object(Entity entity) noexcept;
     void update_transform_pipeline() noexcept;
+    bool import_local_transforms() noexcept;
+    void flush_transform_edits() noexcept;
     void update_level_transforms() noexcept;
     void queue_transform_update(GameObject &object) noexcept;
     void mark_transform_subtree(GameObject &object) noexcept;
@@ -196,6 +203,25 @@ class World {
     Component *find_component(ComponentId id) noexcept;
     const Component *find_component(ComponentId id) const noexcept;
     std::vector<std::string> component_types() const;
+    bool allows_multiple(std::string_view registeredName) const;
+
+    // Exact type, including disabled components. Swap removal can change order.
+    // Do not attach/remove components or destroy objects during traversal.
+    // Chunk-only structural edits do not invalidate this index.
+    template <class T, class Fn> void each_component(Fn &&fn) {
+        static_assert(std::is_base_of_v<Component, T>);
+        const auto it = componentsByType_.find(typeid(T));
+        if (it != componentsByType_.end())
+            for (auto *component : it->second)
+                fn(*static_cast<T *>(component));
+    }
+    template <class T, class Fn> void each_component(Fn &&fn) const {
+        static_assert(std::is_base_of_v<Component, T>);
+        const auto it = componentsByType_.find(typeid(T));
+        if (it != componentsByType_.end())
+            for (const auto *component : it->second)
+                fn(*static_cast<const T *>(component));
+    }
 
     template <class T> bool register_component_type(std::string name) {
         if (name.empty() || componentTypes_.find(name) != componentTypes_.end())
@@ -206,7 +232,7 @@ class World {
             ComponentTypeDescriptor{key, [] { return std::make_unique<T>(); },
                                     [key](GameObject &object) {
                                         return object.template add_registered_component<T>(key);
-                                    }});
+                                    }, T::allowMultiple});
         ++componentTypesRevision_;
         return true;
     }
@@ -305,16 +331,19 @@ template <class T, class... Args>
 T *GameObject::add_component_internal(std::string_view registeredTypeName, Args &&...args) {
     static_assert(std::is_base_of_v<Component, T>, "T must derive from shinkou::Component");
     const auto key = std::type_index(typeid(T));
-    if (componentLookup_.find(key) != componentLookup_.end())
+    if (destroyRequested_ || (!T::allowMultiple && componentLookup_.find(key) != componentLookup_.end()))
         return nullptr;
 
     auto component = std::make_unique<T>(std::forward<Args>(args)...);
     T *result = component.get();
     components_.push_back(std::move(component));
-    componentLookup_.emplace(key, result);
-    attach_component(*result,
-                     registeredTypeName.empty() ? result->type_name() : registeredTypeName);
-    return result;
+    auto &group = componentLookup_[key];
+    if (group.last)
+        group.last->nextOfType_ = result;
+    else
+        group.first = result;
+    group.last = result;
+    return attach_component(*result, registeredTypeName) ? result : nullptr;
 }
 
 template <class T> T *GameObject::add_registered_component(std::string_view registeredTypeName) {
@@ -325,18 +354,19 @@ template <class T, class... Args> T *GameObject::add_component(Args &&...args) {
     return add_component_internal<T>({}, std::forward<Args>(args)...);
 }
 
-template <class T, class... Args> T &GameObject::add_ecs_component(Args &&...args) {
+template <class T, class... Args>
+ecs::ComponentAccess<T> &GameObject::add_ecs_component(Args &&...args) {
     static_assert(
         !std::is_base_of_v<Component, T>,
-        "authoring Components are owned by GameObject::components_; chunk memory is POD-only");
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "chunk components are memcpy-migrated; they must be trivially copyable");
+        "authoring Components are owned by GameObject::components_");
+    static_assert(std::is_copy_constructible_v<T> || std::is_nothrow_move_constructible_v<T>,
+                  "chunk components must support migration");
     if (!ecsEntity_)
         enable_ecs();
     return world_->ecs().template emplace_or_replace<T>(ecsEntity_, std::forward<Args>(args)...);
 }
 
-template <class T> T *GameObject::get_ecs_component() noexcept {
+template <class T> ecs::ComponentAccess<T> *GameObject::get_ecs_component() noexcept {
     if constexpr (std::is_base_of_v<Component, T>) {
         return get_component<T>();
     } else {
@@ -348,7 +378,7 @@ template <class T> const T *GameObject::get_ecs_component() const noexcept {
     if constexpr (std::is_base_of_v<Component, T>) {
         return get_component<T>();
     } else {
-        return ecsEntity_ ? world_->ecs().template try_get<T>(ecsEntity_) : nullptr;
+        return ecsEntity_ ? std::as_const(*world_).ecs().template try_get<T>(ecsEntity_) : nullptr;
     }
 }
 

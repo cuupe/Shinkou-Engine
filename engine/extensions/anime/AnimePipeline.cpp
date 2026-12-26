@@ -12,6 +12,12 @@ constexpr std::uint32_t fragmentWords[] =
 constexpr std::uint32_t coverageWords[] =
 #include "AnimeCoverage.inc"
 ;
+constexpr std::uint32_t linearWords[] =
+#include "AnimeLinearFragment.inc"
+;
+constexpr std::uint32_t linearCoverageWords[] =
+#include "AnimeLinearCoverage.inc"
+;
 } // namespace
 #endif
 
@@ -24,21 +30,32 @@ struct alignas(16) MaterialUniform {
 };
 static_assert(sizeof(MaterialUniform) == sizeof(ForwardMaterialParameters) + 3 * 16);
 
-ShaderDesc fragment(BackendApi api, bool coverage) {
+template<bool linear> ShaderDesc fragment(BackendApi api, bool coverage) {
     ShaderDesc shader;
     shader.name = coverage ? "anime_coverage" : "anime_fragment";
+    if (linear) shader.name += "_linear";
     shader.stage = ShaderStage::Fragment;
     shader.profile = "ps_5_0";
     if (api == BackendApi::Vulkan) {
         shader.sourceKind = ShaderSourceKind::SpirV;
 #ifdef SHINKOU_ANIME_SPIRV
-        shader.bytecode.resize(coverage ? sizeof(coverageWords) : sizeof(fragmentWords));
-        std::memcpy(shader.bytecode.data(), coverage ? coverageWords : fragmentWords,
-                    shader.bytecode.size());
+        const auto copy = [&](const auto &words) {
+            shader.bytecode.resize(sizeof(words));
+            std::memcpy(shader.bytecode.data(), words, sizeof(words));
+        };
+        if constexpr (linear) {
+            if (coverage) copy(linearCoverageWords);
+            else copy(linearWords);
+        } else {
+            if (coverage) copy(coverageWords);
+            else copy(fragmentWords);
+        }
 #endif
     } else {
         if (coverage)
             shader.source = "#define SHINKOU_PBR_COVERAGE 1\n";
+        if (linear)
+            shader.source += "#define SHINKOU_ANIME_LINEAR 1\n";
         shader.source += pbr_shader_library();
         shader.source += animeSource;
     }
@@ -46,12 +63,14 @@ ShaderDesc fragment(BackendApi api, bool coverage) {
 }
 } // namespace
 
-ForwardMaterialProgram forward_program(SurfaceShading mode) {
-    return {fragment, {{static_cast<float>(mode), 0, 0, 0}, {}, {}}};
+ForwardMaterialProgram forward_program(SurfaceShading mode, LightSelection selection) {
+    const bool linear = selection == LightSelection::Linear;
+    return {linear ? fragment<true> : fragment<false>,
+            {{static_cast<float>(mode), 0, 0, 0}, {}, {}}, true, !linear};
 }
 
 ResourceHandle create_material(Renderer &renderer, StandardRenderPipeline &pipeline,
-                               PbrMaterialDesc surface, SurfaceShading mode) {
+                               PbrMaterialDesc surface, SurfaceShading mode, LightSelection selection) {
     if (mode == SurfaceShading::Ink) {
         surface.castsShadow = false;
         surface.visibleInRays = false;
@@ -59,7 +78,7 @@ ResourceHandle create_material(Renderer &renderer, StandardRenderPipeline &pipel
         surface.indirectDiffuseScale *= .48f;
     else if (mode == SurfaceShading::Feature)
         surface.indirectDiffuseScale *= .18f;
-    return pipeline.create_material(renderer, surface, forward_program(mode));
+    return pipeline.create_material(renderer, surface, forward_program(mode, selection));
 }
 
 bool AnimeFaceBinding::bind(const Renderer &renderer, ResourceHandle material) {
@@ -74,7 +93,8 @@ bool AnimeFaceBinding::bind(const Renderer &renderer, ResourceHandle material) {
         return false;
     const auto *resource = renderer.resource_description({program->fragmentShader, ResourceKind::Shader});
     const auto *shader = resource ? std::get_if<ShaderDesc>(resource) : nullptr;
-    if (!shader || (shader->name != "anime_fragment" && shader->name != "anime_coverage"))
+    if (!shader || (shader->name != "anime_fragment" && shader->name != "anime_coverage" &&
+                    shader->name != "anime_fragment_linear" && shader->name != "anime_coverage_linear"))
         return false;
     for (const auto &slot : surface->bindings) {
         if (slot.name != "MaterialParameters")

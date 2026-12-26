@@ -13,6 +13,9 @@
 #include <new>
 
 namespace shinkou::ngx {
+#ifdef SHINKOU_NGX_ADVANCED
+void destroy_advanced(void *state);
+#endif
 namespace {
 constexpr auto engine = NVSDK_NGX_ENGINE_TYPE_CUSTOM;
 constexpr auto version = "1.0";
@@ -54,6 +57,9 @@ int extensions(void *instance, void *gpu, const char **names, unsigned capacity)
 struct Context {
     Api api;
     void *device;
+#ifdef SHINKOU_NGX_ADVANCED
+    void *advanced{};
+#endif
     NVSDK_NGX_Parameter *params{};
     NVSDK_NGX_Handle *feature{};
     unsigned width{}, height{}, quality{};
@@ -74,6 +80,10 @@ struct Context {
 
 void destroy(void *context) {
     auto *c = static_cast<Context *>(context);
+    if (!c) return;
+#ifdef SHINKOU_NGX_ADVANCED
+    destroy_advanced(c->advanced);
+#endif
     c->release();
 #ifdef _WIN32
     if (c->api == Api::D3D11) {
@@ -239,6 +249,16 @@ bool evaluate(void *context, const Frame *frame) {
     return ok(NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, c.feature, c.params, &p), "Vulkan evaluate");
 }
 } // namespace
+
+#ifdef SHINKOU_NGX_ADVANCED
+void **advanced_slot(void *context, ID3D12Device **device) {
+    auto *c = static_cast<Context *>(context);
+    if (!c || c->api != Api::D3D12 || !c->device || !c->params)
+        return nullptr;
+    *device = static_cast<ID3D12Device *>(c->device);
+    return &c->advanced;
+}
+#endif
 
 extern "C" EXPORT const Interface *shinkou_dlss_v1() {
     static const Interface api{extensions, create, destroy, resolution, evaluate};

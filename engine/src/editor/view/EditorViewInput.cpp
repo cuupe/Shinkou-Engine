@@ -409,6 +409,13 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
     }
     const auto *item = hit();
     const auto id = item ? item->id : std::string{};
+    if (gameUiVisible && pressed.empty() && !showCommands && choiceField.empty()) {
+        if (gameUi.captures_pointer() || id == "game.surface") {
+            if (gameUi.process_input(world, event, scale))
+                return;
+        } else if (event.type == Type::MouseMove)
+            gameUi.cancel_input();
+    }
     if (event.type == Type::MouseButtonDown) {
         bindingCapture.clear();
         bindingError.clear();
@@ -563,7 +570,18 @@ void EditorView::pointer(const input::InputEvent &event, World &world) {
             axis.reset();
         } else if (splitter)
             splitter.reset();
-        else if (dragged && !dragAsset.empty() && scene.contains({mouse.x, mouse.y}))
+        else if (dragged && !dragAsset.empty() && id.rfind("field:", 0) == 0 &&
+                 inspected == e.layout_.selectedObject) {
+            const auto *file = e.assetIndex_ ? e.assetIndex_->find(dragAsset) : nullptr;
+            const auto fieldId = id.substr(6);
+            const auto &fields = e.uiModel_.inspector_fields();
+            if (file && !file->descriptor.directory &&
+                std::any_of(fields.begin(), fields.end(), [&](const auto &field) {
+                    return field.id == fieldId && field.editable &&
+                           field.type == PropertyType::AssetRef;
+                }))
+                e.edit_inspector_value(fieldId, AssetRef{dragAsset});
+        } else if (dragged && !dragAsset.empty() && scene.contains({mouse.x, mouse.y}))
             e.drop_asset_to_viewport(dragAsset, {mouse.x, mouse.y});
         else if (dragged && pressed.rfind("tab:", 0) == 0 && id.rfind("tab:", 0) == 0 &&
                  id != pressed && e.layout_.allowDocking)
@@ -595,6 +613,7 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
         nextScale = std::max(
             .25f, std::min({nextScale, toolWindow.width / 856.f, toolWindow.height / 602.f}));
     if (lastDpi && lastDpi != nextScale) {
+        gameUi.cancel_input();
         // A gesture started in the old coordinate system. Never commit the
         // monitor transition as a property edit or splitter movement.
         if (activeScrub || axis || activeRange)
@@ -648,6 +667,7 @@ void EditorView::process_input(const input::InputSystem &input, World &world) {
             break;
         }
         case Type::FocusLost:
+            gameUi.cancel_input();
             if (activeRange) {
                 activeRange.reset();
                 e.finish_inspector_edit(true);

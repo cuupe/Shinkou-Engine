@@ -88,6 +88,7 @@ enum class EditorCommand : std::uint8_t {
     CopyObject,
     PasteObject,
     CreateCamera,
+    RemoveComponent,
 };
 
 struct EditorMenuItemModel {
@@ -128,6 +129,12 @@ struct EditorInspectorChoice {
     std::uint64_t assetId{0};
 };
 
+struct EditorAudioTransport {
+    std::string state{"Unavailable"};
+    double cursor{}, duration{};
+    bool cursorSupported{}, durationKnown{};
+};
+
 struct EditorInspectorField {
     std::string id;
     std::string label;
@@ -143,6 +150,7 @@ struct EditorInspectorField {
     ComponentId componentId{0};
     std::string componentName{};
     double minimum{0}, maximum{0}, step{0};
+    std::size_t instanceNumber{};
 };
 
 struct EditorBuildToolModel {
@@ -320,14 +328,11 @@ class EditorUiModel {
     std::vector<EditorInspectorField> inspectorFields_;
     std::vector<std::string> componentTypes_;
     std::string inspectorSignature_;
+    std::shared_ptr<const std::vector<EditorInspectorChoice>> objectChoices_{};
     std::shared_ptr<const std::vector<EditorInspectorChoice>> audioAssetChoices_{};
     std::string audioAssetStatus_{"Audio manifest unavailable"};
     ComponentId audioTransportComponent_{0};
-    std::string audioTransportState_{"Unavailable"};
-    double audioTransportCursor_{0.0};
-    bool audioTransportCursorSupported_{false};
-    double audioTransportDuration_{0.0};
-    bool audioTransportDurationKnown_{false};
+    EditorAudioTransport primaryTransport_;
     std::shared_ptr<const EditorAudioPreviewSnapshot> audioTransportPreview_{};
     EditorBuildUiState buildState_{};
     EditorFileRecoveryUiState fileRecoveryState_{};
@@ -342,7 +347,8 @@ class EditorUiModel {
   public:
     EditorUiModel();
 
-    void sync(World &world);
+    void sync(World &world,
+              const std::unordered_map<ComponentId, EditorAudioTransport> &extraTransports = {});
     void invalidate() noexcept {
         treeDirty_ = true;
     }
@@ -422,16 +428,16 @@ class EditorUiModel {
         return mediaState_;
     }
     double audio_transport_cursor() const noexcept {
-        return audioTransportCursor_;
+        return primaryTransport_.cursor;
     }
     double audio_transport_duration() const noexcept {
-        return audioTransportDuration_;
+        return primaryTransport_.duration;
     }
     bool audio_transport_cursor_supported() const noexcept {
-        return audioTransportCursorSupported_;
+        return primaryTransport_.cursorSupported;
     }
     bool audio_transport_duration_known() const noexcept {
-        return audioTransportDurationKnown_;
+        return primaryTransport_.durationKnown;
     }
     const std::shared_ptr<const EditorAudioPreviewSnapshot> &
     audio_transport_preview() const noexcept {

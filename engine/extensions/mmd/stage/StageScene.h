@@ -289,7 +289,7 @@ struct Scene {
         config.taa = config.motionVectors = config.temporalJitter = temporal;
         config.dlss = s.dlss;
         config.ssr = config.exposure = config.ssao = false;
-        config.depthPrepass = false;
+        config.depthPrepass = !temporal && s.msaa > 1;
         config.halfResolutionFog = !s.fullFog;
         config.antiAliasing.mode =
             temporal     ? (s.dlss == DlssMode::DLAA ? AntiAliasing::DLAA : AntiAliasing::DLSS)
@@ -404,19 +404,48 @@ struct Scene {
         };
         if (samplePose && cast.size() == 1) {
             cast.front().sample(t, &jobs);
-        } else if (samplePose) {
-            // parallel_for measures one chunk before handing work to helpers.
-            // Here each chunk is a whole character with its own physics world.
-            jobs::Counter done;
-            std::array<jobs::JobSystem::Function, 3> tasks;
+            totals.animation += split();
+        } else if (samplePose && !cast.empty()) {
+            // Each performer owns its physics world, upload storage and retained
+            // vertices. Snapshot the latter before dispatching any worker.
+            std::array<const BufferDesc *, 3> current{};
+            std::array<MmdMesh::PoseUpdate, 3> updates{};
+            std::array<jobs::Counter, 3> done;
+            if (cast.size() > done.size())
+                throw std::runtime_error("MMD stage supports at most three performers");
             for (std::size_t i = 0; i < cast.size(); ++i)
-                tasks[i] = [this, t, i] { cast[i].sample(t); };
-            jobs.submit_batch(tasks.data(), cast.size(), &done);
-            jobs.wait(done);
-            if (auto error = jobs.take_exception())
-                std::rethrow_exception(error);
+                current[i] = cast[i].mesh.current_pose(renderer);
+            const auto prepare = [&](std::size_t i) {
+                auto &person = cast[i];
+                person.sample(t, &jobs);
+                updates[i] = person.mesh.prepare_update(current[i], person.vertices);
+            };
+            try {
+                // Leave the first performer on this thread. Its upload can
+                // start while the other two are still animating their hulls.
+                for (std::size_t i = cast.size() - 1; i > 0; --i)
+                    jobs.submit([&prepare, i] { prepare(i); }, &done[i]);
+                prepare(0);
+                for (std::size_t i = 0; i < cast.size(); ++i) {
+                    if (i) {
+                        jobs.wait(done[i]);
+                        if (auto error = jobs.take_exception())
+                            std::rethrow_exception(error);
+                    }
+                    totals.animation += split();
+                    auto &person = cast[i];
+                    if (!person.mesh.submit_update(renderer, person.face, updates[i]))
+                        throw std::runtime_error("Vertex update: " + renderer.last_error());
+                    totals.upload += split();
+                }
+            } catch (...) {
+                // Never let a worker outlive the local snapshots or counters.
+                for (auto &counter : done)
+                    jobs.wait(counter);
+                jobs.take_exception();
+                throw;
+            }
         }
-        totals.animation += split();
         std::size_t moving = 0;
         for (const auto &person : cast) {
             const auto stats = person.motion.physics_stats();
@@ -438,10 +467,9 @@ struct Scene {
         pipeline.set_bloom_intensity(fx.bloom);
         if (dxr)
             pipeline.set_ray_intensities(fx.reflections, fx.specular, fx.indirectLight);
-        if (samplePose)
-            for (auto &person : cast)
-                if (!person.mesh.update(renderer, person.vertices, person.face))
-                    throw std::runtime_error("Vertex update: " + renderer.last_error());
+        if (samplePose && cast.size() == 1 &&
+            !cast.front().mesh.update(renderer, cast.front().vertices, cast.front().face))
+            throw std::runtime_error("Vertex update: " + renderer.last_error());
         totals.upload += split();
         if (!pipeline.build_world(renderer, world, target, dt, &view))
             throw std::runtime_error("Build: " + pipeline.last_error() + renderer.last_error());
@@ -452,7 +480,7 @@ struct Scene {
         renderer.begin_graph();
         record(t, dt, view, snapshot ? checkTarget : ResourceHandle{}, fx);
         const auto start = Clock::now();
-        renderer.submit();
+        renderer.submit(&jobs);
         totals.submit += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         pipeline.complete_frame(renderer.last_error().empty());
         if (!renderer.last_error().empty())

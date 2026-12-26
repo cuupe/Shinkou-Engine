@@ -1,7 +1,12 @@
 #include "shinkou/render/MotionVectorRenderer.h"
 #include "BuiltinShaderSources.h"
+#include "ObjectUniformPage.h"
 #include "shinkou/render/PbrRenderPipeline.h"
 #include "shinkou/render/Renderer.h"
+#include "InstanceStream.h"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <unordered_set>
@@ -53,7 +58,7 @@ template <class T> ResourceHandle uniform(RenderGraph &graph, const T &value) {
     desc.uniformBuffer = true;
     desc.initialData.resize(sizeof(value));
     std::memcpy(desc.initialData.data(), &value, sizeof(value));
-    return graph.create_buffer(desc);
+    return graph.create_buffer(std::move(desc));
 }
 } // namespace
 bool MotionVectorRenderer::initialize(Renderer &renderer) {
@@ -104,6 +109,27 @@ bool MotionVectorRenderer::initialize(Renderer &renderer) {
     }
     return true;
 }
+bool MotionVectorRenderer::ensure_instanced_pipeline(Renderer &renderer, bool translation) {
+    auto &pipeline = translation ? translationPipeline_ : instancedPipeline_;
+    if (pipeline)
+        return true;
+    const auto vertex = renderer.acquire_shader(
+        shader(renderer.capabilities().api, ShaderStage::Vertex,
+               translation ? "MOTION_TRANSLATION_VERTEX" : "MOTION_INSTANCED_VERTEX"));
+    if (vertex) {
+        auto desc = motion_pipeline(vertex, fragment_, false);
+        desc.name = translation ? "translation_motion_vectors" : "instanced_motion_vectors";
+        pipeline = renderer.acquire_pipeline(std::move(desc));
+    }
+    if (!pipeline) {
+        error_ = "instanced motion pipeline creation failed: " + renderer.last_error();
+        if (vertex)
+            renderer.release_resource(vertex);
+        return false;
+    }
+    (translation ? translationVertex_ : instancedVertex_) = vertex;
+    return true;
+}
 bool MotionVectorRenderer::ensure_skinned_pipeline(Renderer &renderer) {
     if (skinnedPipeline_)
         return true;
@@ -125,7 +151,8 @@ bool MotionVectorRenderer::record(Renderer &renderer, RenderGraph &graph, const 
                                   const math::Mat4 &previousViewProjection,
                                   const PreviousObjectTransforms &previousObjects,
                                   bool historyValid, ResourceHandle target, ResourceHandle depth) {
-    const auto lookup = [&](const MeshRenderItem &mesh) {
+    const auto lookup = [&](const MeshRenderItem &mesh) -> const math::Mat4 * {
+        if (!historyValid) return nullptr;
         const auto found = previousObjects.find(mesh.entity);
         return found == previousObjects.end() ? nullptr : &found->second;
     };
@@ -191,19 +218,27 @@ bool MotionVectorRenderer::record_with_lookup(
     });
     struct Draw {
         MeshDraw mesh;
-        ResourceHandle material;
+        ResourceHandle pipeline, material{}, page{};
+        std::uint32_t offset{};
     };
     std::vector<Draw> draws;
-    draws.reserve(scene.meshes().size());
+    // A million rigid instances can collapse to just 16 draws. Let actual
+    // draw and stream counts drive growth beyond a small initial allocation.
+    const auto reserve = std::min<std::size_t>(scene.meshes().size(), 512);
+    draws.reserve(reserve);
     std::vector<ResourceAccess> accesses{{target, ResourceUsage::ColorAttachment},
                                          {depth, ResourceUsage::DepthStencil},
                                          {frame, ResourceUsage::UniformBuffer},
                                          {pipeline_, ResourceUsage::ShaderRead}};
-    accesses.reserve(accesses.size() + 4 * scene.meshes().size());
+    accesses.reserve(accesses.size() + 4 * reserve);
     std::unordered_set<std::uint32_t> geometry;
-    geometry.reserve(scene.meshes().size());
-    const auto appendGeometry = [&](ResourceHandle handle, const ResourceDesc &layout,
+    geometry.reserve(reserve);
+    ResourceHandle lastVertex{}, lastIndex{};
+    const auto appendGeometry = [&](ResourceHandle handle, const BufferDesc &layout,
                                     ResourceUsage usage) {
+        auto &last = usage == ResourceUsage::VertexBuffer ? lastVertex : lastIndex;
+        if (last && last.id == handle.id) return;
+        last = handle;
         if (geometry.insert(handle.id).second) {
             if (!graph.contains_resource(handle))
                 graph.import_resource(handle, layout);
@@ -211,16 +246,155 @@ bool MotionVectorRenderer::record_with_lookup(
         }
     };
     bool skinnedImported = false;
-    for (const auto &mesh : scene.meshes()) {
-        appendGeometry(mesh.vertexBuffer, mesh.vertexDescription, ResourceUsage::VertexBuffer);
-        appendGeometry(mesh.indexBuffer, mesh.indexDescription, ResourceUsage::IndexBuffer);
-        const auto *previousTransform = historyValid ? lookup(mesh) : nullptr;
+    const bool packed = scene.meshes().size() >= detail::ObjectUniformPage::minObjects &&
+                        renderer.capabilities().supportsUniformBufferRanges;
+    detail::ObjectUniformPage page;
+    std::size_t first = 0;
+    const auto finishPage = [&](ResourceHandle object) {
+        accesses.push_back({object, ResourceUsage::UniformBuffer});
+        ResourceHandle rigid{}, skinned{};
+        for (; first < draws.size(); ++first) {
+            auto &draw = draws[first];
+            auto &material = draw.pipeline.id == pipeline_.id ? rigid : skinned;
+            if (!material) {
+                material = graph.create_material({"motion_object", draw.pipeline,
+                    {{"MotionCamera", frame, DescriptorType::UniformBuffer, 2},
+                     {"MotionObject", object, DescriptorType::UniformBuffer, 3}}, false});
+                accesses.push_back({material, ResourceUsage::ShaderRead});
+            }
+            draw.material = material;
+            if (packed)
+                draw.page = object;
+        }
+    };
+    struct Object {
+        math::Mat4 current, previous;
+        math::Vec4 flags;
+    };
+    static_assert(sizeof(Object) == 144, "motion instance shader layout");
+    const auto &meshes = scene.meshes();
+    const auto rigidInstance = [](const MeshRenderItem &item) {
+        return item.instanced && !item.skinned && !item.previousVertexBuffer &&
+               !item.gpuDriven;
+    };
+    const auto identity = math::Mat4::Identity();
+    const auto translation = [&](const math::Mat4 &m) noexcept {
+        // Never approximate scale, rotation, shear or projective transforms.
+        return m.m[15] == 1.f && !std::memcmp(m.m, identity.m, 12 * sizeof(float)) &&
+               std::isfinite(m.m[12]) && std::isfinite(m.m[13]) && std::isfinite(m.m[14]);
+    };
+    struct TranslationPair {
+        math::Vec4 current, previous;
+    };
+    static_assert(sizeof(TranslationPair) == 32, "motion translation shader layout");
+    std::vector<const math::Mat4 *> history;
+    bool instancesImported = false, translationsImported = false;
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        const auto &mesh = meshes[i];
+        if (mesh.transparent()) continue;
+        appendGeometry(mesh.vertexBuffer, *mesh.vertexDescription, ResourceUsage::VertexBuffer);
+        appendGeometry(mesh.indexBuffer, *mesh.indexDescription, ResourceUsage::IndexBuffer);
+        // Motion only reads the resolved depth, geometry and pose history.
+        // Keep equal-depth draw order even across changes of color material.
+        std::size_t end = i + 1;
+        if (rigidInstance(mesh)) {
+            while (end < meshes.size() && end - i < 65536) {
+                const auto &next = meshes[end];
+                if (!rigidInstance(next) || next.transparent() ||
+                    next.vertexBuffer.id != mesh.vertexBuffer.id ||
+                    next.indexBuffer.id != mesh.indexBuffer.id ||
+                    next.indexCount != mesh.indexCount || next.firstIndex != mesh.firstIndex ||
+                    next.vertexOffset != mesh.vertexOffset)
+                    break;
+                ++end;
+            }
+        }
+        if (end - i > 1) {
+            if (first < draws.size())
+                finishPage(page.commit(graph));
+            const auto count = end - i;
+            bool compact = count >= 1024 && translation(mesh.transform);
+            history.clear();
+            BufferDesc data;
+            if (compact) {
+                // Keep the already visited history pointers until this batch
+                // is complete. Lookup also stages current poses and must never
+                // run twice when a late rotation forces a matrix fallback.
+                history.reserve(count);
+                render_detail::instance_uploads().prepare(data.initialData, renderer.capabilities().api,
+                                                          count * sizeof(TranslationPair));
+                for (std::size_t k = 0; k < count; ++k) {
+                    const auto &item = meshes[i + k];
+                    const auto *previous = lookup(item);
+                    history.push_back(previous);
+                    if (!translation(item.transform) || (previous && !translation(*previous))) {
+                        compact = false;
+                        break;
+                    }
+                    const auto *a = item.transform.m + 12;
+                    const auto *b = previous ? previous->m + 12 : a;
+                    const TranslationPair pair{{a[0], a[1], a[2], previous ? 1.f : 0.f},
+                                               {b[0], b[1], b[2], 0.f}};
+                    std::memcpy(data.initialData.data() + k * sizeof(pair), &pair, sizeof(pair));
+                }
+            }
+            auto &imported = compact ? translationsImported : instancesImported;
+            const auto &batchPipeline = compact ? translationPipeline_ : instancedPipeline_;
+            if (!imported) {
+                if (!ensure_instanced_pipeline(renderer, compact))
+                    return false;
+                const auto *desc = renderer.resource_description(batchPipeline);
+                if (!desc) {
+                    error_ = "instanced motion pipeline was released";
+                    return false;
+                }
+                graph.import_resource(batchPipeline, *desc);
+                accesses.push_back({batchPipeline, ResourceUsage::ShaderRead});
+                imported = true;
+            }
+            data.stride = compact ? sizeof(TranslationPair) : sizeof(Object);
+            data.size = compact ? data.initialData.size() : count * data.stride;
+            data.structuredBuffer = true;
+            data.retainCpuCopy = false;
+            if (!compact) {
+                // Also clear all validity flags from an abandoned compact prefix.
+                data.initialData.clear();
+                data.initialData.resize(data.size);
+                auto *dst = data.initialData.data();
+                for (std::size_t k = 0; k < count; ++k) {
+                    const auto &item = meshes[i + k];
+                    const auto *previous = k < history.size() ? history[k] : lookup(item);
+                    std::memcpy(dst + offsetof(Object, current), &item.transform, sizeof(math::Mat4));
+                    std::memcpy(dst + offsetof(Object, previous), previous ? previous : &item.transform,
+                                sizeof(math::Mat4));
+                    if (previous) {
+                        constexpr float valid = 1.0f;
+                        std::memcpy(dst + offsetof(Object, flags), &valid, sizeof(valid));
+                    }
+                    dst += sizeof(Object);
+                }
+            }
+            const auto objects = graph.create_buffer(std::move(data));
+            const auto material = graph.create_material({"motion_instances", batchPipeline,
+                {{"MotionCamera", frame, DescriptorType::UniformBuffer, 2},
+                 {"motionInstances", objects, DescriptorType::StructuredBuffer, 15}}, false});
+            accesses.push_back({objects, ResourceUsage::ShaderRead});
+            accesses.push_back({material, ResourceUsage::ShaderRead});
+            MeshDraw batch{mesh.vertexBuffer, mesh.indexBuffer, mesh.indexCount, mesh.transform,
+                           mesh.firstIndex, mesh.vertexOffset};
+            batch.instanceCount = static_cast<std::uint32_t>(end - i);
+            draws.push_back({std::move(batch), batchPipeline, material});
+            first = draws.size();
+            i = end - 1;
+            continue;
+        }
+        const auto *previousTransform = lookup(mesh);
         bool valid = previousTransform != nullptr;
         MeshDraw draw{mesh.vertexBuffer, mesh.indexBuffer, mesh.indexCount, mesh.transform,
                       mesh.firstIndex, mesh.vertexOffset};
         auto drawPipeline = pipeline_;
         if ((mesh.skinned || mesh.previousVertexBuffer) && valid) {
-            const auto *current = std::get_if<BufferDesc>(&mesh.vertexDescription);
+            const auto *current = mesh.vertexDescription.get();
             const auto *layout = renderer.resource_description(mesh.previousVertexBuffer);
             const auto *previous = layout ? std::get_if<BufferDesc>(layout) : nullptr;
             // A missing, stale or undersized stream invalidates reprojection.
@@ -231,7 +405,7 @@ bool MotionVectorRenderer::record_with_lookup(
             if (valid) {
                 // Import before lazy creation can relocate renderer resource descriptions.
                 // Two streams may reference a single unchanged pose. Declare it only once.
-                appendGeometry(mesh.previousVertexBuffer, *layout, ResourceUsage::VertexBuffer);
+                appendGeometry(mesh.previousVertexBuffer, *previous, ResourceUsage::VertexBuffer);
                 if (!skinnedImported) {
                     if (!ensure_skinned_pipeline(renderer))
                         return false;
@@ -249,40 +423,47 @@ bool MotionVectorRenderer::record_with_lookup(
                                        {mesh.previousVertexBuffer, 1, 0}};
             }
         }
-        struct Object {
-            math::Mat4 current, previous;
-            math::Vec4 flags;
-        };
-        const auto object = uniform(graph, Object{mesh.transform,
-                                                  valid ? *previousTransform : mesh.transform,
-                                                  {valid ? 1.0f : 0.0f, 0, 0, 0}});
-        const auto material =
-            graph.create_material({"motion_object",
-                                   drawPipeline,
-                                   {{"MotionCamera", frame, DescriptorType::UniformBuffer, 2},
-                                    {"MotionObject", object, DescriptorType::UniformBuffer, 3}},
-                                   false});
-        accesses.push_back({object, ResourceUsage::UniformBuffer});
-        accesses.push_back({material, ResourceUsage::ShaderRead});
-        draws.push_back({std::move(draw), material});
+
+        const Object data{mesh.transform, valid ? *previousTransform : mesh.transform,
+                          {valid ? 1.0f : 0.0f, 0, 0, 0}};
+        draws.push_back({std::move(draw), drawPipeline});
+        if (packed) {
+            draws.back().offset = page.append(data, scene.meshes().size() - draws.size() + 1);
+            if (page.full() || draws.size() == scene.meshes().size())
+                finishPage(page.commit(graph));
+        } else {
+            finishPage(uniform(graph, data));
+        }
     }
+    if (packed && first<draws.size()) finishPage(page.commit(graph));
     const auto pass = graph.add_pass("motion_vectors_draw", std::move(accesses), {},
                                      RenderQueue::Graphics, true, false);
     graph.set_depth_clear(pass, false);
     graph.set_command_recorder(pass, [draws = std::move(draws)](auto &commands, const auto &) {
+        commands.reserve(draws.size() * 2 + 1);
+        ResourceHandle bound;
         for (const auto &draw : draws) {
-            commands.bind_material(draw.material);
+            if (bound.id != draw.material.id) {
+                commands.bind_material(draw.material);
+                bound = draw.material;
+            }
+            if (draw.page)
+                commands.bind_uniform_range(draw.page, 3, 0, draw.offset, detail::ObjectUniformPage::stride);
             commands.draw_mesh(draw.mesh);
         }
     });
     return true;
 }
 void MotionVectorRenderer::release(Renderer &renderer) {
-    for (const auto handle : {skinnedPipeline_, skinnedVertex_, pipeline_, fragment_, vertex_,
+    for (const auto handle : {translationPipeline_, translationVertex_, instancedPipeline_,
+                              instancedVertex_, skinnedPipeline_, skinnedVertex_,
+                              pipeline_, fragment_, vertex_,
                               backgroundPipeline_, backgroundFragment_, backgroundVertex_, sampler_})
         if (handle)
             renderer.release_resource(handle);
     pipeline_ = fragment_ = vertex_ = {};
+    instancedPipeline_ = instancedVertex_ = {};
+    translationPipeline_ = translationVertex_ = {};
     skinnedPipeline_ = skinnedVertex_ = {};
     backgroundPipeline_ = backgroundFragment_ = backgroundVertex_ = sampler_ = {};
 }

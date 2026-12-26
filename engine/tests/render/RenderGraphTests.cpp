@@ -1,4 +1,5 @@
 #include "shinkou/render/RenderGraph.h"
+#include "shinkou/platform/Window.h"
 #include "shinkou/render/RenderGraphScheduler.h"
 #include "shinkou/render/PostProcess.h"
 #include "shinkou/render/Renderer.h"
@@ -6,15 +7,291 @@
 #include "shinkou/render/ShaderCompiler.h"
 #include "shinkou/ecs/Registry.h"
 #include "shinkou/ecs/Transform.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
+bool check_graph_recording(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    BufferDesc source{64, 16, true, false, std::vector<std::uint8_t>(64, 7)};
+    const auto *bytes = source.initialData.data();
+    const auto buffer = graph.create_buffer(std::move(source));
+    if (!buffer || std::get<BufferDesc>(graph.find_resource(buffer)->description)
+                           .initialData.data() != bytes)
+        return false;
+    MaterialDesc material{"transient", {}, {DescriptorBinding{"input"}}};
+    const auto *bindings = material.bindings.data();
+    const auto handle = graph.create_material(std::move(material));
+    if (!handle || std::get<MaterialDesc>(graph.find_resource(handle)->description)
+                           .bindings.data() != bindings)
+        return false;
+
+    unsigned callbacks = 0;
+    const auto callback = [&](auto &, const auto &) { ++callbacks; };
+    graph.add_pass("callback", std::vector<ResourceAccess>{}, callback);
+    const auto index = graph.add_pass("record", {{buffer, ResourceUsage::VertexBuffer}}, callback);
+    const auto unused = graph.add_pass("culled", std::vector<ResourceAccess>{}, {},
+                                       RenderQueue::Graphics, false);
+    graph.set_command_recorder(unused, [](auto &, const auto &) {
+        throw std::runtime_error("culled pass was recorded");
+    });
+    const auto submissionThread = std::this_thread::get_id();
+    graph.set_command_recorder(index, [&](auto &commands, const auto &context) {
+        if (std::this_thread::get_id() != submissionThread ||
+            &context.accesses != &graph.passes()[index].accesses)
+            throw std::runtime_error("single recorder spawned a worker or copied pass metadata");
+        commands.set_viewport(0, 0, 16, 16);
+    });
+    if (!renderer.execute_graph(graph) || callbacks != 1 ||
+        graph.diagnostics().recordedPassCount != 1 || graph.diagnostics().recordedCommandCount != 1)
+        return false;
+    // Public scheduling still owns full snapshots, including callback-only passes.
+    const auto plan = RenderGraphScheduler{}.build(graph);
+    const auto *task = plan.task_for_pass(index);
+    if (!plan.valid || plan.tasks.size() != 2 || !task || task->accesses.size() != 1 ||
+        task->accesses.data() == graph.passes()[index].accesses.data())
+        return false;
+    graph.set_command_recorder(index, {});
+    return renderer.execute_graph(graph) && callbacks == 3 &&
+           graph.diagnostics().recordedPassCount == 0;
+}
+
+bool check_recording_failure(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    // Submission order is A, B, C. A and C record first, then B depends on A.
+    const auto a = graph.add_pass("A", std::vector<ResourceAccess>{}, {});
+    const auto b = graph.add_pass("B", std::vector<ResourceAccess>{}, {});
+    const auto c = graph.add_pass("C", std::vector<ResourceAccess>{}, {});
+    if (!graph.add_dependency(a, b))
+        return false;
+    const auto record = [](auto &commands, const auto &) { commands.set_viewport(0, 0, 16, 16); };
+    graph.set_command_recorder(a, record);
+    graph.set_command_recorder(b, record);
+    graph.set_command_recorder(c, [](auto &commands, const auto &) {
+        commands.set_viewport(0, 0, 32, 32);
+        throw std::runtime_error("independent recorder failed");
+    });
+    std::string error;
+    const auto &diagnostics = graph.diagnostics();
+    if (renderer.execute_graph(graph, &error) || !diagnostics.executionFailed ||
+        diagnostics.failedPassIndex != c ||
+        error.find("independent recorder failed") == std::string::npos ||
+        diagnostics.executedPassCount != 0 || diagnostics.recordedPassCount != 1 ||
+        diagnostics.recordedCommandCount != 1)
+        return false;
+
+    // A retry must not inherit the cancelled task or C's partial command list.
+    graph.set_command_recorder(c, record);
+    return renderer.execute_graph(graph, &error) && error.empty() && !diagnostics.executionFailed &&
+           diagnostics.executedPassCount == 3 && diagnostics.recordedPassCount == 3 &&
+           diagnostics.recordedCommandCount == 3;
+}
+
+bool check_compact_recording(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    std::atomic<unsigned> ready{0};
+    unsigned callbacks = 0;
+    auto base = renderer.stats().spriteCalls;
+    const auto dependent = graph.add_pass("dependent", std::vector<ResourceAccess>{},
+                                           [&](auto &,const auto &) { ++callbacks; });
+    const auto producer = graph.add_pass("producer", std::vector<ResourceAccess>{}, {});
+    const auto bridge = graph.add_pass("callback", std::vector<ResourceAccess>{},
+        [&](auto &backend,const auto &) {
+            if (backend.stats().spriteCalls != base + 1)
+                throw std::runtime_error("recorded commands replayed out of order");
+            // Recording for this execution is already complete. Change the
+            // next execution without losing the current frame's replay slot.
+            graph.set_command_recorder(dependent, {});
+        });
+    const auto peer = graph.add_pass("peer", std::vector<ResourceAccess>{}, {});
+    if (!graph.add_dependency(producer,bridge) || !graph.add_dependency(bridge,dependent))
+        return false;
+    graph.set_command_recorder(producer, [&](auto &list, const auto &) {
+        list.draw_sprite({});
+        ++ready;
+    });
+    graph.set_command_recorder(peer, [&](auto &list, const auto &) {
+        list.draw_sprite({});
+        list.draw_sprite({});
+        ++ready;
+    });
+    graph.set_command_recorder(dependent, [&](auto &list, const auto &) {
+        if (ready.load() != 2)
+            throw std::runtime_error("callback-only edge lost during recording");
+        for (int i = 0; i < 3; ++i) list.draw_sprite({});
+    });
+    if (!renderer.execute_graph(graph) || callbacks || renderer.stats().spriteCalls != base + 6 ||
+        graph.execution_order() != std::vector<std::size_t>{producer,bridge,dependent,peer} ||
+        graph.diagnostics().recordedPassCount != 3 || graph.diagnostics().recordedCommandCount != 6)
+        return false;
+    base = renderer.stats().spriteCalls;
+    ready = 0;
+    return renderer.execute_graph(graph) && callbacks == 1 &&
+           renderer.stats().spriteCalls == base + 3 && graph.diagnostics().recordedPassCount == 2;
+}
+
+bool check_large_pass(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    BufferDesc page{256,16};
+    page.uniformBuffer = true;
+    BufferDesc storage{256,16};
+    storage.storageBuffer = true;
+    const auto dst = renderer.create_buffer(storage);
+    const auto untouched = renderer.create_buffer(page);
+    const TextureDesc image{16,16,1,1,"rgba8",true};
+    const auto target = renderer.create_texture(image);
+    graph.import_texture(target,image);
+    graph.import_resource(untouched,page);
+    graph.import_resource(dst,storage);
+    const auto colorVersion = renderer.retained_data_revision(target);
+    const auto dataVersion = renderer.retained_data_revision(dst);
+    std::vector<ResourceAccess> accesses{{target,ResourceUsage::ColorAttachment}};
+    for (unsigned i = 0; i < 97; ++i) {
+        auto handle = i%2 ? graph.create_buffer(page) : renderer.create_buffer(page);
+        if (!(i%2)) graph.import_resource(handle,page);
+        accesses.push_back({handle,ResourceUsage::UniformBuffer});
+        if (i == 48) accesses.push_back({dst,ResourceUsage::StorageWrite});
+    }
+    const auto graphics = graph.add_pass("wide",accesses,{});
+    accesses.erase(accesses.begin());
+    graph.add_pass("compute",accesses,{},RenderQueue::Compute);
+    bool invalid = true;
+    graph.set_command_recorder(graphics, [&](auto &list, const auto &ctx) {
+        list.reserve(ctx.reads.size()+1);
+        for (auto it = ctx.reads.rbegin(); it != ctx.reads.rend(); ++it)
+            list.bind_uniform_buffer(*it,0);
+        if (invalid) list.bind_uniform_buffer(untouched,0);
+    });
+    std::string error;
+    if (renderer.execute_graph(graph,&error) || error.find("undeclared") == std::string::npos ||
+        graph.diagnostics().failedPassIndex != graphics || graph.diagnostics().executedPassCount)
+        return false;
+    invalid = false;
+    if (!renderer.execute_graph(graph,&error) || !error.empty() ||
+        graph.diagnostics().recordedCommandCount != 97 || graph.queue_dependencies().size() != 1 ||
+        graph.queue_dependencies().front().resource.id != dst.id ||
+        !renderer.last_gpu_write(target) || renderer.retained_data_revision(target) != colorVersion ||
+        renderer.retained_data_revision(dst) == dataVersion || renderer.last_gpu_write(untouched))
+        return false;
+    const auto last = renderer.last_gpu_write(dst);
+    const auto &transitions = graph.transitions();
+    return std::count_if(transitions.begin(),transitions.end(),[=](const auto &change) {
+        return change.resource.id == dst.id && change.after == ResourceUsage::StorageWrite;
+    }) == 2 && renderer.execute_graph(graph) && renderer.last_gpu_write(dst) != last;
+}
+
+bool check_object_page_bounds(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    BufferDesc page{512, 16, false, false, std::vector<std::uint8_t>(512)};
+    page.uniformBuffer = true;
+    const auto handle = graph.create_buffer(std::move(page));
+    const auto pass = graph.add_pass("object_page", {{handle, ResourceUsage::UniformBuffer}}, {});
+    const auto record = [&](unsigned slot, unsigned offset, unsigned size) {
+        graph.set_command_recorder(pass, [=](auto &commands, const auto &) {
+            commands.bind_uniform_range(handle, 3, 0, 0, 256);
+            commands.bind_uniform_range(handle, slot, 0, offset, size);
+        });
+        return renderer.execute_graph(graph);
+    };
+    const auto rejected = [&](unsigned slot, unsigned offset, unsigned size) {
+        return !record(slot, offset, size) && graph.diagnostics().failedPassIndex == pass &&
+               graph.diagnostics().recordedPassCount == 0 && graph.diagnostics().executedPassCount == 0;
+    };
+    return rejected(2, 0, 256) && rejected(3, 16, 256) && rejected(3, 512, 256) &&
+           rejected(3, 0, 512) && rejected(3, 0xffffff00u, 256) && record(3, 256, 256);
+}
+
+bool check_graph_hazards() {
+    using namespace shinkou::render;
+    RenderGraph graph;
+    const TextureDesc target{32, 32, 1, 1, "rgba8", true, false, {}};
+    const auto a = graph.create_texture(target);
+    const auto b = graph.create_texture(target);
+    const ResourceAccess readA{a, ResourceUsage::ShaderRead}, readB{b, ResourceUsage::ShaderRead};
+    const ResourceAccess writeA{a, ResourceUsage::ColorAttachment0};
+    const ResourceAccess writeB{b, ResourceUsage::ColorAttachment1};
+    graph.add_pass("initial", {writeA, writeB}, {});
+    graph.add_pass("read_both", {readA, readB}, {}, RenderQueue::Compute);
+    graph.add_pass("read_a", {readA}, {});
+    graph.add_pass("read_b", {readB}, {}, RenderQueue::Compute);
+    graph.add_pass("overwrite", {writeB, writeA}, {});
+    graph.add_pass("read_new", {readB, readA}, {});
+    graph.add_pass("overwrite_again", {writeA, writeB}, {});
+    // An explicit edge can duplicate an implicit edge other than the last one.
+    if (!graph.add_dependency(0, 1))
+        return false;
+    const std::vector<CommandRecordingDependency> expected{
+        {0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 5}, {4, 6}, {5, 6}};
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        if (!graph.compile())
+            return false;
+        const auto plan = RenderGraphScheduler{}.build(graph);
+        if (!plan.valid || plan.dependencies.size() != expected.size())
+            return false;
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            if (plan.dependencies[i].producerPass != expected[i].producerPass ||
+                plan.dependencies[i].consumerPass != expected[i].consumerPass)
+                return false;
+    }
+    graph.add_pass("gap", {writeB}, {});
+    std::string error;
+    if (graph.compile(&error) || error.find("sparse color attachment") == std::string::npos)
+        return false;
+
+    return true;
+}
+
+bool check_vertex_stream(shinkou::render::Renderer &renderer) {
+    using namespace shinkou::render;
+    BufferDesc desc{96, 16, true, false, std::vector<std::uint8_t>(96, 7)};
+    const auto handle = renderer.create_buffer(desc);
+    if (!handle || !renderer.initialize())
+        return false;
+    BufferUpdate data{handle, 0, desc.initialData};
+    for (unsigned i = 0; i < 6; ++i) {
+        if (i == 2 && !renderer.resize(160, 96))
+            return false;
+        if (i == 4 && !renderer.recover())
+            return false;
+        const auto *current = renderer.resource_description(handle);
+        if (!current ||
+            std::get<BufferDesc>(*current).initialData != desc.initialData ||
+            !renderer.update_buffer({handle, 1, {5}}))
+            return false;
+        desc.initialData[1] = 5;
+        data.data[0] = static_cast<std::uint8_t>(i);
+        data.data[1] = 7;
+        if (!renderer.update_buffer_and_swap(data) || data.data != desc.initialData)
+            return false;
+        desc.initialData[0] = static_cast<std::uint8_t>(i);
+        desc.initialData[1] = 7;
+        renderer.begin_graph();
+        renderer.graph().import_resource(handle, desc);
+        renderer.graph().add_pass("stream", {{handle, ResourceUsage::VertexBuffer}}, {});
+        renderer.submit();
+        if (!renderer.last_error().empty())
+            return false;
+    }
+    renderer.wait_idle();
+    return true;
+}
+
 bool check_buffer_exchange() {
     using namespace shinkou::render;
     using Bytes = std::vector<std::uint8_t>;
@@ -95,6 +372,69 @@ int benchmark_buffer_exchange() {
     return 0;
 }
 
+bool check_mesh_snapshots() {
+    using namespace shinkou::render;
+    Renderer renderer(BackendApi::Null);
+    if (!renderer.initialize())
+        return false;
+    const auto vertices = renderer.create_buffer({96, 32, true, false, std::vector<std::uint8_t>(96)});
+    const auto indices = renderer.create_buffer({6, 2, false, true, {0, 0, 1, 0, 2, 0}});
+    const auto pipeline = renderer.create_pipeline({"shared", 1, 2, 0, true, true, false, true});
+    const auto texture = renderer.create_texture({8, 8, 1, 1, "rgba8"});
+    const auto replacement = renderer.create_texture({4, 4, 1, 1, "rgba8"});
+    const auto a = renderer.create_material({"a", pipeline, {{"albedo", texture}}});
+    const auto b = renderer.create_material({"b", pipeline, {}});
+    if (!vertices || !indices || !a || !b || !replacement)
+        return false;
+    shinkou::World world;
+    for (auto surface : {a, b, a, a}) {
+        const auto entity = world.ecs().create();
+        world.ecs().emplace<TransformComponent>(entity, TransformComponent{});
+        world.ecs().emplace<MeshRendererComponent>(entity,
+            MeshRendererComponent{vertices, indices, surface, 3});
+    }
+    RenderScene scene;
+    scene.extract(world, renderer);
+    if (scene.meshes().size() != 4)
+        return false;
+    const auto &first = scene.meshes().front();
+    if (!first.vertexDescription || first.vertexDescription->size != 96 ||
+        !first.vertexDescription->initialData.empty() || !first.indexDescription ||
+        first.indexDescription->stride != 2 || !first.indexDescription->initialData.empty())
+        return false;
+    for (const auto &item : scene.meshes()) {
+        const bool sameMaterial = item.material.id == first.material.id;
+        if (item.vertexDescription != first.vertexDescription ||
+            item.indexDescription != first.indexDescription || !item.materialDescription ||
+            sameMaterial != (item.materialDescription == first.materialDescription))
+            return false;
+    }
+    const auto frozen = scene;
+    if (!renderer.update_material_binding(a, {"albedo", replacement}))
+        return false;
+    scene.extract(world, renderer);
+    if (scene.meshes().size() != frozen.meshes().size())
+        return false;
+    for (std::size_t i = 0; i < frozen.meshes().size(); ++i) {
+        const auto &old = frozen.meshes()[i];
+        const auto &updated = scene.meshes()[i];
+        if (old.material.id == a.id &&
+            (old.materialDescription->bindings.at(0).resource.id != texture.id ||
+             updated.materialDescription->bindings.at(0).resource.id != replacement.id))
+            return false;
+    }
+    // No external copy of the current metadata. Stable frames can reuse these
+    // allocations, and unloaded meshes must not stay in the pool forever.
+    std::weak_ptr<const MaterialDesc> cached = scene.meshes().front().materialDescription;
+    scene.extract(world, renderer);
+    if (scene.meshes().empty() || cached.lock() != scene.meshes().front().materialDescription)
+        return false;
+    shinkou::World empty;
+    scene.extract(empty, renderer);
+    scene.extract(empty, renderer);
+    return scene.meshes().empty() && cached.expired();
+}
+
 int benchmark_scene_extract() {
     using namespace shinkou::render;
     Renderer renderer(BackendApi::Null);
@@ -131,7 +471,7 @@ int benchmark_scene_extract() {
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
     std::cout << "RenderScene::extract " << count << " meshes x " << repeats << ", "
               << count * repeats / seconds.count() / 1e6 << " Mmeshes/s, visible checksum "
-              << visible << '\n';
+              << visible << ", " << sizeof(MeshRenderItem) << " bytes per mesh item\n";
     return visible == count * repeats / 2 ? 0 : 1;
 }
 
@@ -199,6 +539,49 @@ int main(int argc, char **argv) {
         return benchmark_buffer_exchange();
     if (argc == 2 && std::strcmp(argv[1], "--bench-scene-extract") == 0)
         return benchmark_scene_extract();
+    if (argc == 2 && std::strcmp(argv[1], "--dx11-stream") == 0) {
+        using namespace shinkou::render;
+        shinkou::platform::Window window;
+        if (!window.create({"DX11 vertex stream test", 128, 96, false, false, false}))
+            return 77;
+        Renderer native(BackendApi::DirectX11, {window.native_handle(), 128, 96, true});
+        if (!check_vertex_stream(native)) {
+            std::cerr << "DX11 stream or swapchain failure: " << native.last_error() << '\n';
+            return 134;
+        }
+        return 0;
+    }
+    shinkou::render::Renderer streamRenderer(shinkou::render::BackendApi::Null);
+    if (!check_mesh_snapshots()) {
+        std::cerr << "shared mesh metadata or snapshot lifetime failed\n";
+        return 143;
+    }
+    if (!check_vertex_stream(streamRenderer)) {
+        std::cerr << "vertex stream replacement or recovery failed\n";
+        return 134;
+    }
+    if (!check_graph_hazards()) {
+        std::cerr << "render graph access ordering failed\n";
+        return 133;
+    }
+    if (!check_graph_recording(streamRenderer)) {
+        std::cerr << "render graph descriptor transfer or mixed command recording failed\n";
+        return 135;
+    }
+    if (!check_recording_failure(streamRenderer)) {
+        std::cerr << "render graph recording failure attribution or retry failed\n";
+        return 136;
+    }
+    if (!check_compact_recording(streamRenderer) || !check_large_pass(streamRenderer)) {
+        std::cerr << "render graph replay order, wide access validation or write tracking failed\n";
+        return 144;
+    }
+    if (!check_object_page_bounds(streamRenderer)) {
+        std::cerr << "object page validation or retry failed\n";
+        return 137;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--cpu-replay") == 0)
+        return 0;
     if (!check_buffer_exchange()) {
         std::cerr << "streamed buffer exchange or CPU copy recovery failed\n";
         return 131;
@@ -479,6 +862,48 @@ int main(int argc, char **argv) {
             std::cerr << "failed alias creation did not roll back only the created prefix\n";
             return 119;
         }
+    }
+    {
+        using namespace shinkou::render;
+        auto backend = create_backend(BackendApi::Null);
+        if (!backend || !backend->initialize({})) return 138;
+        BufferDesc buffer;
+        buffer.size = 384;
+        buffer.stride = 8;
+        buffer.structuredBuffer = true;
+        unsigned calls = 0;
+        const auto create = [&](auto &device, ResourceHandle handle, const auto &desc) {
+            ++calls;
+            return device.create_resource(handle, desc);
+        };
+        RenderGraph views;
+        const auto dead = views.create_buffer_view(buffer, create);
+        const auto live = views.create_buffer_view(buffer, create);
+        const auto ordinary = views.create_buffer(buffer);
+        views.add_pass("unused", {{dead, ResourceUsage::ShaderRead}}, {}, RenderQueue::Graphics, false);
+        views.add_pass("view", {{live, ResourceUsage::ShaderRead}}, {});
+        views.add_pass("ordinary", {{ordinary, ResourceUsage::ShaderRead}}, {});
+        views.execute(*backend);
+        if (views.diagnostics().executionFailed || calls != 1 || views.alias_plan().aliasCount ||
+            backend->stats().resourceCreates != 2 || backend->stats().resourceDestroys != 2)
+            return 139;
+        for (bool compute : {true, false}) {
+            RenderGraph invalid;
+            const auto view = invalid.create_buffer_view(buffer, create);
+            invalid.add_pass("wrong_access",
+                             {{view, compute ? ResourceUsage::ShaderRead : ResourceUsage::CopyDestination}},
+                             {}, compute ? RenderQueue::Compute : RenderQueue::Graphics);
+            if (invalid.compile()) return 140;
+        }
+        const auto broken = views.create_buffer_view(buffer, [](auto &, auto, const auto &) -> bool {
+            throw std::runtime_error("missing producer");
+        });
+        views.add_pass("failed_view", {{broken, ResourceUsage::ShaderRead}}, {});
+        views.execute(*backend);
+        if (!views.diagnostics().executionFailed || calls != 2 ||
+            views.diagnostics().lastError.find("missing producer") == std::string::npos ||
+            backend->stats().resourceDestroys != 4)
+            return 141;
     }
     shinkou::render::RenderGraph dependencyCullGraph;
     const auto dependencyIntermediate = dependencyCullGraph.create_texture({32, 32, 1, 1, "rgba8", true, false, {}});
@@ -1293,6 +1718,16 @@ int main(int argc, char **argv) {
         return shinkou::render::ResourceHandle{};
     };
     const auto originalArguments = argumentBuffer();
+    {
+        const auto *desc = sceneRenderer.resource_description(originalArguments);
+        const auto *args = desc ? std::get_if<shinkou::render::BufferDesc>(desc) : nullptr;
+        const std::uint32_t expected[] = {3, 1, 0, 0, 0, 3, 1, 3, 1, 1};
+        if (!args || args->initialData.size() != sizeof(expected) ||
+            std::memcmp(args->initialData.data(), expected, sizeof(expected))) {
+            std::cerr << "GPU batch merged distinct indexed submesh ranges\n";
+            return 142;
+        }
+    }
     sceneRenderer.submit();
     if (sceneRenderer.stats().indirectDrawCalls != 1) {
         std::cerr << "GPU driven scene did not submit an indirect draw\n";
@@ -1524,6 +1959,23 @@ int main(int argc, char **argv) {
             transitive.physical_resource(third).id != first.id) {
             std::cerr << "transitive queue waits failed to permit a safe alias chain\n";
             return 121;
+        }
+    }
+    {
+        using namespace shinkou::render;
+        RenderGraph many;
+        std::vector<ResourceAccess> producer, consumer;
+        for (unsigned i = 0; i < 64; ++i) {
+            const auto shared = many.create_buffer({64, 16, false, false, {}, false, true, true});
+            producer.push_back({shared, i >= 62 ? ResourceUsage::StorageWrite : ResourceUsage::StorageRead});
+            consumer.insert(consumer.begin(), {shared, ResourceUsage::StorageRead});
+        }
+        many.add_pass("wide graphics", producer, {}, RenderQueue::Graphics);
+        many.add_pass("wide compute", consumer, {}, RenderQueue::Compute);
+        if (!many.compile(&error) || many.queue_dependencies().size() != 1 ||
+            many.queue_dependencies().front().resource.id != producer[62].resource.id) {
+            std::cerr << "wide cross-queue dependency lost its first producer write\n";
+            return 136;
         }
     }
     shinkou::render::RenderGraph crossQueueSyncGraph;

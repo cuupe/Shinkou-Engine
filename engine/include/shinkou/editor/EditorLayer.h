@@ -348,8 +348,11 @@ class EditorLayer {
     struct PropertyEdit {
         std::size_t objectIndex{};
         ObjectId object{};
+        ComponentId component{};
+        std::size_t componentOrdinal{};
         std::string componentType, property;
         PropertyValue before, after;
+        std::vector<std::size_t> referenceIndices;
     };
     std::vector<PropertyEdit> propertyUndo_, propertyRedo_;
     struct InspectorEdit {
@@ -478,6 +481,9 @@ class EditorLayer {
   public:
     bool begin_inspector_edit(std::string_view field);
     bool edit_inspector_value(std::string_view field, const PropertyValue &value);
+    // An index at the end appends. A missing value removes an existing item.
+    bool edit_inspector_list_item(std::string_view field, std::size_t index,
+                                  std::optional<PropertyElement> value);
     void finish_inspector_edit(bool cancel = false);
     EditorLayer();
     ~EditorLayer();

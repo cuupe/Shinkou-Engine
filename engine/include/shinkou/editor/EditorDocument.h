@@ -9,6 +9,9 @@ namespace shinkou::editor {
 // Scene JSON and the retained compatibility adapter use a text projection.
 // Native inspector edits use PropertyValue directly. Parsing must consume the
 // complete value and reject non-finite numbers before calling a setter.
+// Arrays use typed, quoted scalars, e.g. [object "2", string "a,b"].
+// ObjectRef text carries a runtime id in the inspector and a one-based object
+// index in a document. Both reserve 0 for an empty reference.
 std::string property_text(const PropertyValue &value);
 bool parse_property_text(PropertyType type, std::string_view text, PropertyValue &value);
 
@@ -28,6 +31,8 @@ struct DocumentObject {
     std::int32_t parent{-1};
     bool active{true};
     std::vector<DocumentComponent> components;
+    // Optional in version 1. Only the built-in LocalToWorld is reconstructed.
+    bool ecs{false};
 };
 struct EditorDocument {
     std::uint32_t version{1};

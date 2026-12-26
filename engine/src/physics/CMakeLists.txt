@@ -12,7 +12,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(SHINKOU_PHYSX_LIBRARY_DIR "" CACHE PATH "PhysX SDK library directory override")
     option(SHINKOU_BUILD_TESTS "Build standalone physics tests" ON)
     list(APPEND CMAKE_MODULE_PATH "${SHINKOU_ENGINE_ROOT}/../cmake")
-    include(ShinkouDependencies)
+    option(SHINKOU_BUILD_BENCHMARKS "Build physics microbenchmarks" OFF)
+    include(ShinkouPhysX)
     include(ShinkouPhysicsRuntime)
     if(SHINKOU_BUILD_TESTS)
         include(CTest)
@@ -29,19 +30,39 @@ if(NOT DEFINED SHINKOU_BUILD_PHYSICS_PERFORMANCE_TEST)
     option(SHINKOU_BUILD_PHYSICS_PERFORMANCE_TEST "Build the PhysX dense performance test" ON)
 endif()
 
-# This target intentionally depends only on the public math headers and the
-# optional PhysX SDK. The main engine links it as a normal library consumer.
+# Bundle the engine job runtime once, including in standalone physics archives.
+# shinkou_engine links this library publicly.
+find_package(Threads REQUIRED)
 set(SHINKOU_PHYSICS_SOURCES
+    "${SHINKOU_ENGINE_ROOT}/src/jobs/JobSystem.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSelfCollision.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/ClothContinuous.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSurface.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleContinuous.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleContacts.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleJoints.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleSpin.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleIslands.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/PhysicsWorld.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/SimplePhysicsWorld.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/SpringRig.cpp"
+    "${SHINKOU_ENGINE_ROOT}/src/physics/SpringProjection.cpp"
     "${SHINKOU_ENGINE_ROOT}/src/physics/PhysXPhysicsWorld.cpp")
 
 add_library(shinkou_physics STATIC ${SHINKOU_PHYSICS_SOURCES})
+target_link_libraries(shinkou_physics PUBLIC Threads::Threads)
 if(SHINKOU_PROFILE_REALTIME AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE "${SHINKOU_ENGINE_ROOT}/src/physics/SpringRig.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/jobs/JobSystem.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSelfCollision.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/ClothContinuous.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleContinuous.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleContacts.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleJoints.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleSpin.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SimpleIslands.cpp"
         "${SHINKOU_ENGINE_ROOT}/src/physics/ClothSurface.cpp"
+        "${SHINKOU_ENGINE_ROOT}/src/physics/SpringProjection.cpp"
         "${SHINKOU_ENGINE_ROOT}/src/physics/SimplePhysicsWorld.cpp"
         APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
@@ -51,6 +72,39 @@ if(SHINKOU_BUILD_TESTS)
     add_executable(shinkou_cloth_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/ClothSurfaceTests.cpp")
     target_link_libraries(shinkou_cloth_tests PRIVATE shinkou_physics)
     add_test(NAME shinkou_cloth_tests COMMAND shinkou_cloth_tests)
+    add_executable(shinkou_spring_rig_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/SpringRigTests.cpp")
+    target_link_libraries(shinkou_spring_rig_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_spring_rig_tests)
+    add_test(NAME shinkou_spring_rig_tests COMMAND shinkou_spring_rig_tests)
+    add_executable(shinkou_simple_physics_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/SimplePhysicsTests.cpp")
+    target_link_libraries(shinkou_simple_physics_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_simple_physics_tests)
+    add_test(NAME shinkou_simple_physics_tests COMMAND shinkou_simple_physics_tests)
+    add_executable(shinkou_simple_sweep_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/SimpleSweepTests.cpp")
+    target_link_libraries(shinkou_simple_sweep_tests PRIVATE shinkou_physics)
+    add_test(NAME shinkou_simple_sweep_tests COMMAND shinkou_simple_sweep_tests)
+    add_executable(shinkou_simple_angular_sweep_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/SimpleAngularSweepTests.cpp")
+    target_link_libraries(shinkou_simple_angular_sweep_tests PRIVATE shinkou_physics)
+    add_test(NAME shinkou_simple_angular_sweep_tests COMMAND shinkou_simple_angular_sweep_tests)
+    add_executable(shinkou_physics_rotation_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/RotatingBodyTests.cpp")
+    target_link_libraries(shinkou_physics_rotation_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_physics_rotation_tests)
+    add_test(NAME shinkou_physics_rotation_tests COMMAND shinkou_physics_rotation_tests)
+    add_executable(shinkou_simple_manifold_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/SimpleManifoldTests.cpp")
+    target_link_libraries(shinkou_simple_manifold_tests PRIVATE shinkou_physics)
+    add_test(NAME shinkou_simple_manifold_tests COMMAND shinkou_simple_manifold_tests)
+    add_executable(shinkou_physics_solver_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/PhysicsSolverTests.cpp")
+    target_link_libraries(shinkou_physics_solver_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_physics_solver_tests)
+    add_test(NAME shinkou_physics_solver_tests COMMAND shinkou_physics_solver_tests)
+    add_executable(shinkou_physics_constraint_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/PhysicsConstraintTests.cpp")
+    target_link_libraries(shinkou_physics_constraint_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_physics_constraint_tests)
+    add_test(NAME shinkou_physics_constraint_tests COMMAND shinkou_physics_constraint_tests)
+    add_executable(shinkou_physics_dynamics_tests "${SHINKOU_ENGINE_ROOT}/tests/physics/RigidDynamicsTests.cpp")
+    target_link_libraries(shinkou_physics_dynamics_tests PRIVATE shinkou_physics)
+    shinkou_copy_physx_runtime(shinkou_physics_dynamics_tests)
+    add_test(NAME shinkou_physics_dynamics_tests COMMAND shinkou_physics_dynamics_tests)
 endif()
 
 target_include_directories(shinkou_physics
@@ -114,6 +168,12 @@ if(SHINKOU_PHYSICS_STANDALONE_PROJECT AND BUILD_TESTING)
 endif()
 
 if(SHINKOU_PHYSICS_STANDALONE_PROJECT)
+    if(SHINKOU_BUILD_BENCHMARKS)
+        add_executable(shinkou_physics_benchmarks
+            "${SHINKOU_ENGINE_ROOT}/benchmarks/PhysicsBenchmarks.cpp")
+        target_link_libraries(shinkou_physics_benchmarks PRIVATE shinkou_physics)
+        shinkou_copy_physx_runtime(shinkou_physics_benchmarks)
+    endif()
     install(TARGETS shinkou_physics
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin)

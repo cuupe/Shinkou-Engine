@@ -56,7 +56,7 @@ class DxrCommands {
         if (!buffer || buffer->GetDesc().Width < size)
             buffer = allocate(size, heap, state);
     }
-    void build_into(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in,
+    bool build_into(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in,
                     Buffer &scratch, Buffer &out, bool refit = false) {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
         device->GetRaytracingAccelerationStructurePrebuildInfo(&in, &sizes);
@@ -84,6 +84,7 @@ class DxrCommands {
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barrier.UAV.pResource = out.Get();
         list->ResourceBarrier(1, &barrier);
+        return refit;
     }
     void create_pipeline(ID3D12Device *native, const D3D12_ROOT_PARAMETER *params, UINT count,
                          D3D12_SHADER_BYTECODE kernel) {

@@ -3,6 +3,7 @@
 #include "shinkou/editor/EditorPrimitiveMesh.h"
 #include "shinkou/audio/AudioSceneSystem.h"
 #include "shinkou/World.h"
+#include "shinkou/components/AnimationComponents.h"
 #include "shinkou/input/InputSystem.h"
 #include "shinkou/render/RenderScene.h"
 #include <algorithm>
@@ -295,6 +296,8 @@ int main() {
         World unloadedDocumentWorld;
         unloadedDocumentWorld.register_component_type<AssetReferenceComponent>("AssetReference");
         auto& unloadedRenameObject = unloadedDocumentWorld.create_object("Unloaded Rename Reference");
+        unloadedRenameObject.add_component<components::AnimatorComponent>()->asset =
+            "project://assets/Folder/Nested/needle.txt";
         require(unloadedRenameObject.add_component<AssetReferenceComponent>(
                     "assets/Folder/Nested/needle.txt", needleAssetId) != nullptr,
                 "could not create unloaded rename document fixture");
@@ -365,16 +368,33 @@ int main() {
         require(math::Length(world.find_object(selected)->get_component<components::TransformComponent>()->local.position-math::Vec3{4,5,6})<0.0001f,"typed vector redo failed");
 
         auto& live=world.create_object("Live file reference");const auto liveId=live.id();
+        auto &nested = live.create_child("Typed file references");
+        auto *animation = nested.add_component<components::AnimatorComponent>();
+        animation->asset = "assets/Folder/Nested/needle.txt";
+        auto *voice = nested.add_component<components::AudioSourceComponent>();
+        auto *effect = nested.add_component<components::AudioSourceComponent>();
+        voice->clipPath = "audio/unchanged.wav";
+        effect->clipPath = "assets/Folder/Nested/second.wav";
+        effect->set_enabled(false);
         live.add_component<AssetReferenceComponent>("assets/Folder/Nested/needle.txt",needleAssetId);
         editor.set_selected_asset("assets/Folder/Nested/needle.txt");
         editor.handle_asset_action(EditorAssetAction::Rename,"assets/Folder","Renamed");tick();
         require(std::filesystem::exists(project/"assets/Renamed/Nested/needle.txt"),"folder rename failed");
         require(editor.asset_browser().selection=="assets/Renamed/Nested/needle.txt","selected asset was not remapped by rename");
         require(world.find_object(liveId)->get_component<AssetReferenceComponent>()->path()=="assets/Renamed/Nested/needle.txt","live reference did not follow rename");
+        require(animation->asset == "assets/Renamed/Nested/needle.txt" &&
+                    voice->clipPath == "audio/unchanged.wav" &&
+                    effect->clipPath == "assets/Renamed/Nested/second.wav",
+                "component reference rename missed a child, disabled or repeated instance");
         std::string prefab,error2;
         require(editor.file_system().read_text("assets/Scenes/Unloaded.prefab",prefab,&error2) && prefab.find("assets/Renamed/Nested/needle.txt")!=std::string::npos,"unloaded prefab reference was not remapped");
+        require(prefab.find("project://assets/Renamed/Nested/needle.txt") != std::string::npos,
+                "typed prefab URI did not follow rename");
         editor.execute_command(EditorCommand::Undo,{},world);tick();
         require(std::filesystem::exists(project/"assets/Folder/Nested/needle.txt"),"file rename undo failed");
+        require(animation->asset == "assets/Folder/Nested/needle.txt" &&
+                    effect->clipPath == "assets/Folder/Nested/second.wav",
+                "undo failed to restore component asset references");
         std::filesystem::create_directory(project/"assets/Renamed");
         editor.execute_command(EditorCommand::Redo,{},world);
         require(std::filesystem::exists(project/"assets/Folder/Nested/needle.txt"),"failed redo changed its source");

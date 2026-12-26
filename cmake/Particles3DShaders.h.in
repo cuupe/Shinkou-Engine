@@ -1,0 +1,6 @@
+#pragma once
+namespace shinkou::render::detail {
+inline constexpr char particlesCompute[] = R"shinkou(@particle_Simulate@)shinkou";
+inline constexpr char particlesVertex[] = R"shinkou(@particle_Vertex@)shinkou";
+inline constexpr char particlesFragment[] = R"shinkou(@particle_Fragment@)shinkou";
+}

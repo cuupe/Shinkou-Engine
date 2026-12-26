@@ -35,10 +35,21 @@ struct ForwardMaterialProgram {
     using Factory = ShaderDesc (*)(BackendApi api, bool coverage);
     Factory fragment{};
     std::vector<math::Vec4> constants;
+    // Opt in only when unmasked fragments always preserve rasterized depth
+    // and coverage (no discard, sample mask or depth override).
+    bool opaqueDepthCompatible{false};
+    // Opt in to the private tile masks in ForwardCommon.hlsli. Other
+    // programs retain the original structured buffer with just lights.
+    bool tiledLights{false};
 };
 
 // The PBR model deliberately contains only shader-facing values and resource
 // handles. It does not depend on a backend material object or a game scene.
+struct BoxReflectionProbe {
+    math::Vec3 center{};
+    math::Vec3 halfSize{1,1,1};
+    float blendDistance{.5f};
+};
 struct PbrMaterialDesc {
     std::string name;
     math::Vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
@@ -60,8 +71,30 @@ struct PbrMaterialDesc {
     bool castsShadow{true};
     bool visibleInRays{true};
     float indirectDiffuseScale{1.0f};
+    // Read object transforms from a structured buffer for repeated geometry
+    // in the forward and shadow passes. Motion vectors retain individual poses.
+    bool instanced{false};
+    // Extra layers opt into a separate shader. Zero weights keep the original fast path.
+    float clearCoat{}, clearCoatRoughness{.1f};
+    float anisotropy{}; // [-1,1], negative swaps the tangent and bitangent
+    float subsurface{};
+    math::Vec3 scatterColor{1,.36f,.18f};
+    float thickness{.5f}; // [0, 1], world units normal to a transmitting sheet
+    SurfaceBlend blend{SurfaceBlend::Opaque};
+    float transmission{}, indexOfRefraction{1.5f};
+    // Baked linear irradiance / pi. UV0 must have non-overlapping charts.
+    ResourceHandle lightmap{};
+    math::Vec4 lightmapScaleOffset{1,1,0,0};
+    // Equirectangular specular atlas, equal-width horizontal cells.
+    std::vector<BoxReflectionProbe> reflectionProbes;
+    // Optional fabric lobe above the coat. RGB values are linear reflectances.
+    float sheen{}, sheenRoughness{.5f};
+    math::Vec3 sheenColor{1,1,1};
+    // Beer-Lambert absorption coefficients per world unit, applied to transmission.
+    math::Vec3 absorption{};
 };
 
+PbrMaterialDesc make_pbr_material(const struct PbrLightingParameters &parameters);
 RenderDescriptorValidationResult validate_pbr_material(const PbrMaterialDesc &material);
 RenderDescriptorValidationResult validate_light_component(const LightComponent &light);
 
@@ -77,11 +110,18 @@ struct PbrMeshVertex {
 class PbrMaterialLibrary {
     std::vector<ResourceHandle> owned_;
     ResourceHandle vertex_{}, fragment_{}, sampler_{}, white_{}, normal_{}, black_{};
+    ResourceHandle instancedVertex_{}, instanceIdentity_{}, translationVertex_{};
     ResourceHandle scene_{}, object_{}, lights_{}, shadowFrame_{}, shadowPipeline_{};
     std::unordered_map<ForwardMaterialProgram::Factory, std::array<ResourceHandle, 2>> programs_;
     ResourceHandle maskedFragment_{}, coverageFragment_{};
     std::array<ResourceHandle, 4> depthPipelines_{};
+    std::array<ResourceHandle, 4> instancedDepth_{}, translationDepth_{};
+    std::array<ResourceHandle, 2> msaaDepthPipelines_{};
+    std::array<ResourceHandle, 2> instancedMsaaDepth_{}, translationMsaaDepth_{};
+    std::unordered_map<std::uint32_t, ResourceHandle> translatedPipelines_;
     std::unordered_map<std::uint32_t, unsigned> depthVariants_;
+    std::unordered_map<std::uint32_t, ResourceHandle> surfacePipelines_;
+    std::array<ResourceHandle, 3> surfaceFragments_{};
     std::string colorFormat_;
     unsigned samples_{1};
     std::string error_;
@@ -95,11 +135,25 @@ class PbrMaterialLibrary {
     const std::string &last_error() const noexcept {
         return error_;
     }
+    // Single-sample opaque PBR only. Unrecognized programs use the depth-only SSR fallback.
+    bool prepare_surface(Renderer &, ResourceHandle material);
+    ResourceHandle surface_pipeline(ResourceHandle pipeline) const noexcept {
+        const auto it = surfacePipelines_.find(pipeline.id);
+        return it == surfacePipelines_.end() ? ResourceHandle{} : it->second;
+    }
     ResourceHandle shadow_pipeline() const noexcept {
         return shadowPipeline_;
     }
     // An empty result leaves non-PBR materials on the caller's depth pipeline.
     ResourceHandle depth_pipeline(ResourceHandle material, bool &alphaTest) const noexcept;
+    ResourceHandle instanced_depth_pipeline(ResourceHandle surface) const noexcept;
+    ResourceHandle translation_depth_pipeline(ResourceHandle surface) const noexcept;
+    ResourceHandle translated_pipeline(ResourceHandle pipeline) const noexcept {
+        const auto it = translatedPipelines_.find(pipeline.id);
+        return it == translatedPipelines_.end() ? ResourceHandle{} : it->second;
+    }
+    ResourceHandle instanced_prepass_pipeline(ResourceHandle material, unsigned samples) const noexcept;
+    ResourceHandle msaa_depth_pipeline(ResourceHandle material, unsigned samples) const noexcept;
     bool casts_shadow(ResourceHandle material) const noexcept {
         const auto it = depthVariants_.find(material.id);
         return it==depthVariants_.end() || (it->second & 4u)==0;

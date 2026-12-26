@@ -1,4 +1,17 @@
 set(SHINKOU_SHADER_ROOT "${SHINKOU_ENGINE_ROOT}/shaders")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(particle_common "${SHINKOU_SHADER_ROOT}/Particles3D.hlsli")
+file(READ "${particle_common}" particle_header)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${particle_common}")
+foreach(stage IN ITEMS Simulate Vertex Fragment)
+    set(particle_file "${SHINKOU_SHADER_ROOT}/Particles3D${stage}.hlsl")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${particle_file}")
+    file(READ "${particle_file}" particle_program)
+    string(REPLACE "#include \"Particles3D.hlsli\"" "${particle_header}"
+        particle_${stage} "${particle_program}")
+endforeach()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Particles3DShaders.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/Particles3DShaders.h" @ONLY)
 if(WIN32)
     set(SHINKOU_SR_SDK "${CMAKE_SOURCE_DIR}/out/sr-sdk" CACHE PATH "Optional FSR and XeSS development files")
     set_property(SOURCE "${SHINKOU_ENGINE_ROOT}/src/render/backends/DirectX12Backend.cpp"
@@ -39,12 +52,14 @@ if(WIN32 OR SHINKOU_WITH_VULKAN)
         set(ray_flags_Spirv -spirv -fspv-target-env=vulkan1.2 -DSHINKOU_SPIRV=1)
         set(ray_source_Ray RayQuery.hlsl)
         set(ray_source_Lighting DxrLighting.hlsl)
+        set(ray_source_LightingOpaque DxrLighting.hlsl)
+        set(ray_variant_LightingOpaque -DSHINKOU_RAY_ALL_OPAQUE=1)
         foreach(target IN LISTS ray_targets)
-            foreach(kernel IN ITEMS Ray Lighting)
+            foreach(kernel IN ITEMS Ray Lighting LightingOpaque)
                 set(source "${SHINKOU_SHADER_ROOT}/${ray_source_${kernel}}")
                 set(header "${ray_dir}/${kernel}${target}.h")
                 add_custom_command(OUTPUT "${header}"
-                    COMMAND "${SHINKOU_RAY_DXC}" -T cs_6_5 -E main -O3 ${ray_flags_${target}}
+                    COMMAND "${SHINKOU_RAY_DXC}" -T cs_6_5 -E main -O3 ${ray_flags_${target}} ${ray_variant_${kernel}}
                         "${source}" -Fh "${header}" -Vn "shinkou${kernel}${target}"
                     DEPENDS "${source}" VERBATIM)
                 list(APPEND ray_headers "${header}")
@@ -72,6 +87,8 @@ endwhile()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHINKOU_SMAA}" "${SHINKOU_SHADER_ROOT}/AntiAliasing.hlsl")
 file(READ "${SHINKOU_SHADER_ROOT}/Pbr.hlsli" SHINKOU_PBR_SOURCE)
 file(READ "${SHINKOU_SHADER_ROOT}/BuiltinPost.hlsl" SHINKOU_POST_SOURCE)
+file(READ "${SHINKOU_SHADER_ROOT}/ScreenEffects.hlsl" SHINKOU_SCREEN_SOURCE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SHINKOU_SHADER_ROOT}/ScreenEffects.hlsl")
 # Embed the same public HLSL includes that glslc resolves on disk. Split
 # literal tokens at include boundaries to stay under MSVC's token limit.
 function(shinkou_embed_forward_shader source output)
@@ -112,7 +129,7 @@ if(SHINKOU_WITH_VULKAN)
     if(SHINKOU_BUILTIN_GLSLC)
         set_property(SOURCE "${SHINKOU_ENGINE_ROOT}/src/render/ShaderCompiler.cpp" APPEND PROPERTY COMPILE_DEFINITIONS
             SHINKOU_RUNTIME_GLSLC="${SHINKOU_BUILTIN_GLSLC}")
-        foreach(shader IN ITEMS VERTEX FXAA SMAA_EDGES SMAA_WEIGHTS SMAA_BLEND RAY_COMPOSITE SSAO SSR TAA BLOOM BLOOM_PREFILTER BLOOM_DOWN BLOOM_UP EXPOSURE EXPOSURE_TEMPORAL EXPOSURE_HISTOGRAM EXPOSURE_HISTOGRAM_TEMPORAL HISTOGRAM_CLEAR HISTOGRAM_BUILD MOTION_BLUR TONE_MAP PRESENT PBR_VERTEX PBR_FRAGMENT PBR_FOG PBR_COVERAGE FOG_RESOLVE PBR_MASK_FRAGMENT SHADOW_FRAGMENT SKIN_DEFORM MOTION_VERTEX MOTION_SKINNED_VERTEX MOTION_FRAGMENT MOTION_BACKGROUND_VERTEX MOTION_BACKGROUND_FRAGMENT SKY_VERTEX SKY_FRAGMENT)
+        foreach(shader IN ITEMS VERTEX FXAA SMAA_EDGES SMAA_WEIGHTS SMAA_BLEND RAY_COMPOSITE RAY_COMPOSITE_BUFFER SSAO SSR SCREEN_MIN SCREEN_TRACE SCREEN_VELOCITY SCREEN_NEIGHBOR SCREEN_BLUR SCREEN_SPLIT SCREEN_GATHER SCREEN_MERGE TAA BLOOM BLOOM_PREFILTER BLOOM_DOWN BLOOM_UP EXPOSURE EXPOSURE_TEMPORAL EXPOSURE_HISTOGRAM EXPOSURE_HISTOGRAM_TEMPORAL HISTOGRAM_CLEAR HISTOGRAM_BUILD MOTION_BLUR FILM POST_COPY OIT_RESOLVE TONE_MAP PRESENT PBR_VERTEX PBR_INSTANCED_VERTEX PBR_TRANSLATION_VERTEX PBR_LAYERED_OPAQUE PBR_SURFACE PBR_LAYERED_SURFACE PBR_LAYERED_AUX_SURFACE PBR_FRAGMENT PBR_LAYERED PBR_LAYERED_COVERAGE PBR_LAYERED_AUX PBR_LAYERED_AUX_COVERAGE PBR_FOG PBR_COVERAGE PBR_LINEAR_FRAGMENT PBR_LINEAR_COVERAGE FOG_RESOLVE PBR_MASK_FRAGMENT SHADOW_FRAGMENT SKIN_DEFORM MOTION_VERTEX MOTION_SKINNED_VERTEX MOTION_INSTANCED_VERTEX MOTION_TRANSLATION_VERTEX MOTION_FRAGMENT MOTION_BACKGROUND_VERTEX MOTION_BACKGROUND_FRAGMENT SKY_VERTEX SKY_FRAGMENT)
             if(shader MATCHES "^HISTOGRAM_" OR shader STREQUAL "SKIN_DEFORM")
                 set(stage comp)
             elseif(shader MATCHES "VERTEX$")
@@ -123,6 +140,8 @@ if(SHINKOU_WITH_VULKAN)
             set(output "${SHINKOU_BUILTIN_SHADER_OUTPUT_DIR}/${shader}.spv")
             if(shader STREQUAL "SKIN_DEFORM")
                 set(source "${SHINKOU_SHADER_ROOT}/SkinDeformation.hlsl")
+            elseif(shader MATCHES "^SCREEN_")
+                set(source "${SHINKOU_SHADER_ROOT}/ScreenEffects.hlsl")
             elseif(shader MATCHES "^HISTOGRAM_")
                 set(source "${SHINKOU_SHADER_ROOT}/ExposureHistogram.hlsl")
             # MOTION_BLUR is a full-screen post effect, not a velocity pass.
@@ -149,6 +168,19 @@ if(SHINKOU_WITH_VULKAN)
                     -o "${output}" "${source}"
                 DEPENDS "${source}" ${shader_includes} "${SHINKOU_SHADER_ROOT}/Pbr.hlsli" "${SHINKOU_SMAA}"
                         "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
+            list(APPEND builtin_outputs "${output}")
+        endforeach()
+        foreach(stage IN ITEMS Simulate Vertex Fragment)
+            set(kind_Simulate comp)
+            set(kind_Vertex vert)
+            set(kind_Fragment frag)
+            set(source "${SHINKOU_SHADER_ROOT}/Particles3D${stage}.hlsl")
+            set(output "${SHINKOU_BUILTIN_SHADER_OUTPUT_DIR}/Particles3D${stage}.spv")
+            add_custom_command(OUTPUT "${output}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHINKOU_BUILTIN_SHADER_OUTPUT_DIR}"
+                COMMAND "${SHINKOU_BUILTIN_GLSLC}" -x hlsl -fshader-stage=${kind_${stage}}
+                    -finvert-y -fentry-point=main -DSHINKOU_SPIRV=1 -o "${output}" "${source}"
+                DEPENDS "${source}" "${particle_common}" "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
             list(APPEND builtin_outputs "${output}")
         endforeach()
         add_custom_target(shinkou_builtin_shaders DEPENDS ${builtin_outputs})

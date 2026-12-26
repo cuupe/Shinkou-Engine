@@ -1,4 +1,5 @@
 #include "shinkou/render/Renderer.h"
+#include "TextureTransfer.h"
 #include "shinkou/render/ShaderCompiler.h"
 #include "shinkou/ui/Render.h"
 #include <algorithm>
@@ -89,15 +90,12 @@ std::string shader_cache_key(const ShaderDesc &description, BackendApi backend) 
     return std::to_string(shader_variant_hash(description, backend));
 }
 
-bool same_handle(ResourceHandle left, ResourceHandle right) noexcept {
-    return left.id != 0 && left.id == right.id && left.kind == right.kind;
-}
-
-bool binding_references(const DescriptorBinding &binding, ResourceHandle handle) noexcept {
-    if (same_handle(binding.resource, handle))
-        return true;
-    return std::any_of(binding.resources.begin(), binding.resources.end(),
-                       [handle](ResourceHandle resource) { return same_handle(resource, handle); });
+// A shader reload may supersede another handle with the same cache key.
+void erase_cached_program(std::unordered_map<std::string, ResourceHandle> &cache,
+                          const std::string &key, ResourceHandle handle) {
+    const auto it = cache.find(key);
+    if (it != cache.end() && it->second.id == handle.id)
+        cache.erase(it);
 }
 
 void retain_buffer_update(BufferDesc &description, const BufferUpdate &update) {
@@ -194,59 +192,38 @@ void retain_texture_update(TextureDesc &description, const TextureUpdate &update
         return;
     const auto mipWidth = std::max(1u, description.width >> update.mipLevel);
     const auto mipHeight = std::max(1u, description.height >> update.mipLevel);
-    const auto bytesPerPixel = texture_bytes_per_pixel(description);
-    if (bytesPerPixel == 0)
-        return;
-    const auto fullPitch = static_cast<std::size_t>(mipWidth) * bytesPerPixel;
+    const auto format = texture_format_of(description);
+    const auto layout = render_detail::transfer_layout(format, description.width, description.height, update);
+    if (!layout) return;
+    const auto block = texture_format_block_bytes(format);
+    const auto step = block ? 4u : 1u;
+    const auto unit = block ? block : texture_format_bytes_per_pixel(format);
+    const auto fullPitch = std::size_t(1 + (mipWidth - 1) / step) * unit;
+    const auto fullRows = 1 + (mipHeight - 1) / step;
     const auto existing = std::find_if(
         description.initialSubresources.begin(), description.initialSubresources.end(),
-        [&](const TextureDesc::SubresourceData &subresource) {
-            return subresource.mipLevel == update.mipLevel && subresource.layer == update.layer;
+        [&](const TextureDesc::SubresourceData &s) {
+            return s.mipLevel == update.mipLevel && s.layer == update.layer;
         });
-    TextureDesc::SubresourceData retained;
-    retained.mipLevel = update.mipLevel;
-    retained.layer = update.layer;
-    retained.width = mipWidth;
-    retained.height = mipHeight;
-    retained.rowPitch = fullPitch;
-    retained.data.assign(static_cast<std::size_t>(mipHeight) * fullPitch, 0);
-    if (update.mipLevel == 0 && update.layer == 0 &&
-        description.initialData.size() == retained.data.size()) {
+    TextureDesc::SubresourceData retained{update.mipLevel, update.layer, mipWidth, mipHeight, fullPitch, {}};
+    retained.data.resize(fullRows * fullPitch);
+    if (!update.mipLevel && !update.layer && description.initialData.size() == retained.data.size())
         retained.data = description.initialData;
-    }
+    const auto oldPitch = existing != description.initialSubresources.end() && existing->rowPitch
+                            ? existing->rowPitch : fullPitch;
     if (existing != description.initialSubresources.end() && existing->width == mipWidth &&
-        existing->height == mipHeight && existing->rowPitch >= fullPitch &&
-        existing->data.size() >= static_cast<std::size_t>(mipHeight) * existing->rowPitch) {
-        for (std::uint32_t row = 0; row < mipHeight; ++row) {
-            std::copy_n(
-                existing->data.begin() + static_cast<std::ptrdiff_t>(row * existing->rowPitch),
-                fullPitch, retained.data.begin() + static_cast<std::ptrdiff_t>(row * fullPitch));
-        }
+        existing->height == mipHeight && oldPitch >= fullPitch && existing->data.size() / fullRows >= oldPitch) {
+        for (std::uint32_t row = 0; row < fullRows; ++row)
+            std::copy_n(existing->data.data() + row * oldPitch, fullPitch, retained.data.data() + row * fullPitch);
     }
-    const auto sourcePitch = update.rowPitch == 0
-                                 ? static_cast<std::size_t>(update.width) * bytesPerPixel
-                                 : update.rowPitch;
-    if (update.mipLevel == 0 && update.layer == 0 && bytesPerPixel == 4u) {
-        const auto basePitch = static_cast<std::size_t>(description.width) * bytesPerPixel;
-        if (description.initialData.size() !=
-            static_cast<std::size_t>(description.width) * description.height * bytesPerPixel) {
-            description.initialData.assign(static_cast<std::size_t>(description.height) * basePitch,
-                                           0);
-        }
-        for (std::uint32_t row = 0; row < update.height; ++row) {
-            std::copy_n(update.data.begin() + static_cast<std::ptrdiff_t>(row * sourcePitch),
-                        static_cast<std::size_t>(update.width) * bytesPerPixel,
-                        description.initialData.begin() +
-                            static_cast<std::ptrdiff_t>((update.y + row) * basePitch +
-                                                        update.x * bytesPerPixel));
-        }
-    }
-    for (std::uint32_t row = 0; row < update.height; ++row) {
-        std::copy_n(update.data.begin() + static_cast<std::ptrdiff_t>(row * sourcePitch),
-                    static_cast<std::size_t>(update.width) * bytesPerPixel,
-                    retained.data.begin() +
-                        static_cast<std::ptrdiff_t>((update.y + row) * fullPitch +
-                                                    update.x * bytesPerPixel));
+    for (std::uint32_t row = 0; row < layout.rows; ++row)
+        std::copy_n(update.data.data() + row * layout.pitch, layout.rowBytes,
+                    retained.data.data() + (update.y / step + row) * fullPitch + update.x / step * unit);
+    if (!update.mipLevel && !update.layer) {
+        if (block)
+            description.initialData.clear(); // The retained subresource now owns mip zero.
+        else if (unit == 4u)
+            description.initialData = retained.data;
     }
     if (existing == description.initialSubresources.end())
         description.initialSubresources.push_back(std::move(retained));
@@ -508,7 +485,7 @@ Renderer::PersistentResource *Renderer::find_persistent_resource(ResourceHandle 
     const auto found = persistentIndex_.find(handle.id);
     if (found == persistentIndex_.end())
         return nullptr;
-    auto &resource = persistentResources_[found->second];
+    auto &resource = *found->second;
     return resource.handle.kind == handle.kind ? &resource : nullptr;
 }
 
@@ -517,8 +494,46 @@ Renderer::find_persistent_resource(ResourceHandle handle) const noexcept {
     const auto found = persistentIndex_.find(handle.id);
     if (found == persistentIndex_.end())
         return nullptr;
-    const auto &resource = persistentResources_[found->second];
+    const auto &resource = *found->second;
     return resource.handle.kind == handle.kind ? &resource : nullptr;
+}
+
+void Renderer::track_dependencies(PersistentResource &owner, bool add) noexcept {
+    const auto &description = owner.description;
+    const auto mark = [&](ResourceHandle handle) {
+        if (auto *resource = find_persistent_resource(handle)) {
+            if (add)
+                ++resource->incomingReferences;
+            else
+                --resource->incomingReferences;
+            return true;
+        }
+        return false;
+    };
+    if (const auto *pipeline = std::get_if<PipelineDesc>(&description)) {
+        // The Null backend permits symbolic shader IDs. A real shader may
+        // acquire such an ID later, after this pipeline was registered.
+        std::uint8_t bit = 1;
+        for (const auto shader :
+             {pipeline->vertexShader, pipeline->fragmentShader, pipeline->computeShader}) {
+            const ResourceHandle handle{shader, ResourceKind::Shader};
+            if (add) {
+                if (shader && mark(handle))
+                    owner.trackedShaderSlots |= bit;
+            } else if (owner.trackedShaderSlots & bit) {
+                mark(handle);
+            }
+            bit <<= 1;
+        }
+    } else if (const auto *material = std::get_if<MaterialDesc>(&description)) {
+        mark(material->pipeline);
+        for (const auto &binding : material->bindings) {
+            if (binding.resources.empty())
+                mark(binding.resource);
+            for (auto resource : binding.resources)
+                mark(resource);
+        }
+    }
 }
 
 ResourceHandle Renderer::register_resource(ResourceKind kind, ResourceDesc description) {
@@ -528,8 +543,9 @@ ResourceHandle Renderer::register_resource(ResourceKind kind, ResourceDesc descr
         return {};
     }
     persistentResources_.push_back({handle, std::move(description)});
+    persistentResources_.back().dataRevision = nextDataRevision_++;
     try {
-        persistentIndex_.emplace(handle.id, persistentResources_.size() - 1);
+        persistentIndex_.emplace(handle.id, std::prev(persistentResources_.end()));
     } catch (...) {
         persistentResources_.pop_back();
         throw;
@@ -542,6 +558,7 @@ ResourceHandle Renderer::register_resource(ResourceKind kind, ResourceDesc descr
         persistentResources_.pop_back();
         return {};
     }
+    track_dependencies(persistentResources_.back(), true);
     return handle;
 }
 
@@ -811,6 +828,12 @@ ResourceHandle Renderer::create_texture(const TextureDesc &description) {
         lastError_ = "texture dimensions and layers must be non-zero";
         return {};
     }
+    if (texture_format_is_compressed(texture_format_of(description)) &&
+        (!validate_texture_desc(description, TextureCapabilities::common()) ||
+         !render_detail::valid_bc_payload(description))) {
+        lastError_ = "invalid BC texture description or block payload";
+        return {};
+    }
     auto persistentDescription = description;
     const auto fullMipCount = texture_full_mip_count(persistentDescription);
     if (persistentDescription.mipLevels > fullMipCount) {
@@ -978,14 +1001,10 @@ bool Renderer::reload_shader(ResourceHandle shader, const ShaderDesc &descriptio
         }
     }
     found->description = description;
+    found->dataRevision = nextDataRevision_++;
     for (const auto pipeline : dependentPipelines)
         pipelineBindings_.erase(pipeline.id);
-    for (auto it = shaderCache_.begin(); it != shaderCache_.end();) {
-        if (it->second.id == shader.id)
-            it = shaderCache_.erase(it);
-        else
-            ++it;
-    }
+    erase_cached_program(shaderCache_, shader_cache_key(oldShader, api_), shader);
     shaderCache_[shader_cache_key(description, api_)] = shader;
     lastError_.clear();
     return true;
@@ -1077,13 +1096,17 @@ bool Renderer::update_material(ResourceHandle material, const MaterialDesc &desc
             return false;
         }
     }
+    ResourceDesc replacement = description;
     if (backend_ && initialized_ && !backend_->update_material(material, description)) {
         lastError_ = backend_->last_error();
         if (lastError_.empty())
             lastError_ = "backend rejected material update";
         return false;
     }
-    found->description = description;
+    track_dependencies(*found, false);
+    found->description = std::move(replacement);
+    found->dataRevision = nextDataRevision_++;
+    track_dependencies(*found, true);
     return true;
 }
 
@@ -1109,6 +1132,42 @@ bool Renderer::update_material_binding(ResourceHandle material, const Descriptor
     else
         *existing = binding;
     return update_material(material, updated);
+}
+
+std::uint64_t Renderer::last_gpu_write(ResourceHandle handle) const noexcept {
+    const auto *resource = find_persistent_resource(handle);
+    return resource ? resource->gpuWrite : 0;
+}
+
+void Renderer::track_graph_writes(const RenderGraph &graph) noexcept {
+    // Record before dispatch. Even a failed submission may have modified
+    // earlier targets. No resource transitions or readback are required.
+    for (const auto &pass : graph.passes()) {
+        // Writes preserve declaration order. Read-only passes and the (often
+        // very long) material/geometry tail after the last writer need no scan.
+        auto remaining = pass.writes.size();
+        if (!remaining) continue;
+        for (const auto &access : pass.accesses) {
+            const auto use = access.usage;
+            const bool dataWrite = use == ResourceUsage::CopyDestination ||
+                                   use == ResourceUsage::ShaderWrite ||
+                                   use == ResourceUsage::StorageWrite;
+            if (!dataWrite && use != ResourceUsage::DepthStencil && !is_color_attachment_usage(use))
+                continue;
+            if (access.resource.id < 0x80000000u) {
+                if (auto *resource = find_persistent_resource(access.resource)) {
+                    resource->gpuWrite = nextDataRevision_++;
+                    if (dataWrite) resource->dataRevision = resource->gpuWrite;
+                }
+            }
+            if (!--remaining) break;
+        }
+    }
+}
+
+std::uint64_t Renderer::retained_data_revision(ResourceHandle handle) const noexcept {
+    const auto *resource = find_persistent_resource(handle);
+    return resource ? resource->dataRevision : 0;
 }
 
 const ResourceDesc *Renderer::resource_description(ResourceHandle handle) const noexcept {
@@ -1147,73 +1206,23 @@ void Renderer::destroy_resource(ResourceHandle handle) {
         found->cachedOwner = false;
         return;
     }
-    const auto referencedByPersistentResource =
-        std::any_of(persistentResources_.begin(), persistentResources_.end(),
-                    [handle](const PersistentResource &resource) {
-                        if (same_handle(resource.handle, handle))
-                            return false;
-                        if (resource.handle.kind == ResourceKind::Pipeline &&
-                            handle.kind == ResourceKind::Shader) {
-                            const auto *pipeline = std::get_if<PipelineDesc>(&resource.description);
-                            return pipeline && (pipeline->vertexShader == handle.id ||
-                                                pipeline->fragmentShader == handle.id ||
-                                                pipeline->computeShader == handle.id);
-                        }
-                        if (resource.handle.kind == ResourceKind::Material) {
-                            const auto *material = std::get_if<MaterialDesc>(&resource.description);
-                            if (!material)
-                                return false;
-                            if (same_handle(material->pipeline, handle))
-                                return true;
-                            return std::any_of(material->bindings.begin(), material->bindings.end(),
-                                               [handle](const DescriptorBinding &binding) {
-                                                   return binding_references(binding, handle);
-                                               });
-                        }
-                        return false;
-                    });
-    const auto referencedByBindlessTable =
-        std::any_of(persistentBindlessTables_.begin(), persistentBindlessTables_.end(),
-                    [handle](const PersistentBindlessTable &table) {
-                        return std::any_of(table.entries.begin(), table.entries.end(),
-                                           [handle](const auto &entry) {
-                                               return same_handle(entry.second, handle);
-                                           });
-                    });
-    if (referencedByPersistentResource || referencedByBindlessTable) {
+    if (found->incomingReferences) {
         lastError_ = "cannot destroy persistent resource " + std::to_string(handle.id) +
                      " while it is referenced by another renderer resource";
         return;
     }
     if (initialized_ && backend_)
         backend_->destroy_resource(handle);
-    const auto index = static_cast<std::size_t>(found - persistentResources_.data());
-    persistentResources_.erase(persistentResources_.begin() + index);
-    persistentIndex_.erase(handle.id);
-    for (auto i = index; i < persistentResources_.size(); ++i)
-        persistentIndex_.at(persistentResources_[i].handle.id) = i;
-    if (handle.kind == ResourceKind::Pipeline)
+    track_dependencies(*found, false);
+    if (const auto *pipeline = std::get_if<PipelineDesc>(&found->description)) {
         pipelineBindings_.erase(handle.id);
-    for (auto &table : persistentBindlessTables_) {
-        table.entries.erase(std::remove_if(table.entries.begin(), table.entries.end(),
-                                           [handle](const auto &entry) {
-                                               return entry.second.id == handle.id &&
-                                                      entry.second.kind == handle.kind;
-                                           }),
-                            table.entries.end());
+        erase_cached_program(pipelineCache_, pipeline_cache_key(*pipeline), handle);
+    } else if (const auto *shader = std::get_if<ShaderDesc>(&found->description)) {
+        erase_cached_program(shaderCache_, shader_cache_key(*shader, api_), handle);
     }
-    for (auto it = pipelineCache_.begin(); it != pipelineCache_.end();) {
-        if (it->second.id == handle.id)
-            it = pipelineCache_.erase(it);
-        else
-            ++it;
-    }
-    for (auto it = shaderCache_.begin(); it != shaderCache_.end();) {
-        if (it->second.id == handle.id)
-            it = shaderCache_.erase(it);
-        else
-            ++it;
-    }
+    const auto node = persistentIndex_.find(handle.id);
+    persistentResources_.erase(node->second);
+    persistentIndex_.erase(node);
 }
 
 BufferDesc *Renderer::upload_buffer(const BufferUpdate &update, bool exchange) {
@@ -1237,6 +1246,7 @@ BufferDesc *Renderer::upload_buffer(const BufferUpdate &update, bool exchange) {
         lastError_ = backend_->last_error();
         return nullptr;
     }
+    found->dataRevision = nextDataRevision_++;
     return buffer;
 }
 
@@ -1256,6 +1266,48 @@ bool Renderer::update_buffer_and_swap(BufferUpdate &update) {
     return true;
 }
 
+bool Renderer::replace_texture_mips(ResourceHandle texture, TextureDesc description) {
+    auto *live = find_persistent_resource(texture);
+    const auto *image = live ? std::get_if<TextureDesc>(&live->description) : nullptr;
+    if (!image || texture.kind != ResourceKind::Texture2D ||
+        !texture_format_is_compressed(texture_format_of(*image)) ||
+        texture_format_of(*image) != texture_format_of(description) ||
+        image->layers != description.layers || image->dimension != description.dimension ||
+        !description.mipLevels || !description.initialData.empty() ||
+        !validate_texture_desc(description, TextureCapabilities::common()) ||
+        !render_detail::valid_bc_payload(description) ||
+        description.initialSubresources.size() != std::size_t(description.mipLevels) * description.layers) {
+        lastError_ = "streamed texture requires a complete matching BC mip chain";
+        return false;
+    }
+    std::vector<bool> initialized(description.initialSubresources.size());
+    for (const auto &sub : description.initialSubresources) {
+        const auto index = sub.layer * description.mipLevels + sub.mipLevel;
+        if (initialized[index]) {
+            lastError_ = "duplicate streamed texture subresource";
+            return false;
+        }
+        initialized[index] = true;
+    }
+    for (const auto &table : persistentBindlessTables_)
+        for (const auto &entry : table.entries)
+            if (entry.second.id == texture.id) {
+                lastError_ = "cannot replace an image published in a bindless table";
+                return false;
+            }
+    const auto next = register_resource(ResourceKind::Texture2D, std::move(description));
+    if (!next) return false;
+    if (initialized_ && backend_ && !backend_->exchange_texture_mips(texture, next)) {
+        destroy_resource(next);
+        lastError_ = "backend cannot exchange streamed images in this state";
+        return false;
+    }
+    std::swap(live->description, find_persistent_resource(next)->description);
+    live->dataRevision = nextDataRevision_++;
+    destroy_resource(next);
+    return true;
+}
+
 bool Renderer::update_texture(const TextureUpdate &update) {
     auto *found = find_persistent_resource(update.texture);
     if (!found || update.texture.kind != ResourceKind::Texture2D) {
@@ -1267,35 +1319,26 @@ bool Renderer::update_texture(const TextureUpdate &update) {
         lastError_ = "texture update exceeds persistent texture description";
         return false;
     }
-    const auto mipWidth = std::max(1u, texture->width >> update.mipLevel);
-    const auto mipHeight = std::max(1u, texture->height >> update.mipLevel);
-    const auto bytesPerPixel = texture_bytes_per_pixel(*texture);
-    const auto sourcePitch = update.rowPitch == 0
-                                 ? static_cast<std::size_t>(update.width) * bytesPerPixel
-                                 : update.rowPitch;
-    if (bytesPerPixel == 0 || update.data.empty() || update.width == 0 ||
-        update.height == 0 || update.x > mipWidth || update.y > mipHeight ||
-        update.width > mipWidth - update.x || update.height > mipHeight - update.y ||
-        sourcePitch < static_cast<std::size_t>(update.width) * bytesPerPixel ||
-        sourcePitch > std::numeric_limits<std::size_t>::max() / update.height ||
-        sourcePitch * update.height > update.data.size()) {
+    if (texture->sampleCount != 1 ||
+        !render_detail::transfer_layout(texture_format_of(*texture), texture->width,
+                                        texture->height, update)) {
         lastError_ = "texture update exceeds persistent texture description";
         return false;
     }
-    if (!initialized_ || !backend_) {
-        retain_texture_update(*texture, update);
-        return true;
-    }
-    const bool success = backend_->update_texture(update);
-    if (!success)
+    if (initialized_ && backend_ && !backend_->update_texture(update)) {
         lastError_ = backend_->last_error();
-    else
-        retain_texture_update(*texture, update);
-    return success;
+        return false;
+    }
+    found->dataRevision = nextDataRevision_++;
+    retain_texture_update(*texture, update);
+    return true;
 }
 
 bool Renderer::read_texture(const TextureReadbackRequest &request, TextureReadback &result) {
-    result = {};
+    // Preserve caller-owned capacity across captures of the same viewport.
+    result.width = result.height = 0;
+    result.rowPitch = 0;
+    result.data.clear();
     const auto *found = find_persistent_resource(request.texture);
     if (!found || request.texture.kind != ResourceKind::Texture2D) {
         lastError_ = "texture readback references an unknown persistent texture";
@@ -1344,6 +1387,12 @@ bool Renderer::read_texture(const TextureReadbackRequest &request, TextureReadba
 bool Renderer::generate_mips(ResourceHandle texture) {
     if (!initialized_ || !backend_)
         return false;
+    const auto *resource = resource_description(texture);
+    const auto *image = resource ? std::get_if<TextureDesc>(resource) : nullptr;
+    if (image && texture_format_is_compressed(texture_format_of(*image))) {
+        lastError_ = "BC textures require precomputed mip levels";
+        return false;
+    }
     const bool success = backend_->generate_mips(texture);
     if (!success) {
         lastError_ = backend_->last_error();
@@ -1354,6 +1403,7 @@ bool Renderer::generate_mips(ResourceHandle texture) {
         auto *found = find_persistent_resource(texture);
         if (found) {
             if (auto *description = std::get_if<TextureDesc>(&found->description)) {
+                found->dataRevision = nextDataRevision_++;
                 description->generateMips = true;
                 retain_cpu_generated_mips(*description);
             }
@@ -1411,7 +1461,7 @@ bool Renderer::update_bindless(BindlessTableHandle table, std::uint32_t slot,
         lastError_ = "bindless update descriptor type does not match the table type";
         return false;
     }
-    const auto *resourceDescription = find_persistent_resource(resource);
+    auto *resourceDescription = find_persistent_resource(resource);
     if (!resourceDescription) {
         lastError_ = "bindless update references an unknown persistent resource";
         return false;
@@ -1441,18 +1491,11 @@ bool Renderer::update_bindless(BindlessTableHandle table, std::uint32_t slot,
             lastError_ = "bindless descriptors are not supported by the active backend";
     }
     if (success) {
-        for (auto &persistent : persistentBindlessTables_) {
-            if (persistent.handle.id != table.id)
-                continue;
-            const auto existing =
-                std::find_if(persistent.entries.begin(), persistent.entries.end(),
-                             [slot](const auto &entry) { return entry.first == slot; });
-            if (existing == persistent.entries.end())
-                persistent.entries.push_back({slot, resource});
-            else
-                existing->second = resource;
-            break;
-        }
+        auto &previous = tableIt->entries[slot];
+        if (auto *old = find_persistent_resource(previous))
+            --old->incomingReferences;
+        previous = resource;
+        ++resourceDescription->incomingReferences;
     }
     return success;
 }
@@ -1465,6 +1508,9 @@ void Renderer::destroy_bindless_table(BindlessTableHandle table) {
         return;
     if (backend_ && found->backendHandle)
         backend_->destroy_bindless_table(found->backendHandle);
+    for (const auto &entry : found->entries)
+        if (auto *resource = find_persistent_resource(entry.second))
+            --resource->incomingReferences;
     persistentBindlessTables_.erase(found);
 }
 
@@ -1484,7 +1530,8 @@ const RenderStats Renderer::stats() const noexcept {
     return backend_ ? backend_->stats() : RenderStats{};
 }
 
-bool Renderer::execute_graph(RenderGraph &graph, std::string *error) {
+bool Renderer::execute_graph(RenderGraph &graph, std::string *error,
+                             jobs::JobSystem *recordingJobs) {
     if (error)
         error->clear();
     if (!backend_ || !initialized_) {
@@ -1496,14 +1543,18 @@ bool Renderer::execute_graph(RenderGraph &graph, std::string *error) {
         return false;
     }
     lastError_.clear();
-    if (!backend_->flush_upload_batch()) {
+    // The explicit backends order uploads after transient allocation and
+    // before graphics consumption, so both sets can share a submission.
+    if (api_ != BackendApi::DirectX12 && api_ != BackendApi::Vulkan &&
+        !backend_->flush_upload_batch()) {
         lastError_ = backend_->last_error();
         if (error)
             *error = lastError_;
         return false;
     }
     std::string executionError;
-    graph.execute(*backend_, &executionError);
+    track_graph_writes(graph);
+    graph.execute(*backend_, &executionError, {}, recordingJobs);
     if (!executionError.empty() || graph.diagnostics().executionFailed) {
         lastError_ = executionError.empty() ? graph.diagnostics().lastError : executionError;
         if (error)
@@ -1529,7 +1580,7 @@ void Renderer::wait_idle() noexcept {
         backend_->wait_idle();
 }
 
-void Renderer::submit() {
+void Renderer::submit(jobs::JobSystem *recordingJobs) {
     lastError_.clear();
     const auto clear_overlay_submission = [this]() {
         imguiDrawData_ = nullptr;
@@ -1557,7 +1608,10 @@ void Renderer::submit() {
         clear_overlay_submission();
         return;
     }
-    if (!backend_->flush_upload_batch()) {
+    // The explicit backends order uploads after transient allocation and
+    // before graphics consumption, so both sets can share a submission.
+    if (api_ != BackendApi::DirectX12 && api_ != BackendApi::Vulkan &&
+        !backend_->flush_upload_batch()) {
         lastError_ = backend_->last_error();
         if (lastError_.empty())
             lastError_ = "render upload batch submission failed";
@@ -1566,8 +1620,9 @@ void Renderer::submit() {
     }
     auto *drawData = imguiDrawData_;
     const bool hasEditorSceneColorWrites = editorFrameActive_ && graph_has_color_writes(graph_);
-    const auto presentAccessCount = graph_present_access_count(graph_);
-    const auto replace_with_editor_diagnostic = [this](std::string reason) {
+    auto presentAccessCount = (editorFrameActive_ || drawData) ? graph_present_access_count(graph_) : 0;
+    const auto replace_with_editor_diagnostic = [this, &presentAccessCount](std::string reason) {
+        presentAccessCount = 0;
         lastError_ = std::move(reason);
         graph_.reset();
         graph_.add_pass(
@@ -1596,26 +1651,19 @@ void Renderer::submit() {
     // backend can execute the overlay and present the swapchain. This keeps
     // the editor independent from sample/game render callbacks while leaving
     // an authored Present pass untouched when one already exists.
-    bool hasPresentPass = false;
-    for (const auto &pass : graph_.passes()) {
-        if (std::any_of(pass.accesses.begin(), pass.accesses.end(),
-                        [](const ResourceAccess &access) {
-                            return access.usage == ResourceUsage::Present;
-                        })) {
-            hasPresentPass = true;
-            break;
-        }
-    }
-    const bool hasUiSubmission = drawData != nullptr;
-    if (hasUiSubmission && !hasPresentPass) {
+    if (drawData && !presentAccessCount) {
         graph_.add_pass(
             "ui_overlay_present", {}, {}, [](IRenderBackend &, const RenderPassContext &) {},
             RenderQueue::Graphics, true, false);
     }
-    graph_.execute(*backend_, &lastError_, [drawData](IRenderBackend &backend) {
-        if (drawData)
-            backend.render_imgui(drawData);
-    });
+    track_graph_writes(graph_);
+    graph_.execute(
+        *backend_, &lastError_,
+        [drawData](IRenderBackend &backend) {
+            if (drawData)
+                backend.render_imgui(drawData);
+        },
+        recordingJobs);
     clear_overlay_submission();
     if (lastError_.empty() && backend_)
         lastError_ = backend_->last_error();

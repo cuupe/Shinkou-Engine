@@ -174,6 +174,11 @@ Action play(Settings &s, std::ostream &report, platform::Window &window, Rendere
     const int firstCheck = s.benchmark ? 6 : (s.windowProbe ? 4 : 0);
     const int measured = s.measureFrames;
     std::vector<double> frameMs(measured);
+    // GPU timestamps arrive from a retired frame. Attribute them only for a
+    // fixed pass sequence, and exclude the first two samples after warm-up.
+    std::vector<RenderPassTiming> passTotals;
+    int gpuSamples = 0;
+    bool stablePasses = true;
     if (probe) report << "surface=" << (s.windowProbe ? "window" : "texture") << std::endl;
     while (window.is_open()) {
         window.process_events();
@@ -297,6 +302,20 @@ Action play(Settings &s, std::ostream &report, platform::Window &window, Rendere
         }
         if (probe && frames>firstCheck)
             frameMs[frames-firstCheck-1] = std::chrono::duration<double,std::milli>(Clock::now()-now).count();
+        if (s.benchmark && frames>firstCheck+2 && stablePasses &&
+            renderer.graph().diagnostics().gpuTimingDelayed) {
+            const auto &passes = renderer.graph().pass_timings();
+            if (!gpuSamples) {
+                passTotals = passes;
+            } else {
+                stablePasses = passes.size() == passTotals.size();
+                for (std::size_t i=0; stablePasses && i<passes.size(); ++i) {
+                    stablePasses = passes[i].name == passTotals[i].name;
+                    passTotals[i].gpuNanoseconds += passes[i].gpuNanoseconds;
+                }
+            }
+            ++gpuSamples;
+        }
         if (frames == firstCheck) {
             scene.totals = {};
             if (probe) {
@@ -327,6 +346,17 @@ Action play(Settings &s, std::ostream &report, platform::Window &window, Rendere
             }
             report << "frames=" << measured << " elapsed=" << elapsed << " fps=" << measured/elapsed
                    << " changed=" << changed << " lit=" << lit << " playback=" << track.time << std::endl;
+            if (stablePasses && gpuSamples && !passTotals.empty()) {
+                // The ray acceleration build and dispatch run outside this graph.
+                report << "graph_gpu_samples=" << gpuSamples;
+                double total = 0;
+                for (const auto &pass : passTotals) {
+                    const double ms = double(pass.gpuNanoseconds) / (gpuSamples*1.e6);
+                    report << ' ' << pass.name << "_ms=" << ms;
+                    total += ms;
+                }
+                report << " graph_gpu_sum_ms=" << total << std::endl;
+            }
             std::sort(frameMs.begin(),frameMs.end());
             const auto &m = scene.totals;
             auto percentile = [&](int pct) { return frameMs[(measured*pct+99)/100-1]; };
@@ -342,12 +372,14 @@ Action play(Settings &s, std::ostream &report, platform::Window &window, Rendere
                    << " depth_before=" << m.depthBefore << " depth_after=" << m.depthAfter << std::endl;
             if (scene.active) {
                 const auto &rt = scene.pipeline.ray_lighting_stats();
-                report << "DXR=" << (rt.execution==RayExecution::DXR11)
+                const bool vulkan = s.api == BackendApi::Vulkan;
+                const auto expected = vulkan ? RayExecution::VulkanRayQuery : RayExecution::DXR11;
+                report << (vulkan ? "VulkanRayQuery=" : "DXR=") << (rt.execution==expected)
                        << " triangles=" << rt.triangles << " primary=" << rt.primary
                        << " hits=" << rt.hits << " reflected=" << rt.reflections
                        << " visibility=" << rt.visibility << " indirect=" << rt.indirect
                        << " transfer=" << (rt.gpuTransfer ? "gpu-shared" : "cpu-copy") << std::endl;
-                if (rt.execution!=RayExecution::DXR11 || !rt.hits)
+                if (rt.execution!=expected || !rt.hits)
                     throw std::runtime_error("Hardware ray tracing did not execute");
             }
             if (lit < image.width*image.height/100)
@@ -389,6 +421,7 @@ void run(const Settings &initial, std::ostream &report) {
         throw std::runtime_error("Cannot create Shinkou window");
     RenderBackendConfig backend{window.native_handle(),window.width(),window.height(),
                                 !initial.uncapped && (initial.probe.empty() || initial.windowProbe)};
+    backend.enableRayTracing = initial.requestRt;
     backend.enableDlss = initial.dlss!=DlssMode::Off || initial.probe.empty() || initial.windowProbe;
     if (initial.portable) backend.adapter.vendor = GpuVendor::Nvidia;
     Renderer renderer(initial.api,backend);

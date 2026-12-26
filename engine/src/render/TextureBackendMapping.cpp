@@ -62,8 +62,10 @@ void add_warning(std::vector<TextureBackendDiagnostic> &diagnostics, TextureBack
 std::vector<TextureFormat> default_fallbacks(TextureFormat format) {
     switch (format) {
     case TextureFormat::BC6HUFloat:
+    case TextureFormat::BC6HSFloat:
         return {TextureFormat::RGBA16Float};
     case TextureFormat::BC1RGBAUnorm:
+    case TextureFormat::BC2RGBAUnorm:
     case TextureFormat::BC3RGBAUnorm:
     case TextureFormat::BC7RGBAUnorm:
         return {TextureFormat::RGBA8Unorm};
@@ -146,7 +148,7 @@ TextureBackendMappingResult map_texture_to_backend(const TextureDesc &descriptio
     TextureBackendMappingResult result;
     result.plan.backend = backend;
     const auto requested = requested_format(description);
-    auto selectedDescription = description;
+    auto selectedDescription = texture_metadata(description);
     auto validation = validate_texture_desc(selectedDescription, capabilities);
     bool downgraded = false;
 

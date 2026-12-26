@@ -15,6 +15,24 @@ using ShapeIndex = std::uint16_t;
 
 constexpr BodyId InvalidBodyId = 0;
 
+using JointId = std::uint32_t;
+constexpr JointId InvalidJointId = 0;
+enum class JointType : std::uint8_t { Fixed, Ball, Hinge, Distance };
+
+// Frames are relative to actor origins. One invalid body denotes a world
+// frame. Hinge twist is about frame X, measured from A to B in radians.
+struct JointDesc {
+    JointType type{JointType::Fixed};
+    BodyId bodyA{}, bodyB{};
+    math::Vec3 localAnchorA{}, localAnchorB{};
+    math::Quat localRotationA{}, localRotationB{};
+    bool collideConnected{}, enableLimit{};
+    float lowerLimit{-1.57f}, upperLimit{1.57f};
+    float minDistance{}, maxDistance{1.f};
+    bool enableMotor{};
+    float motorSpeed{}, maxMotorTorque{100.f};
+};
+
 enum class PhysicsBackend : std::uint8_t { Auto, Simple, PhysX };
 
 enum class ShapeType : std::uint8_t { Box, Sphere, Capsule, Plane, ConvexMesh, TriangleMesh };
@@ -95,6 +113,9 @@ struct BodyDesc {
     CollisionFilter filter{};
     std::uint64_t userData{0};
     std::vector<ShapeDesc> shapes;
+    // Sweep the motion of this dynamic actor, including rotation. PhysX
+    // uses speculative contacts for angular motion.
+    bool continuousCollision{false};
 };
 
 struct BodyState {
@@ -108,6 +129,9 @@ struct BodyState {
     bool kinematic{false};
     bool awake{false};
     bool enabled{false};
+    // World space. Position is the actor origin, linearVelocity is at the
+    // center of mass. Angular momentum is about that center.
+    math::Vec3 centerOfMass{}, angularMomentum{};
 };
 
 struct RaycastQuery {
@@ -148,6 +172,14 @@ struct PhysicsStatistics {
     std::uint64_t simulationSteps{0};
     float simulatedSeconds{0.0f};
     float accumulatorSeconds{0.0f};
+    // Simple diagnostics for the last completed simulation substep.
+    std::size_t lastIslandCount{}, lastIslandTasks{};
+    std::size_t lastCcdTests{}, lastCcdHits{}, lastCcdClamps{};
+    std::size_t jointCount{}, lastManifoldPoints{}, lastReusedPoints{};
+    // Subsets of the Simple sweep and manifold counters.
+    std::size_t lastAngularCcdTests{}, lastAngularCcdHits{}, lastCompactManifolds{};
+    // Angular intervals that ran out of iterations or numerical precision.
+    std::size_t lastAngularCcdUnresolved{};
 };
 
 struct PhysicsWorldConfig {
@@ -163,6 +195,14 @@ struct PhysicsWorldConfig {
     bool collectContactPoints{true};
     std::size_t contactEventCapacity{4096};
     PhysicsMaterialDesc defaultMaterial{};
+    // Compatibility with the original Simple box demo. Disable for authored
+    // floors, filtered environments, or worlds extending below y = 0.
+    bool simpleGroundPlane{true};
+    // Per-substep solver budgets, clamped to [1,64]. CCD uses [0,16],
+    // where zero disables continuous collision for the whole world.
+    std::uint32_t positionIterations{8};
+    std::uint32_t velocityIterations{4};
+    std::uint32_t maxCcdPasses{4};
 };
 
 using ContactListener = std::function<void(const ContactEvent &)>;
@@ -202,6 +242,17 @@ class IPhysicsWorld {
     virtual bool set_angular_velocity(BodyId, math::Vec3 velocity) = 0;
     virtual bool add_force(BodyId, math::Vec3 force) = 0;
     virtual bool add_torque(BodyId, math::Vec3 torque) = 0;
+    virtual bool add_impulse_at_point(BodyId, math::Vec3, math::Vec3) {
+        return false;
+    }
+    virtual JointId create_joint(const JointDesc &) {
+        return InvalidJointId;
+    }
+    virtual void destroy_joint(JointId) {
+    }
+    virtual bool is_joint_valid(JointId) const noexcept {
+        return false;
+    }
     virtual bool set_kinematic_target(BodyId, math::Vec3 position, math::Quat rotation) = 0;
 
     virtual void set_gravity(math::Vec3 gravity) noexcept = 0;

@@ -35,7 +35,7 @@ enum class RenderFeatureGraphStage {
 const char *to_string(RenderFeatureGraphStage stage) noexcept;
 
 enum class RenderImageDomain { Inherit, LinearHDR, DisplaySRGB, Data, DisplayScRGB, DisplayPQ };
-enum class ToneMapper { ACES, Reinhard, Linear };
+enum class ToneMapper { ACES, Reinhard, Linear, PbrNeutral };
 struct DisplaySettings {
     ToneMapper toneMapper{ToneMapper::ACES};
     float paperWhiteNits{203.0f};
@@ -52,6 +52,10 @@ struct RenderStageInput {
     ResourceUsage usage{ResourceUsage::ShaderRead};
 };
 
+// Minimum scene data consumed by a user stage in StandardRenderPipeline.
+// Full takes precedence over image/raster hints, including on the executor.
+enum class SceneRequirement { Automatic, Images, Raster, Full };
+
 struct RenderPipelineStage {
     std::string name;
     RenderFeatureGraphStage stage{RenderFeatureGraphStage::Custom};
@@ -66,6 +70,7 @@ struct RenderPipelineStage {
     RenderImageDomain outputDomain{RenderImageDomain::Inherit};
     std::optional<TextureDesc> output;
     RenderQueue queue{RenderQueue::Graphics};
+    SceneRequirement sceneRequirement{SceneRequirement::Automatic};
 };
 
 struct RenderPipelineExternalResource {
@@ -85,6 +90,9 @@ struct RenderFeatureGraphCommands {
     // prepare() may register intermediate or complete native passes. Their
     // indices are checked and exposed in the resulting stage plan.
     std::vector<std::size_t> expandedPasses;
+    // ShadowCascades may forward an imported, already populated atlas without
+    // declaring a fictitious depth write. Other stages still require a producer.
+    bool reuseShadowAtlas{};
 };
 
 struct RenderFeatureGraphExecutor {
@@ -97,6 +105,7 @@ struct RenderFeatureGraphExecutor {
         prepare;
     // Empty names are defaults by kind; a named executor overrides one node.
     std::string name;
+    SceneRequirement sceneRequirement{SceneRequirement::Automatic};
 };
 
 struct RenderFeatureGraphDesc {
@@ -137,6 +146,7 @@ struct RenderFeatureGraphDesc {
     DisplaySettings display{};
     bool temporalUpscale{};
     math::Vec4 jitterUV{}; // current.xy and previous.zw
+    bool surfaceData{}; // optional second attachment, only for a compatible SSR consumer
 };
 
 struct RenderFeatureGraphResource {

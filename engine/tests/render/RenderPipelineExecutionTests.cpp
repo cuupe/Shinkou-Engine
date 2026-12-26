@@ -1,6 +1,7 @@
 #include "shinkou/render/BuiltinRenderFeatures.h"
 #include "shinkou/render/PbrRenderPipeline.h"
 #include "shinkou/render/GraphicsSettings.h"
+#include "shinkou/render/StaticMeshPage.h"
 #include "shinkou/render/StandardRenderPipeline.h"
 #include "shinkou/animation/AnimationStream.h"
 #include <sstream>
@@ -289,26 +290,60 @@ void pbr_material_pixels(Renderer& renderer) {
     renderer.begin_graph();auto& graph=renderer.graph();
     for (const auto handle:{material,vb,ib,target,depth}) graph.import_resource(handle,*renderer.resource_description(handle));
     const auto& nativeMaterial=std::get<MaterialDesc>(*renderer.resource_description(material));
-    std::vector<ResourceAccess> accesses{{material,ResourceUsage::ShaderRead},{vb,ResourceUsage::VertexBuffer},
-        {ib,ResourceUsage::IndexBuffer},{target,ResourceUsage::ColorAttachment},{depth,ResourceUsage::DepthStencil}};
+    std::vector<ResourceAccess> accesses{{material,ResourceUsage::ShaderRead},{vb,ResourceUsage::VertexBuffer}};
     for (const auto& binding:nativeMaterial.bindings) {
         graph.import_resource(binding.resource,*renderer.resource_description(binding.resource));
         if (std::none_of(accesses.begin(),accesses.end(),[&](const auto& value){return value.resource.id==binding.resource.id;}))
             accesses.push_back({binding.resource,binding.type==DescriptorType::UniformBuffer?ResourceUsage::UniformBuffer:ResourceUsage::ShaderRead});
     }
-    graph.add_pass("pbr_reference",std::move(accesses),[=](auto& backend,const auto&) {
+    auto direct = accesses;
+    direct.push_back({ib, ResourceUsage::IndexBuffer});
+    direct.push_back({target, ResourceUsage::ColorAttachment});
+    direct.push_back({depth, ResourceUsage::DepthStencil});
+    graph.add_pass("pbr_reference",std::move(direct),[=](auto& backend,const auto&) {
         backend.bind_material(material);backend.draw_mesh({vb,ib,3});
     });
+
+    // The first three indices form a degenerate triangle. Only firstIndex=1
+    // in units of 16-bit elements can cover the independent, cleared target.
+    const std::uint16_t indices16[]{0, 0, 1, 2};
+    const std::uint32_t command[]{3, 1, 1, 0, 0};
+    const auto ib16 = graph.create_buffer({sizeof(indices16), sizeof(indices16[0]), false, true,
+                                           bytes(indices16, sizeof(indices16))});
+    const auto args = graph.create_buffer({sizeof(command), sizeof(command), false, false,
+                                           bytes(command, sizeof(command)), true});
+    const auto indirectTarget = renderer.create_texture(output);
+    require(static_cast<bool>(indirectTarget), renderer.last_error());
+    graph.import_texture(indirectTarget, output);
+    accesses.push_back({ib16, ResourceUsage::IndexBuffer});
+    accesses.push_back({args, ResourceUsage::IndirectArguments});
+    accesses.push_back({indirectTarget, ResourceUsage::ColorAttachment});
+    accesses.push_back({graph.create_depth_stencil(depthDescription), ResourceUsage::DepthStencil});
+    graph.add_pass("pbr_indirect_uint16", std::move(accesses), [=](auto &backend, const auto &) {
+        backend.bind_material(material);
+        backend.draw_mesh_indirect({vb, ib16, args, 1});
+    });
+    const auto beforeIndirect = renderer.stats().indirectDrawCalls;
     std::string error;
     if (!renderer.execute_graph(graph,&error)) throw std::runtime_error("PBR material rendering failed: "+error);
-    if (renderer.capabilities().supportsTextureReadback) {
-    TextureReadback readback;TextureReadbackRequest request{target};request.x=request.y=8;request.width=request.height=1;
-    require(renderer.read_texture(request,readback),renderer.last_error());
-    std::uint16_t pixel[4];std::memcpy(pixel,readback.data.data(),8);
-    require(std::abs(half_float(pixel[0])-4)<0.01 && std::abs(half_float(pixel[1])-0.5f)<0.01 &&
-        std::abs(half_float(pixel[2])-0.1f)<0.01,"PBR emissive did not preserve HDR radiance");
+    require(renderer.stats().indirectDrawCalls == beforeIndirect + 1, "missing indexed indirect draw");
+    for (auto image : {target, indirectTarget}) {
+        TextureReadback readback;
+        TextureReadbackRequest request{image};
+        request.x = request.y = 8;
+        request.width = request.height = 1;
+        require(renderer.read_texture(request, readback), renderer.last_error());
+        std::uint16_t pixel[4];
+        std::memcpy(pixel, readback.data.data(), sizeof(pixel));
+        require(std::abs(half_float(pixel[0]) - 4) < .01f &&
+                std::abs(half_float(pixel[1]) - .5f) < .01f &&
+                std::abs(half_float(pixel[2]) - .1f) < .01f,
+                image.id == target.id ? "PBR emissive did not preserve HDR radiance"
+                                      : "16-bit indexed indirect draw produced incorrect HDR pixels");
     }
     materials.release(renderer);
+    for (auto handle : {vb, ib, target, depth, indirectTarget})
+        renderer.destroy_resource(handle);
 }
 
 void shadowed_scene(Renderer& renderer) {
@@ -378,6 +413,169 @@ void shadowed_scene(Renderer& renderer) {
     materials.release(renderer);
 }
 
+void shadow_reuse(Renderer &renderer) {
+    StandardRenderPipeline pipeline;
+    StandardRenderPipelineDesc settings;
+    settings.width=settings.height=64;
+    settings.presentationFormat="rgba8";
+    settings.ssao=settings.ssr=settings.taa=settings.temporalJitter=settings.bloom=settings.exposure=false;
+    settings.shadows.cascadeCount=1;
+    settings.shadows.atlasSize=256;
+    settings.shadows.focusRadius=4;
+    require(pipeline.initialize(renderer,settings),pipeline.last_error());
+    TextureDesc texture;
+    texture.initialData={255,255,255,255};
+    const auto mask=renderer.create_texture(texture);
+    PbrMaterialDesc material;
+    material.doubleSided=true;
+    const auto receiver=pipeline.create_material(renderer,material);
+    material.alphaTest=true;
+    material.baseColorTexture=mask;
+    const auto cutout=pipeline.create_material(renderer,material);
+    const PbrMeshVertex vertices[]{{{-1,-1,0},{0,1},{0,0,-1}},{{-1,1,0},{0,0},{0,0,-1}},
+        {{1,1,0},{1,0},{0,0,-1}},{{1,-1,0},{1,1},{0,0,-1}}};
+    const std::uint32_t indices[]{0,1,2,0,2,3};
+    const auto vb=renderer.create_buffer({sizeof(vertices),sizeof(PbrMeshVertex),true,false,bytes(vertices,sizeof(vertices))});
+    const auto ib=renderer.create_buffer({sizeof(indices),4,false,true,bytes(indices,sizeof(indices))});
+    TextureDesc output;
+    output.width=output.height=64;
+    output.renderTarget=true;
+    const auto target=renderer.create_texture(output);
+    require(mask && receiver && cutout && vb && ib && target,"static shadow resources");
+    shinkou::World world;
+    auto &ecs=world.ecs();
+    const auto light=ecs.create();
+    TransformComponent sun;
+    sun.local.rotation=shinkou::math::FromAxisAngle({0,1,0},shinkou::math::Pi/4);
+    ecs.emplace<TransformComponent>(light,sun);
+    LightComponent source;
+    source.intensity=3;
+    source.castsShadow=true;
+    ecs.emplace<LightComponent>(light,source);
+    const auto blocker=ecs.create();
+    TransformComponent caster;
+    // Fully off camera, the diagonal sun still projects this quad onto the floor.
+    caster.local.position={-1.9f,0,-1.7f};
+    caster.local.scale={.35f,.35f,1};
+    ecs.emplace<TransformComponent>(blocker,caster);
+    ecs.emplace<MeshRendererComponent>(blocker,MeshRendererComponent{vb,ib,cutout,6});
+    const auto floor=ecs.create();
+    TransformComponent ground;
+    ground.local.scale={2,2,1};
+    ecs.emplace<TransformComponent>(floor,ground);
+    ecs.emplace<MeshRendererComponent>(floor,MeshRendererComponent{vb,ib,receiver,6});
+    CameraComponent lens;
+    lens.orthographic=true;
+    lens.orthographicSize=2;
+    lens.nearPlane=.1f;
+    lens.farPlane=20;
+    shinkou::math::Transform camera;
+    camera.position.z=-5;
+    ResourceHandle atlas;
+    unsigned frame=0;
+    std::string error;
+    const auto render=[&](bool reuse, bool submit=true, unsigned tiles=1, bool cacheable=true) {
+        const auto view=make_render_view(lens,camera,1);
+        renderer.begin_graph();
+        require(pipeline.build_world(renderer,world,target,1.f/60,&view),pipeline.last_error());
+        const auto stats=pipeline.shadow_reuse_stats();
+        require(stats.cacheable==cacheable && stats.reused==reuse && stats.tiles==tiles,
+                "unexpected atlas reuse on frame "+std::to_string(++frame));
+        for (const auto &res : pipeline.last_plan().resources)
+            if (res.name=="shadow_atlas") atlas=res.handle;
+        unsigned writes=0, reads=0;
+        for (const auto &p : renderer.graph().passes())
+            for (const auto &access : p.accesses) if (access.resource.id==atlas.id) {
+                writes+=access.usage==ResourceUsage::DepthStencil;
+                reads+=access.usage==ResourceUsage::ShaderRead;
+            }
+        require(atlas && writes==(reuse?0:std::max(1u,tiles)) && (reads || !tiles),
+                "unexpected depth writes or missing atlas sampling");
+        bool fresh=false;
+        for (const auto &node : renderer.graph().resources()) {
+            const auto *data=std::get_if<BufferDesc>(&node.description);
+            if (!data || data->initialData.size()!=sizeof(ShadowFrameData)) continue;
+            ShadowFrameData uniforms;
+            std::memcpy(&uniforms,data->initialData.data(),sizeof(uniforms));
+            fresh|=uniforms.cameraPosition.x==camera.position.x &&
+                   uniforms.cameraPosition.z==camera.position.z && uniforms.cameraForward.w==float(tiles);
+        }
+        require(!tiles || fresh,"stale shadow sampling parameters");
+        const auto before=renderer.last_gpu_write(atlas);
+        require(renderer.execute_graph(renderer.graph(),&error),error);
+        pipeline.complete_frame(submit);
+        require((renderer.last_gpu_write(atlas)==before)==reuse,"untracked atlas write");
+    };
+    const auto read=[&] {
+        TextureReadback image;
+        require(renderer.read_texture({pipeline.scene_color()},image),renderer.last_error());
+        return image;
+    };
+    const bool readback=renderer.capabilities().supportsTextureReadback;
+    render(false);
+    TextureReadback first;
+    if (readback) first=read();
+    render(true);
+    if (readback) {
+        const auto cached=read();
+        for (unsigned y=0;y<64;++y)
+            require(!std::memcmp(first.data.data()+y*first.rowPitch,cached.data.data()+y*cached.rowPitch,64*8),
+                    "cached shadows changed HDR pixels");
+    }
+    require(renderer.update_texture({mask,0,0,1,1,4,{255,255,255,0}}),renderer.last_error());
+    render(false);
+    if (readback) {
+        const auto clear=read();
+        unsigned brightened=0;
+        for (unsigned y=0;y<64;++y) for (unsigned x=0;x<64;++x) {
+            std::uint16_t a,b;
+            std::memcpy(&a,first.data.data()+y*first.rowPitch+x*8,2);
+            std::memcpy(&b,clear.data.data()+y*clear.rowPitch+x*8,2);
+            brightened+=half_float(b)>half_float(a)+.1f;
+        }
+        require(brightened>10,"off-screen cutout update did not remove the shadow");
+    }
+    camera.position.x=.125f;
+    render(true);
+    renderer.begin_graph();
+    renderer.graph().import_resource(atlas,*renderer.resource_description(atlas));
+    renderer.graph().add_pass("overwrite_shadow",{{atlas,ResourceUsage::DepthStencil}},{});
+    require(renderer.execute_graph(renderer.graph(),&error),error);
+    render(false);
+    render(true,false);
+    render(false);
+    ecs.get<TransformComponent>(blocker).local.position.x-=.1f;
+    render(false,false);
+    render(false);
+    require(renderer.update_buffer({vb,0,bytes(vertices,sizeof(vertices))}),renderer.last_error());
+    render(false);
+    require(renderer.update_buffer({ib,0,bytes(indices,sizeof(indices))}),renderer.last_error());
+    render(false);
+    auto desc=std::get<MaterialDesc>(*renderer.resource_description(cutout));
+    desc.name+="_updated";
+    require(renderer.update_material(cutout,desc),renderer.last_error());
+    render(false);
+    for (const auto &binding : desc.bindings) if (!binding.space && binding.slot==4) {
+        const auto params=std::get<BufferDesc>(*renderer.resource_description(binding.resource));
+        require(renderer.update_buffer({binding.resource,0,params.initialData}),renderer.last_error());
+        render(false);
+    }
+    ecs.get<LightComponent>(light).castsShadow=false;
+    render(false,true,0,false);
+    ecs.get<LightComponent>(light).castsShadow=true;
+    render(false);
+    ecs.get<LightComponent>(light).type=LightType::Point;
+    ecs.get<TransformComponent>(light).local.position.z=-2;
+    render(false,true,6);
+    render(true,true,6);
+    ecs.emplace<DeformedMeshHistory>(blocker,DeformedMeshHistory{vb});
+    render(false,true,6,false);
+    render(false,true,6,false);
+    pipeline.release(renderer);
+    require(!pipeline.shadow_reuse_stats().cacheable,"shadow cache survived release");
+    for (const auto resource : {vb,ib,target,mask}) renderer.destroy_resource(resource);
+}
+
 void standard_pipeline_lifecycle(Renderer& renderer) {
     StandardRenderPipeline pipeline;
     StandardRenderPipelineDesc description;
@@ -411,6 +609,47 @@ void standard_pipeline_lifecycle(Renderer& renderer) {
     require(pipeline.build(renderer,scene,target),pipeline.last_error());
     require(!pipeline.motion_vectors() && !renderer.resource_description(velocity),"unused motion target retained");
     pipeline.complete_frame(false);
+    // Exercise build_world itself. An image effect must not pull a page
+    // behind the camera into the caster list or bypass page-level rejection.
+    const PbrMeshVertex vertices[3]{};
+    const std::uint32_t indices[]{0, 1, 2};
+    const auto vb = renderer.create_buffer({sizeof(vertices), sizeof(PbrMeshVertex), true, false,
+                                            bytes(vertices, sizeof(vertices))});
+    const auto ib = renderer.create_buffer({sizeof(indices), 4, false, true, bytes(indices, sizeof(indices))});
+    const auto material = pipeline.create_material(renderer, PbrMaterialDesc{});
+    require(vb && ib && material, "custom stage test resources");
+    StaticMeshPageComponent page;
+    page.origin = {0, 0, -10};
+    page.detail = StaticMeshPage::build({{world.ecs().create(), {vb, ib, material, 3}}});
+    world.ecs().emplace<StaticMeshPageComponent>(world.ecs().create(), page);
+    const auto camera = make_render_view({}, {}, 1);
+    const auto checkExtraction = [&](SceneRequirement need, bool full) {
+        RenderPipelineStage effect{"filter", Stage::Custom};
+        effect.sceneRequirement = need;
+        RenderFeatureGraphExecutor filter;
+        filter.stage = Stage::Custom;
+        filter.name = "filter";
+        bool executed = false;
+        filter.record = [&](IRenderBackend &, const RenderPassContext &) { executed = true; };
+        require(pipeline.set_stages({{"scene", Stage::Opaque}, effect, {"display", Stage::ToneMap},
+                                     {"screen", Stage::Present}}, {filter}), pipeline.last_error());
+        renderer.begin_graph();
+        require(pipeline.build_world(renderer, world, target, 1.f / 60.f, &camera), pipeline.last_error());
+        const auto &visible = pipeline.world_scene();
+        require(visible.meshes().empty() && visible.stats().staticCandidates == unsigned(full) &&
+                    visible.stats().rejectedPages == unsigned(!full) &&
+                    visible.shadow_meshes().size() == unsigned(full),
+                "custom stage selected the wrong extraction scope");
+        const bool done = renderer.execute_graph(renderer.graph(), &error);
+        pipeline.complete_frame(done);
+        require(done && executed, "custom stage did not execute: " + error);
+    };
+    checkExtraction(SceneRequirement::Automatic, false);
+    checkExtraction(SceneRequirement::Full, true);
+    checkExtraction(SceneRequirement::Images, false);
+    require(pipeline.set_stages({}), pipeline.last_error());
+    renderer.destroy_resource(vb);
+    renderer.destroy_resource(ib);
     require(!pipeline.resize(renderer,0,32) && pipeline.scene_color().id==original.id,"failed resize discarded working targets");
     require(pipeline.resize(renderer,32,32) && pipeline.scene_color().id!=original.id,"standard targets did not resize");
     const auto resized=pipeline.scene_color();
@@ -430,6 +669,100 @@ std::vector<std::uint8_t> half_pixels(unsigned size,std::array<std::uint16_t,4> 
     for (unsigned i=0;i<size*size;++i) std::memcpy(result.data()+i*8,pixel.data(),8);
     return result;
 }
+// A page contains 256 distinct object matrices. Exercise its first and last
+// ranges, page rollover and a material switch with another frame still queued.
+void queued_object_pixels(Renderer &renderer, bool instanced) {
+    PbrMaterialLibrary library;
+    require(library.initialize(renderer), library.last_error());
+    PbrMaterialDesc desc;
+    desc.doubleSided = true;
+    desc.baseColorFactor = {0, 0, 0, 1};
+    desc.emissiveFactor = {2, 0, 0};
+    desc.instanced = instanced;
+    const auto red = library.create_material(renderer, desc);
+    desc.instanced = false; // End the instance run with a conventional uniform page.
+    desc.emissiveFactor = {0, 2, 0};
+    const auto green = library.create_material(renderer, desc);
+    require(red && green, library.last_error());
+    const PbrMeshVertex vertices[]{{{-.16f,-.6f,0},{0,1},{0,0,-1}},
+                                   {{0,.6f,0},{.5f,0},{0,0,-1}},
+                                   {{.16f,-.6f,0},{1,1},{0,0,-1}}};
+    const std::uint16_t indices[]{0, 0, 1, 2};
+    const auto vb = renderer.create_buffer({sizeof(vertices),sizeof(PbrMeshVertex),true,false,
+                                             bytes(vertices,sizeof(vertices))});
+    const auto ib = renderer.create_buffer({sizeof(indices),sizeof(indices[0]),false,true,bytes(indices,sizeof(indices))});
+    require(vb && ib, renderer.last_error());
+    const TextureDesc color{64, 32, 1, 1, "rgba16f", true};
+    const TextureDesc z{64, 32, 1, 1, "d24s8"};
+    const ResourceHandle targets[]{renderer.create_texture(color), renderer.create_texture(color)};
+    const auto velocity = renderer.create_texture(color);
+    MotionVectorRenderer motion;
+    PreviousObjectTransforms previous;
+    require(motion.initialize(renderer), motion.last_error());
+    const auto depth = renderer.create_depth_stencil(z);
+    shinkou::World world;
+    auto &ecs = world.ecs();
+    std::vector<shinkou::Entity> entities;
+    for (unsigned i = 0; i < 258; ++i) {
+        const auto entity = ecs.create();
+        entities.push_back(entity);
+        TransformComponent pose;
+        pose.local.position = {5.f + float(i), 0, .5f};
+        ecs.emplace<TransformComponent>(entity, pose);
+        MeshRendererComponent mesh{vb, ib, i < 257 ? red : green, 3};
+        mesh.firstIndex = 1;
+        ecs.emplace<MeshRendererComponent>(entity, mesh);
+    }
+    ForwardRenderer forward;
+    RenderScene scene;
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        const unsigned slot = frame % 2;
+        const unsigned visible[]{0, 255, 256, 257};
+        for (unsigned i = 0; i < 4; ++i)
+            ecs.get<TransformComponent>(entities[visible[i]]).local.position.x =
+                -.75f + .5f * float(slot ? 3 - i : i);
+        renderer.begin_graph();
+        scene.extract(world, renderer);
+        auto &graph = renderer.graph();
+        forward.build_depth(renderer, graph, scene, scene.view(), library.shadow_pipeline(), depth, z, &library);
+        forward.build(renderer, scene, targets[slot], color, depth, z, {}, &graph, nullptr, true);
+        require(graph.passes().size() == 2, "forward material batches split the render target");
+        graph.import_texture(velocity, color);
+        if (instanced && frame == 7)
+            previous.erase(entities[255]);
+        require(motion.record(renderer, graph, scene, scene.view(), scene.view().viewProjection,
+                              previous, frame != 0, velocity, depth), motion.last_error());
+        for (const auto &mesh : scene.meshes())
+            previous[mesh.entity] = mesh.transform;
+        std::string error;
+        require(renderer.execute_graph(graph, &error), error);
+        const unsigned expected = instanced ? 2 : 258;
+        require(graph.pass_timings().size() == 4 && graph.pass_timings()[0].drawCalls == expected &&
+                graph.pass_timings()[1].drawCalls == expected && graph.pass_timings()[3].drawCalls == expected,
+                "missing depth, surface or motion draws");
+    }
+    for (unsigned slot = 0; slot < 2; ++slot)
+        for (unsigned x = 0; x < 4; ++x) {
+            const auto pixel = hdr_pixel(renderer, targets[slot], 8 + x * 16, 16);
+            const unsigned channel = x == (slot ? 0u : 3u) ? 1u : 0u;
+            require(std::abs(pixel[channel] - 2.f) < .01f && pixel[1 - channel] < .01f,
+                    "queued 16-bit indexed draw used the wrong object matrix, material or index range");
+            if (slot == 1) {
+                const auto v = hdr_pixel(renderer, velocity, 8 + x * 16, 16);
+                if (instanced && x == 2)
+                    require(v[3] == 0 && v[0] == 0, "a new instance inherited another object's motion");
+                else
+                    require(v[3] > .5f && std::abs(v[0] - (.75f - .5f * float(x))) < .002f,
+                            "queued object motion history used the wrong range");
+            }
+        }
+    forward.release(renderer);
+    motion.release(renderer);
+    library.release(renderer);
+    for (auto handle : {vb, ib, targets[0], targets[1], depth, velocity})
+        renderer.destroy_resource(handle);
+}
+
 void display_and_scaling(Renderer &renderer, bool dlss, AntiAliasing provider) {
     const bool external = provider != AntiAliasing::Default;
     const bool upscale = dlss || external;
@@ -885,35 +1218,63 @@ void custom_stage_order_pixels(Renderer& renderer) {
     auto output=hdr;output.initialData.clear();const auto target=renderer.create_texture(output);
     TextureDesc z;z.width=z.height=8;z.format="d24s8";const auto depth=renderer.create_depth_stencil(z);
     BuiltinRenderFeatures images;require(images.initialize(renderer,"rgba16f"),images.last_error());
-    for (unsigned reverse=0;reverse<2;++reverse) {
-        renderer.begin_graph();RenderFeatureGraphDesc desc;
-        desc.capabilities=renderer.capabilities();desc.width=desc.height=8;desc.lighting.binning.mode=LightBinningMode::Tiles;
-        desc.sceneColor=source;desc.sceneColorDescription=hdr;desc.depthTarget=depth;desc.depthDescription=z;
-        desc.presentTarget=target;desc.presentDescription=output;
-        desc.stages={{"gain",Stage::Custom},{"bias",Stage::Custom},{"screen",Stage::Present}};
-        if (reverse) std::swap(desc.stages[0],desc.stages[1]);
-        for (unsigned index=0;index<2;++index) {
-            RenderFeatureGraphExecutor executor;executor.stage=Stage::Custom;executor.name=index==0?"gain":"bias";
-            executor.prepare=[=](auto& graph,const auto& contract) {
-                graph.import_resource(pipeline,pso);graph.import_resource(sampler,linear);
-                const float parameters[]{index==0?2.0f:1.0f,1,1,1,index==0?0.0f:.25f,0,0,0};
-                BufferDesc buffer;buffer.size=sizeof(parameters);buffer.stride=16;buffer.uniformBuffer=true;buffer.initialData=bytes(parameters,sizeof(parameters));
-                const auto constants=graph.create_buffer(buffer);
-                const auto material=graph.create_material({contract.name,pipeline,{{"Source",contract.inputs.front().handle,DescriptorType::Texture,0},
-                    {"LinearClamp",sampler,DescriptorType::Sampler,1},{"Transform",constants,DescriptorType::UniformBuffer,4}},false});
-                RenderFeatureGraphCommands commands;commands.accesses={{pipeline,ResourceUsage::ShaderRead},{sampler,ResourceUsage::ShaderRead},
-                    {constants,ResourceUsage::UniformBuffer},{material,ResourceUsage::ShaderRead}};
-                commands.recordCommands=[material](auto& list,const auto&){list.bind_material(material);list.draw_sprite({});};
-                return commands;
-            };
-            desc.executors.push_back(std::move(executor));
+    // Keep the transient test on every backend. On DX11, also update two
+    // different destinations from the same upload stream before either draw.
+    // Exercise native padding, the stream limit and the large-buffer fallback.
+    std::vector<unsigned> sizes{0};
+    if (api==BackendApi::DirectX11) sizes={0,32,33,1024,1025};
+    else sizes={0,32,1024};
+    for (auto size:sizes) {
+        ResourceHandle uniforms[2]{};
+        BufferDesc persistent;
+        if (size) {
+            persistent.size=size; persistent.stride=16; persistent.uniformBuffer=true;
+            for (auto& uniform:uniforms) {
+                uniform=renderer.create_buffer(persistent);
+                require(bool(uniform),renderer.last_error());
+            }
         }
-        require(images.install(desc),"custom pipeline image programs");
-        const auto plan=RenderFeatureGraphBuilder::build(renderer.graph(),desc);require(plan.valid,plan.error);
-        std::string error;require(renderer.execute_graph(renderer.graph(),&error),error);
-        if (renderer.capabilities().supportsTextureReadback)
-            require(std::abs(hdr_pixel(renderer,target,4,4)[0]-(reverse?.5f:.25f))<.002f,
-                "custom pipeline reordering did not change native output pixels");
+        for (unsigned reverse=0;reverse<2;++reverse) {
+            renderer.begin_graph();RenderFeatureGraphDesc desc;
+            desc.capabilities=renderer.capabilities();desc.width=desc.height=8;desc.lighting.binning.mode=LightBinningMode::Tiles;
+            desc.sceneColor=source;desc.sceneColorDescription=hdr;desc.depthTarget=depth;desc.depthDescription=z;
+            desc.presentTarget=target;desc.presentDescription=output;
+            desc.stages={{"gain",Stage::Custom},{"bias",Stage::Custom},{"screen",Stage::Present}};
+            if (reverse) std::swap(desc.stages[0],desc.stages[1]);
+            for (unsigned index=0;index<2;++index) {
+                RenderFeatureGraphExecutor executor;executor.stage=Stage::Custom;executor.name=index==0?"gain":"bias";
+                const float parameters[]{index==0?2.0f:1.0f,1,1,1,index==0?0.0f:.25f,0,0,0};
+                auto buffer=persistent;
+                buffer.size=size?size:sizeof(parameters);buffer.stride=16;buffer.uniformBuffer=true;
+                buffer.initialData=bytes(parameters,sizeof(parameters));
+                buffer.initialData.resize(buffer.size);
+                // Swap the destinations on the second graph to check that
+                // previous contents cannot survive a same-sized replacement.
+                const auto uniform=uniforms[index^reverse];
+                if (uniform)
+                    require(renderer.update_buffer({uniform,0,buffer.initialData}),renderer.last_error());
+                executor.prepare=[=](auto& graph,const auto& contract) {
+                    graph.import_resource(pipeline,pso);graph.import_resource(sampler,linear);
+                    if (uniform) graph.import_resource(uniform,buffer);
+                    const auto constants=uniform?uniform:graph.create_buffer(buffer);
+                    const auto material=graph.create_material({contract.name,pipeline,{{"Source",contract.inputs.front().handle,DescriptorType::Texture,0},
+                        {"LinearClamp",sampler,DescriptorType::Sampler,1},{"Transform",constants,DescriptorType::UniformBuffer,4}},false});
+                    RenderFeatureGraphCommands commands;commands.accesses={{pipeline,ResourceUsage::ShaderRead},{sampler,ResourceUsage::ShaderRead},
+                        {constants,ResourceUsage::UniformBuffer},{material,ResourceUsage::ShaderRead}};
+                    commands.recordCommands=[material](auto& list,const auto&){list.bind_material(material);list.draw_sprite({});};
+                    return commands;
+                };
+                desc.executors.push_back(std::move(executor));
+            }
+            require(images.install(desc),"custom pipeline image programs");
+            const auto plan=RenderFeatureGraphBuilder::build(renderer.graph(),desc);require(plan.valid,plan.error);
+            std::string error;require(renderer.execute_graph(renderer.graph(),&error),error);
+            if (renderer.capabilities().supportsTextureReadback)
+                require(std::abs(hdr_pixel(renderer,target,4,4)[0]-(reverse?.5f:.25f))<.002f,
+                    "custom pipeline reordering did not change native output pixels");
+        }
+        for (auto uniform:uniforms)
+            if (uniform) renderer.destroy_resource(uniform);
     }
     images.release(renderer);
     for (auto handle:{pipeline,sampler,source,target,depth,pixel,vertex}) renderer.destroy_resource(handle);
@@ -948,7 +1309,10 @@ int main(int argc,char** argv) {
         if (dlss)
             return 0;
         pbr_material_pixels(renderer);
+        queued_object_pixels(renderer, false);
+        queued_object_pixels(renderer, true);
         shadowed_scene(renderer);
+        shadow_reuse(renderer);
         standard_pipeline_lifecycle(renderer);
         motion_vector_history(renderer);
         animated_surface_pixels(renderer);

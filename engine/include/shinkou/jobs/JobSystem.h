@@ -8,9 +8,9 @@
 //     shared overflow queue instead, so the common path never allocates.
 //   * Jobs are recycled through a chunked pool. After the first refill a job
 //     submission performs no heap allocation and no global lock.
-//   * Blocking waits always *help*: a thread that waits on a counter runs
-//     pending jobs while it waits. Nested waits therefore cannot deadlock, and
-//     a single-worker system still makes progress.
+//   * Normal waits help with pending jobs. wait_for_workers keeps external
+//     submission threads out of the queue. Workers still help nested waits,
+//     including on a single-worker pool.
 //
 // Contracts (violating these is undefined behaviour):
 //   * A Counter must outlive every job attached to it.
@@ -164,6 +164,11 @@ class JobSystem final {
     // calling thread runs pending jobs. Exceptions are not rethrown here; use
     // take_exception() if the jobs were submitted with submit().
     void wait(Counter &counter);
+
+    // External callers wait without executing jobs. Pool workers still help
+    // nested submissions so a single worker can make progress. Use only when
+    // workers can complete the batch independently of the waiting caller.
+    void wait_for_workers(Counter &counter);
 
     // Runs at most `maxJobs` pending jobs on the calling thread and returns how
     // many it executed. Intended for frame budgeting in a main loop.

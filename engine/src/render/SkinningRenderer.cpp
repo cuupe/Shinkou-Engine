@@ -402,7 +402,7 @@ bool SkinningRenderer::record(Renderer &renderer, Instance &state, ResourceHandl
 
 bool SkinningRenderer::extract(Renderer &renderer, const World &world, RenderScene &scene,
                                float aspectRatio, const RenderView *overrideView,
-                               bool includeOffscreen) {
+                               bool includeOffscreen, const RasterExtraction *raster) {
     error_.clear();
     if (pending_)
         return fail("complete the pending skinning frame before extracting again");
@@ -423,7 +423,7 @@ bool SkinningRenderer::extract(Renderer &renderer, const World &world, RenderSce
     }
     worldId_ = instances_.empty() ? 0 : world.instance_id();
     scene.extract_impl(world, renderer, aspectRatio, overrideView,
-                       instances_.empty() ? nullptr : this);
+                       instances_.empty() ? nullptr : this, raster);
     pending_ = true;
     const auto schedule = [&](Entity entity, ResourceHandle output) {
         auto &state = instances_.at(entity);
@@ -434,7 +434,9 @@ bool SkinningRenderer::extract(Renderer &renderer, const World &world, RenderSce
         }
         return true;
     };
-    if (includeOffscreen) {
+    // A split ray scene always includes off-camera geometry, even when the
+    // caller disables off-camera shadow work for the raster view.
+    if (includeOffscreen || (raster && raster->rayScene)) {
         for (const auto &[entity, output] : scene.skinnedCasters_)
             if (!schedule(entity, output))
                 return false;

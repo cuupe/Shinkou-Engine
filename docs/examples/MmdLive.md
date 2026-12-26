@@ -131,7 +131,23 @@ cmake --build out/build/mingw-debug --target shinkou_mmd_live --parallel 2
 
 四个示例 PMX 的原生软体数均为零。播放器基于裙骨、后摆骨及蒙皮权重识别可动区域，使用 `shinkou_physics` 的 `ClothSurface` 执行表面约束。先做骨骼动画、刚体求解与蒙皮，再根据腰部固定点、惯性、重力、边长和身体胶囊修正衣料。髋部半径根据绑定姿态的腿部顶点估计。开启裙摆避让时，裙骨刚体相对动画姿势的附加摆角上限约为 12°。在骨盆坐标中计算前裙到大腿切线的角度差，只补足接触所需的转角。已经离开大腿的点保持原有摆动，腰线和侧边逐渐减弱修正。对能从材质名识别的内衬、外裙和饰品设置不同接触厚度，并保留独立的接缝节点。碰撞及法线修正后的同一份网格用于阴影、光栅与 DXR。按 P 切换物理，`--no-cloth` 可单独关闭布料求解并保留刚体动画。
 
-通用接口在加载后调用 `set_physics_enabled(true)` 和 `set_cloth_enabled(true)`。PMX 2.1 读取三角软体的材质、固定点、刚体锚点和模拟参数。当前以引擎自己的衣料模型求解，未逐项复现 Bullet 的空气动力学、簇参数、绳索、软体间碰撞或布料自碰撞。身体代理使用标准 MMD 腿和手部骨骼。大幅跳转会重置惯性。日志中的 `inside_before/after` 累计每帧可动节点和身体胶囊的穿入对数，`depth_before/after` 为最大穿入深度，单位为模型单位。该指标无法判断衣料层之间或三角面内部的穿透。`cloth_sum_ms` 是所有角色衣料耗时之和，已包含在动画耗时内。
+通用接口在加载后调用 `set_physics_enabled(true)` 和 `set_cloth_enabled(true)`。PMX 2.1 读取三角软体的材质、固定点、刚体锚点和模拟参数。当前以引擎自己的衣料模型求解，未逐项复现 Bullet 的空气动力学、簇参数、绳索或软体间碰撞。身体代理使用标准 MMD 腿和手部骨骼。大幅跳转会重置惯性。日志中的 `inside_before/after` 累计每帧可动节点和身体胶囊的穿入对数，`depth_before/after` 为最大穿入深度，单位为模型单位。该指标无法判断衣料层之间或三角面内部的穿透。`cloth_sum_ms` 是所有角色衣料耗时之和，已包含在动画耗时内。
+
+需要处理裙摆折叠或同一角色衣料层之间的接触时，可在上述两个开关开启后调用 `player.set_cloth_self_collision_enabled(true)`。该选项默认关闭，切换时重置布料惯性。求解器用空间哈希查找顶点附近的三角面，排除同一面及直接相邻的顶点，按两侧厚度和可动权重分配修正量。自碰撞在身体胶囊修正之前执行，固定点保持原位。长条三角形的边可能在中段交叉，此时用 `player.set_cloth_self_collision_enabled(true, true)` 加开边与边检测。
+
+采样后，`player.physics_stats()` 中的 `clothSelfCandidates` 统计进入精确检测的点面配对次数，`clothSelfContacts` 统计实际修正次数，`clothSelfDepth` 记录修正前的最大重叠深度，单位为模型单位。边与边的对应指标为 `clothSelfEdgeCandidates`、`clothSelfEdgeContacts`、`clothSelfEdgeDepth`。可用 `shinkou_physics_benchmarks --cloth-self` 对比对折布和交叉边在开关前后的间距与单步耗时。
+
+默认只检测采样位置。快速踢腿、挥臂或衣摆在两次采样间穿过另一层时，调用 `player.set_cloth_continuous_collision_enabled(true)` 开启连续碰撞检测（CCD）。它检测运动中的身体胶囊，并对已经开启的点面、边边自碰撞做扫掠。切换选项、倒退或大幅跳转后，从新姿态开始记录运动。每个子步按端点线性插值，保留接触切向位移。快速旋转的弧线、厚度变化很大的局部擦碰以及多层同时挤压仍可能产生残余穿透。
+
+`player.physics_stats().clothCcd` 中的 `candidates` 为连续检测候选次数，`capsuleContacts`、`faceContacts`、`edgeContacts` 分别统计三类连续修正。`firstTime` 是一次采样间隔内最早修正的归一化时刻，0 代表起点，1 表示没有提前命中。运行 `shinkou_physics_benchmarks --cloth-ccd` 可比较三类高速穿越的修正次数、最早命中时刻、带符号间距和每步耗时。
+
+### 多层衣料受挤压时
+
+身体胶囊把外裙压回内衬时，单次修正一个接触可能让另一处重新穿入。可在开启衣料、自碰撞后调用 `player.set_cloth_contact_refinement_enabled(true, 32)`。该功能默认关闭。开启后默认最多追加 24 轮，达到容差就会提前停止。第二个参数可设为 0 到 64，设为 0 仅测量原有结果。求解器保留固定点，按照各顶点的可动权重分配位移，联合检查身体胶囊、点面、可选边边以及本子步的连续接触。启用时不自动打开自碰撞或 CCD。
+
+采样后检查 `player.physics_stats().clothLayers`。仅 `measured` 为真时有有效测量。最后一个子步的 `initialDepth` 和 `depth` 分别给出追加迭代前及最终的最大剩余穿入深度，包含两侧接触厚度。实际轮数为 `passes`。第三个参数是相对于布料允许位移的容差，默认取其万分之一，换算后的模型空间值为 `tolerance`。`converged()` 表示最大剩余深度不超过此值。`capsulePairs`、`facePairs`、`edgePairs` 和 `sweepPairs` 分别记录超差的约束数，同一接触可能同时违反几何间距和连续碰撞方向约束。
+
+两侧夹缝小于布料所需厚度或固定点冲突时，可能无法同时满足所有约束。若继续投影和折中都没有改善，求解器保留较好的姿态并置 `stalled`。达到预算也可能留下残余。使用 `shinkou_physics_benchmarks --cloth-layers` 比较单层和五层压缩，`budget=-1` 表示关闭，`min_signed_gap` 为相邻层最小带符号距离，负数表示层序反转。
 
 `shinkou_cloth_tests --bench` 可复测 4096 个节点的布料约束。`shinkou_mmd_cloth_tests` 使用临时合成模型，检查 PMX 2.1 锚点、固定点、非法引用、重力、开关及屈腿后前裙的接触与跳转。三人舞近景可从 43.8 秒起播，检查 44.67 秒附近的下摆与袖口阴影。公共 C++ 类型布局已变化，请一起重新编译调用模块。
 

@@ -21,7 +21,14 @@ float3 shade_anime(float3 albedo, float3 n, float3 v, float3 world, uint count) 
     float3 kick = 0;
     float shadow = 1;
     bool found = false;
+#ifndef SHINKOU_LINEAR_LIGHTS
+    LightMask mask = surface_light_mask(world,count);
+#endif
     [loop] for (uint i=0; i<count; ++i) {
+#ifndef SHINKOU_LINEAR_LIGHTS
+        i = next_light(mask,i);
+        if (i>=count) break;
+#endif
         LightData l = lights[i];
         float3 radiance = max(l.colorIntensity.rgb*l.colorIntensity.w,0);
         if (l.position.w < 0.5) {
@@ -37,7 +44,7 @@ float3 shade_anime(float3 albedo, float3 n, float3 v, float3 world, uint count) 
             float3 delta = l.position.xyz - world;
             float r2 = max(dot(delta,delta),1e-4);
             float range = max(.001,l.parameters.x);
-            if (r2>=range*range) continue;
+            if (r2>=range*range || dot(n,delta)<=0) continue;
             float3 dir = delta*rsqrt(r2);
             float ratio = saturate(r2/(range*range));
             float edge = (1-ratio*ratio)*(1-ratio*ratio);
@@ -48,8 +55,11 @@ float3 shade_anime(float3 albedo, float3 n, float3 v, float3 world, uint count) 
             }
             float facing = dot(n,dir);
             if (edge<=0 || facing<=0) continue;
-            if (l.position.w>1.5 && l.parameters.z>.5)
-                edge *= spot_visibility(spot_slot(i),world,1-saturate(facing));
+            if (l.parameters.z>.5) {
+                uint slot = spot_slot(i);
+                if (l.position.w<1.5) slot += cube_face(-dir);
+                edge *= spot_visibility(slot,world,1-saturate(facing));
+            }
             float3 incident = radiance * (edge/r2);
             float wrap = smoothstep(0,.18,facing)*(.72*facing+.28);
             accent += incident * wrap * (.55+.45*smoothstep(.01,.15,facing));

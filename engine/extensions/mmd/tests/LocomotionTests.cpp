@@ -365,7 +365,7 @@ void skin_palette() {
         v.normal = {1, .25f, .5f};
         v.uv = {.5f, .75f};
         v.bones = {0, 1, 2, 3};
-        switch (i % 8) {
+        switch (i % 12) {
         case 0:
             break; // No influences.
         case 1:
@@ -400,6 +400,26 @@ void skin_palette() {
             v.bones = {2, 3, -1, -1};
             v.weights = {.35f, .65f};
             break;
+        case 8:
+            v.deform = 2;
+            v.bones = {-1, 2, -1, 3};
+            v.weights = {0, .3f, 0, .4f}; // Keep non-unit weights exactly as supplied.
+            break;
+        case 9:
+            v.deform = 2;
+            v.bones = {3, 1, 0, -1};
+            v.weights = {.125f, .25f, .625f};
+            break;
+        case 10:
+            v.deform = 3; // Degenerate SDEF falls back to linear skinning.
+            v.bones = {-1, 3, -1, -1};
+            v.weights = {0, 1};
+            break;
+        case 11:
+            v.bones = {3, -1, -1, -1};
+            v.weights = {1};
+            v.normal = {};
+            break;
         }
     }
     model.morphs.resize(1);
@@ -426,6 +446,9 @@ void skin_palette() {
     }
     for (size_t i = 0; i < serial.size(); ++i) {
         const auto ref = reference_bdef(model.vertices[i], joints);
+        check(math::LengthSquared(serial[i].position - parallel[i].position) == 0 &&
+                  math::LengthSquared(serial[i].normal - parallel[i].normal) == 0,
+              "BDEF worker ranges give identical output");
         for (const auto *v : {&serial[i], &parallel[i]})
             check(near(v->position, ref.position) && near(v->normal, ref.normal) &&
                       v->uv.x == ref.uv.x && v->uv.y == ref.uv.y,
@@ -443,6 +466,7 @@ void real() {
         throw std::runtime_error(error);
     mmd::MotionPlayer skin;
     auto motions = import_anbi(DefaultMotions, skin.bind_model(model));
+    skin.set_skirt_collision(true);
     std::cout << model.name << " " << model.bones.size() << " bones " << model.vertices.size()
               << " vertices\n";
     std::vector<render::PbrMeshVertex> vertices, parallel;

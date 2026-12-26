@@ -17,6 +17,7 @@ class SkinnedCloth {
     struct Anchor { unsigned node, body; Vec offset; };
     struct Source { unsigned vertex,node; };
     Surface cloth_;
+    bool selfEdges_{};
     std::vector<Source> mapping_;
     std::vector<unsigned> triangles_;
     std::vector<Anchor> anchors_;
@@ -26,6 +27,25 @@ class SkinnedCloth {
   public:
     bool active() const { return cloth_.edges()!=0; }
     void reset() { cloth_.reset(); }
+    void set_contact_refinement_enabled(bool enabled, unsigned passes, float tolerance) noexcept {
+        cloth_.set_contact_refinement_enabled(enabled, passes, tolerance);
+    }
+    bool set_continuous_collision_enabled(bool enabled) noexcept {
+        if (cloth_.continuous_collision_enabled() == enabled)
+            return false;
+        cloth_.set_continuous_collision_enabled(enabled);
+        cloth_.reset();
+        return true;
+    }
+    bool set_self_collision_enabled(bool enabled, bool includeEdges) noexcept {
+        if (enabled == cloth_.self_collision_enabled() && selfEdges_ == includeEdges)
+            return false;
+        selfEdges_ = includeEdges;
+        cloth_.set_self_collision_enabled(enabled);
+        cloth_.set_self_edge_collision_enabled(includeEdges);
+        cloth_.reset();
+        return true;
+    }
     void bind(const PmxModel &model,const std::vector<float> &weights,float radius) {
         scale_ = radius>math::Epsilon ? radius : 1;
         std::vector<float> free = weights, margin(free.size(),scale_*.052f);
@@ -120,6 +140,17 @@ class SkinnedCloth {
         stats.clothContacts=r.contacts;
         stats.clothInsideBefore=r.insideBefore;
         stats.clothInsideAfter=r.insideAfter;
+        stats.clothSelfCandidates = r.selfCandidates;
+        stats.clothSelfContacts = r.selfContacts;
+        stats.clothSelfDepth = r.selfDepth;
+        stats.clothSelfEdgeCandidates = r.selfEdgeCandidates;
+        stats.clothSelfEdgeContacts = r.selfEdgeContacts;
+        stats.clothSelfEdgeDepth = r.selfEdgeDepth;
+        stats.clothCcd = {r.ccdCandidates, r.ccdCapsuleContacts, r.ccdFaceContacts,
+                          r.ccdEdgeContacts, r.ccdFirstTime};
+        const auto &l = r.layers;
+        stats.clothLayers = {l.measured, l.stalled, l.passes, l.capsulePairs, l.facePairs,
+                             l.edgePairs, l.sweepPairs, l.initialDepth, l.depth, l.tolerance};
         stats.penetrationBefore=r.depthBefore;
         stats.penetrationAfter=r.depthAfter;
         // Area-weighted smooth normals, preserving the authored side on

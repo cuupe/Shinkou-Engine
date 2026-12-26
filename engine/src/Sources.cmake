@@ -88,9 +88,9 @@ target_sources(shinkou_engine PRIVATE
     engine/src/editor/viewport/EditorWorldViewport.cpp
     engine/src/editor/viewport/RenderView.cpp
     engine/src/input/InputSystem.cpp
-    engine/src/jobs/JobSystem.cpp
     engine/src/math/MathParallel.cpp
     engine/src/network/NetworkSystem.cpp
+    engine/src/platform/FrameThread.cpp
     engine/src/platform/Window.cpp
     engine/src/profile/Profiler.cpp
     engine/src/reflection/EngineReflection.cpp
@@ -99,12 +99,15 @@ target_sources(shinkou_engine PRIVATE
     engine/src/render/AdvancedRenderFeatures.cpp
     engine/src/render/Backends.cpp
     engine/src/render/BuiltinRenderFeatures.cpp
+    engine/src/render/ScreenEffects.cpp
     engine/src/render/BuiltinShaders.cpp
     engine/src/render/DescriptorAllocator.cpp
     engine/src/render/GpuFeatures.cpp
     engine/src/render/GpuMemoryAllocator.cpp
     engine/src/render/GraphicsSettings.cpp
     engine/src/render/LightingPipeline.cpp
+    engine/src/render/LightmapBake.cpp
+    engine/src/render/OfflineRender.cpp
     engine/src/render/MotionVectorRenderer.cpp
     engine/src/render/PbrMaterials.cpp
     engine/src/render/PbrRenderPipeline.cpp
@@ -121,15 +124,19 @@ target_sources(shinkou_engine PRIVATE
     engine/src/render/RenderGraph.cpp
     engine/src/render/RenderGraphScheduler.cpp
     engine/src/render/RenderScene.cpp
+    engine/src/render/StaticMeshPage.cpp
+    engine/src/render/StaticPageStreamer.cpp
     engine/src/render/Renderer.cpp
     engine/src/render/RendererDiagnosticsService.cpp
     engine/src/render/ShaderCompiler.cpp
     engine/src/render/ShaderPipelineLibrary.cpp
     engine/src/render/SkinningRenderer.cpp
     engine/src/render/SkyRenderer.cpp
+    engine/src/render/Particles3D.cpp
     engine/src/render/StandardRenderPipeline.cpp
     engine/src/render/TextureBackendMapping.cpp
     engine/src/render/TextureModel.cpp
+    engine/src/render/TextureStreaming.cpp
     engine/src/render/backends/DirectX11Backend.cpp
     engine/src/render/backends/DirectX12Backend.cpp
     engine/src/render/backends/DxrLighting.cpp

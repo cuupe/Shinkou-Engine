@@ -7,6 +7,7 @@
 #include "SceneInput.h"
 #include "shinkou/jobs/JobSystem.h"
 #include "shinkou/mmd/Motion.h"
+#include "shinkou/platform/FrameThread.h"
 #include "shinkou/platform/Window.h"
 #include "shinkou/ui/Performance.h"
 #include <algorithm>
@@ -27,6 +28,7 @@ struct Settings {
     fs::path motion{DefaultMotions};
     fs::path probe, trace;
     bool dynamics{true}, benchmark{};
+    int benchmarkHz{60};
     void parse(int argc, wchar_t **args) {
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = args[i];
@@ -48,7 +50,16 @@ struct Settings {
                 probe = args[i];
             else if (arg == L"--trace")
                 trace = args[i];
-            else
+            else if (arg == L"--benchmark-hz") {
+                const std::wstring rate = args[i];
+                if (rate.empty() || rate.size() > 4 ||
+                    rate.find_first_not_of(L"0123456789") != std::wstring::npos)
+                    throw std::runtime_error("Expected a numeric benchmark rate");
+                benchmarkHz = std::stoi(rate);
+                if (benchmarkHz < 60 || benchmarkHz > 1000)
+                    throw std::runtime_error("Benchmark rate must be between 60 and 1000 Hz");
+                benchmark = true;
+            } else
                 throw std::runtime_error("Unknown option");
         }
     }
@@ -196,7 +207,7 @@ struct Scene {
             throw std::runtime_error("Frame: " + pipeline.last_error() + renderer.last_error());
     }
     void submit() {
-        renderer.submit();
+        renderer.submit(&workers);
         pipeline.complete_frame(renderer.last_error().empty());
         if (!renderer.last_error().empty())
             throw std::runtime_error(renderer.last_error());
@@ -275,9 +286,11 @@ class FrameTrace {
     }
 };
 
-void benchmark(Scene &scene, const fs::path &folder, platform::Window &window) {
-    constexpr float dt = 1.f / 60;
-    constexpr int warmup = 90, count = 720;
+void benchmark(Scene &scene, const fs::path &folder, platform::Window &window, int hz) {
+    platform::FrameThreadScope frameThread;
+    frameThread.set_active(true);
+    const float dt = 1.f / hz;
+    const int warmup = hz * 3 / 2, count = hz * 12;
     FrameTrace trace(count);
     auto last = Clock::now();
     for (int frame = -warmup; frame < count; ++frame) {
@@ -285,7 +298,8 @@ void benchmark(Scene &scene, const fs::path &folder, platform::Window &window) {
         if (!window.is_open())
             throw std::runtime_error("Benchmark interrupted");
         Keys keys;
-        const int phase = frame < 0 ? 0 : frame % 360;
+        // The input timeline runs at 60 ticks/s regardless of render rate.
+        const int phase = frame < 0 ? 0 : (frame * 60 / hz) % 360;
         keys.w = phase < 100 || (phase >= 260 && phase < 310);
         keys.s = phase >= 100 && phase < 185;
         keys.run = phase < 160;
@@ -293,7 +307,7 @@ void benchmark(Scene &scene, const fs::path &folder, platform::Window &window) {
         keys.attack = phase >= 310;
         ui::ui_performance().begin_frame();
         const auto start = Clock::now();
-        scene.orbit.rotate(.003f, 0);
+        scene.orbit.rotate(.003f * (60.f / hz), 0);
         scene.orbit.update(dt);
         keys.cameraYaw = scene.orbit.yaw();
         scene.actor->tick(keys, dt);
@@ -389,7 +403,7 @@ void run(const Settings &settings) {
         if (!input.read(0).w)
             throw std::runtime_error("Missed short press");
         if (settings.benchmark)
-            benchmark(scene, settings.probe, window);
+            benchmark(scene, settings.probe, window, settings.benchmarkHz);
         else
             verify(scene, settings.probe);
         return;
@@ -406,6 +420,7 @@ void run(const Settings &settings) {
     scene.draw(0);
     title();
     FrameTrace trace(settings.trace.empty() ? 0 : 16384);
+    platform::FrameThreadScope frameThread;
     ShowWindow(hwnd, SW_SHOWNORMAL);
     auto last = Clock::now();
     while (window.is_open()) {
@@ -414,10 +429,12 @@ void run(const Settings &settings) {
             break;
         if (IsIconic(hwnd) || GetForegroundWindow() != hwnd || !window.width() ||
             !window.height()) {
+            frameThread.set_active(false);
             Sleep(32);
             last = Clock::now();
             continue;
         }
+        frameThread.set_active(!actor.paused());
         if (trace.enabled())
             ui::ui_performance().begin_frame();
         auto now = Clock::now();

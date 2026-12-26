@@ -18,6 +18,17 @@ class DxrExchange {
     UINT64 ready_{}, consumed_{};
     unsigned width_{}, height_{};
     bool unsupported_{};
+    // The producer's private fence covers the DX12 write only. A graph
+    // discarded before copy() never advances consumed_, so there is no
+    // hypothetical consumer to wait for when resizing or shutting down.
+    bool finish_consumer() noexcept {
+        if (!consumed_ || !timeline_)
+            return true;
+        if (timeline_->GetCompletedValue() < consumed_ &&
+            FAILED(timeline_->SetEventOnCompletion(consumed_, nullptr)))
+            return false;
+        return timeline_->GetCompletedValue() != UINT64_MAX;
+    }
 #if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
     Ptr<ID3D11Device> owner_;
     Ptr<ID3D11DeviceContext4> context_;
@@ -48,10 +59,15 @@ class DxrExchange {
 #endif
 
   public:
+    ~DxrExchange() { finish_consumer(); }
     bool prepare(ID3D12Device *device, unsigned w, unsigned h) {
 #if defined(__ID3D11Device5_INTERFACE_DEFINED__) && defined(__ID3D11DeviceContext4_INTERFACE_DEFINED__)
         if (unsupported_) return false;
         if (texture_ && width_==w && height_==h) return true;
+        if (!finish_consumer()) {
+            unsupported_ = true;
+            return false;
+        }
         opened_.Reset();
         texture_.Reset();
         D3D12_HEAP_PROPERTIES heap{};
@@ -109,7 +125,15 @@ class DxrExchange {
             desc.SampleDesc.Count!=1 || desc.ArraySize!=1 || desc.MipLevels!=1) return false;
         Ptr<ID3D11Device> target;
         dst->GetDevice(target.GetAddressOf());
-        if (!open(target.Get()) || FAILED(context_->Wait(fence_.Get(),ready_))) {
+        if (!open(target.Get())) {
+            unsupported_ = true;
+            return false;
+        }
+        // The producer often finishes while raster passes are recorded.
+        // Device removal also completes the fence, with a reserved sentinel.
+        const UINT64 completed = fence_->GetCompletedValue();
+        if (completed == UINT64_MAX ||
+            (completed < ready_ && FAILED(context_->Wait(fence_.Get(),ready_)))) {
             unsupported_ = true;
             return false;
         }

@@ -5,6 +5,7 @@
 
 namespace shinkou::render {
 class DxrLighting;
+struct OfflineSurface;
 struct RayLightingSettings {
     bool reflections{}, globalIllumination{}, denoise{true};
     RayPolicy policy{RayPolicy::RequireHardware};
@@ -32,13 +33,17 @@ struct RayLightingStats {
     std::string diagnostic;
     unsigned visibility{};
     bool gpuTransfer{};
+    bool reusedGeometry{}; // Retained ray inputs skipped triangle extraction and packing.
+    bool reusedIrradiance{}; // Retained world-space probes. indirect counts only new rays.
+    unsigned dynamicTriangles{};
+    bool reusedStaticBlas{}; // Updated only the moving part of a split scene.
 };
 // The reference integrator shares a shading model across CPU, DXR and Vulkan.
 // Both paths output linear HDR with camera depth in A.
 class RayLighting {
     std::shared_ptr<DxrLighting> realtime_;
-    RayScene geometry_;
-    std::vector<RayTriangle> triangles_;
+    struct ReferenceScene;
+    std::shared_ptr<ReferenceScene> reference_;
     std::unordered_map<std::uint64_t, PbrMaterialDesc> materials_;
     mutable RayLightingStats stats_;
 
@@ -49,6 +54,11 @@ class RayLighting {
     void set_material(ResourceHandle id, const PbrMaterialDesc &material) {
         materials_[id.id] = material;
     }
+    // Explicit CPU capture from extract() or RasterExtraction::rayScene.
+    // Uses registered opaque material factors only, without texture sampling.
+    // Reuse geometry to retain an unchanged BVH. Failure preserves both outputs.
+    bool snapshot_offline(const Renderer &, const RenderScene &, RayScene &geometry,
+                          std::vector<OfflineSurface> &surfaces, std::string &error) const;
     const RayLightingStats &stats() const noexcept;
     bool render(Renderer &, const RenderScene &, const RenderView &, const RayLightingSettings &,
                 unsigned width, unsigned height, unsigned frame, TextureDesc &output,

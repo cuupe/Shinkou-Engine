@@ -101,6 +101,28 @@ int main() {
     assert(!invalidPlan.valid && !invalidPlan.error.empty());
     assert(invalidGraph.passes().empty());
 
+    // A reset graph can lend its storage to a candidate. Failing after part of
+    // the graph has been populated must still leave the destination unchanged.
+    fallbackGraph.reset();
+    const auto generation = fallbackGraph.generation();
+    auto missingPresent = description;
+    missingPresent.executors.pop_back();
+    const auto partial = RenderFeatureGraphBuilder::build(fallbackGraph, missingPresent);
+    if (partial.valid || partial.error.empty() || !fallbackGraph.resources().empty() ||
+        !fallbackGraph.passes().empty() || fallbackGraph.generation() != generation)
+        return 1;
+    const auto rebuilt = RenderFeatureGraphBuilder::build(fallbackGraph, description);
+    if (!rebuilt.valid || fallbackGraph.execution_order() != graph.execution_order() ||
+        fallbackGraph.generation() != generation)
+        return 2;
+    const auto passCount = fallbackGraph.passes().size();
+    const auto resourceCount = fallbackGraph.resources().size();
+    const auto rejected = RenderFeatureGraphBuilder::build(fallbackGraph, invalid);
+    if (rejected.valid || fallbackGraph.passes().size() != passCount ||
+        fallbackGraph.resources().size() != resourceCount ||
+        fallbackGraph.execution_order() != graph.execution_order())
+        return 3;
+
     RenderFeatureGraphDesc customStages = description;
     customStages.postProcessStages.push_back({"custom_ssao", {}, {}, {}, 0, 1, false, 1.0f, 1.0f, {}, {}, 2, 3,
         false, 4, 0, {}, {}, 5, {}, {}, 6, PostProcessStageKind::SSAO, {}, {"opaque"}});

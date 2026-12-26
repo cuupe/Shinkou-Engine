@@ -18,9 +18,12 @@ class MotionVectorRenderer {
                             ResourceHandle target, ResourceHandle depth);
     ResourceHandle vertex_{}, fragment_{}, pipeline_{};
     ResourceHandle skinnedVertex_{}, skinnedPipeline_{};
+    ResourceHandle instancedVertex_{}, instancedPipeline_{};
+    ResourceHandle translationVertex_{}, translationPipeline_{};
     ResourceHandle backgroundVertex_{}, backgroundFragment_{}, backgroundPipeline_{}, sampler_{};
     std::string error_;
     bool ensure_skinned_pipeline(Renderer &renderer);
+    bool ensure_instanced_pipeline(Renderer &renderer, bool translation);
 
   public:
     bool initialize(Renderer &renderer);

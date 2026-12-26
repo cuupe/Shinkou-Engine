@@ -42,7 +42,7 @@ Entity EntityStore::create(Archetype &archetype) noexcept {
 
     std::uint8_t *base = chunk->bytes();
     for (const auto *info : archetype.infos()) {
-        if (info->tag)
+        if (!info->per_entity())
             continue;
         auto *destination = base + archetype.offset(info->id) + slot * info->size;
         std::memset(destination, 0, info->size);
@@ -53,6 +53,7 @@ Entity EntityStore::create(Archetype &archetype) noexcept {
     chunk->entities()[slot] = entity;
     table_[index] = {chunk, slot};
     ++aliveCount_;
+    ++entityLifetimeVersion_;
     return entity;
 }
 
@@ -77,8 +78,14 @@ void EntityStore::create_batch(Archetype &archetype, Entity *output, std::size_t
         chunk->count += rows - 1u;
         chunk->orderVersion += rows - 1u;
         archetype.entityCount_ += rows - 1u;
+        if (rows > 1u) {
+            if (!archetype.sharedTypes_.empty() && chunk->full())
+                archetype.unlink_partial(*chunk);
+            if (!archetype.enableableTypes_.empty())
+                chunk->initialize_enabled(first, rows);
+        }
         for (const auto *info : archetype.infos()) {
-            if (info->tag)
+            if (!info->per_entity())
                 continue;
             auto *destination = chunk->bytes() + archetype.offset(info->id) + first * info->size;
             std::memset(destination, 0, static_cast<std::size_t>(rows) * info->size);
@@ -101,6 +108,7 @@ void EntityStore::create_batch(Archetype &archetype, Entity *output, std::size_t
         written += rows;
         aliveCount_ += rows;
     }
+    ++entityLifetimeVersion_;
 }
 
 void EntityStore::destroy(Entity entity) noexcept {
@@ -113,6 +121,7 @@ void EntityStore::destroy(Entity entity) noexcept {
     ++versions_[entity.id];
     freeIndices_.push_back(entity.id);
     --aliveCount_;
+    ++entityLifetimeVersion_;
 }
 
 void EntityStore::clear() noexcept {
@@ -121,7 +130,7 @@ void EntityStore::clear() noexcept {
     const auto clearArchetype = [this](Archetype &archetype, bool keepOneChunk) {
         for (Chunk *chunk : archetype.chunks_) {
             for (const auto *info : archetype.infos()) {
-                if (info->tag || info->triviallyDestructible)
+                if (!info->per_entity() || info->triviallyDestructible)
                     continue;
                 info->destruct(chunk->bytes() + archetype.offset(info->id), chunk->count);
             }
@@ -139,6 +148,7 @@ void EntityStore::clear() noexcept {
         }
         archetype.entityCount_ = 0;
         archetype.firstPartialChunk_ = 0;
+        archetype.sharedPartial_.clear();
     };
     clearArchetype(*emptyArchetype_, true);
     for (auto *archetype : archetypeList_)
@@ -147,6 +157,7 @@ void EntityStore::clear() noexcept {
     freeIndices_.clear();
     nextIndex_ = 1;
     aliveCount_ = 0;
+    ++entityLifetimeVersion_;
     ++structureVersion_;
 }
 
@@ -226,15 +237,53 @@ Archetype &EntityStore::archetype_minus(Archetype &base, TypeId remove) {
     return target;
 }
 
-Chunk *EntityStore::acquire_slot(Archetype &archetype, std::uint32_t &index) noexcept {
+Chunk *EntityStore::acquire_shared(Archetype &archetype, const Chunk *source,
+                                   TypeId overrideId, const void *value) noexcept {
+    const auto key = archetype.shared_key(source, overrideId, value);
+    const auto desired = [&](const ComponentTypeInfo *info) {
+        if (info->id == overrideId)
+            return value;
+        const auto *part = source ? source->shared(info->id) : nullptr;
+        return part ? part : info->defaultValue();
+    };
+    const auto range = archetype.sharedPartial_.equal_range(key);
+    for (auto it = range.first; it != range.second; ++it) {
+        auto *candidate = it->second;
+        const auto matches = [&](const ComponentTypeInfo *info) {
+            return info->equals(candidate->shared(info->id), desired(info));
+        };
+        if (std::all_of(archetype.sharedTypes_.begin(), archetype.sharedTypes_.end(), matches)) {
+            if (candidate->count + 1 == candidate->capacity)
+                archetype.sharedPartial_.erase(it);
+            return candidate;
+        }
+    }
+    auto *chunk = allocator_.allocate(archetype);
+    for (const auto *info : archetype.sharedTypes_) {
+        auto *slot = chunk->bytes() + archetype.columns_[info->id].shared;
+        info->copy(slot, desired(info), 1);
+    }
+    archetype.add_chunk(chunk);
+    if (chunk->capacity > 1)
+        archetype.sharedPartial_.emplace(key, chunk);
+    ++structureVersion_;
+    return chunk;
+}
+
+Chunk *EntityStore::acquire_slot(Archetype &archetype, std::uint32_t &index, const Chunk *source,
+                                 TypeId overrideId, const void *value) noexcept {
     Chunk *chunk = nullptr;
     auto &chunks = archetype.chunks_;
-    for (std::size_t position = archetype.firstPartialChunk_; position < chunks.size();
-         ++position) {
-        if (!chunks[position]->full()) {
-            chunk = chunks[position];
-            archetype.firstPartialChunk_ = position;
-            break;
+    if (!archetype.sharedTypes_.empty()) {
+        chunk = acquire_shared(archetype, source, overrideId, value);
+    } else {
+        for (std::size_t position = archetype.firstPartialChunk_; position < chunks.size();
+             ++position) {
+            if (!chunks[position]->full()) {
+                chunk = chunks[position];
+                archetype.firstPartialChunk_ = position;
+                break;
+            }
         }
     }
     if (!chunk) {
@@ -244,22 +293,25 @@ Chunk *EntityStore::acquire_slot(Archetype &archetype, std::uint32_t &index) noe
         ++structureVersion_;
     }
     index = chunk->count++;
+    if (!archetype.enableableTypes_.empty() && !source)
+        chunk->initialize_enabled(index, 1);
     archetype.note_allocated();
-    ++chunk->orderVersion;
+    chunk->touch_structure();
     return chunk;
 }
 
 void EntityStore::release_slot(Chunk &chunk, std::uint32_t index) noexcept {
     const std::uint32_t last = chunk.count - 1u;
+    Archetype &archetype = *chunk.archetype;
     if (index != last) {
         std::uint8_t *base = chunk.bytes();
+        if (!archetype.enableableTypes_.empty())
+            chunk.transfer_enabled(chunk, last, index);
         for (const auto *info : chunk.archetype->infos()) {
-            if (info->tag)
+            if (!info->per_entity())
                 continue;
             const auto offset = chunk.archetype->offset(info->id);
-            info->copy(base + offset + index * info->size, base + offset + last * info->size, 1);
-            // copy constructs the replacement; the old last element must also
-            // be destroyed before its storage leaves the live range.
+            info->transfer(base + offset + index * info->size, base + offset + last * info->size);
             if (!info->triviallyDestructible)
                 info->destruct(base + offset + last * info->size, 1);
         }
@@ -267,9 +319,14 @@ void EntityStore::release_slot(Chunk &chunk, std::uint32_t index) noexcept {
         chunk.entities()[index] = moved;
         table_[moved.id] = {&chunk, index};
     }
+    if (!archetype.sharedTypes_.empty()) {
+        if (chunk.full() && last)
+            archetype.sharedPartial_.emplace(archetype.shared_key(&chunk, kInvalidTypeId, nullptr), &chunk);
+        else if (!chunk.full() && !last)
+            archetype.unlink_partial(chunk);
+    }
     --chunk.count;
-
-    Archetype &archetype = *chunk.archetype;
+    chunk.touch_structure();
     archetype.note_freed();
     archetype.firstPartialChunk_ =
         std::min<std::size_t>(archetype.firstPartialChunk_, chunk.indexInArchetype);
@@ -281,28 +338,33 @@ void EntityStore::release_slot(Chunk &chunk, std::uint32_t index) noexcept {
     }
 }
 
-void EntityStore::copy_shared(Chunk &source, std::uint32_t sourceIndex, Chunk &target,
-                              std::uint32_t targetIndex, TypeId skip) noexcept {
+void EntityStore::migrate(Entity entity, EntityInChunk in, Chunk &target,
+                          std::uint32_t targetIndex) noexcept {
+    auto &source = *in.chunk;
+    if (!target.archetype->enableableTypes_.empty())
+        target.transfer_enabled(source, in.index, targetIndex);
     std::uint8_t *sourceBase = source.bytes();
     std::uint8_t *targetBase = target.bytes();
     for (const auto *info : target.archetype->infos()) {
-        if (info->tag || info->id == skip)
+        if (!info->per_entity())
             continue;
         const auto targetOffset = target.archetype->offset(info->id);
-        if (targetOffset == 0u)
-            continue;
         const auto sourceOffset = source.archetype->offset(info->id);
         if (sourceOffset == 0u)
             continue;
-        info->copy(targetBase + targetOffset + targetIndex * info->size,
-                   sourceBase + sourceOffset + sourceIndex * info->size, 1);
+        info->transfer(targetBase + targetOffset + targetIndex * info->size,
+                       sourceBase + sourceOffset + in.index * info->size);
     }
+    target.entities()[targetIndex] = entity;
+    destroy_slot(source, in.index);
+    release_slot(source, in.index);
+    table_[entity.id] = {&target, targetIndex};
 }
 
 void EntityStore::destroy_slot(Chunk &chunk, std::uint32_t index) noexcept {
     std::uint8_t *base = chunk.bytes();
     for (const auto *info : chunk.archetype->infos()) {
-        if (info->tag || info->triviallyDestructible)
+        if (!info->per_entity() || info->triviallyDestructible)
             continue;
         info->destruct(base + chunk.archetype->offset(info->id) + index * info->size, 1);
     }

@@ -71,9 +71,82 @@ double pipeline_benchmark(bool parallel, double &checksum) {
     store.query<Result>().each<Result>([&](auto, const Result &r) { checksum += r.value; });
     return elapsed / 10;
 }
+
+struct Active : shinkou::ecs::IEnableableComponent {};
+
+int filter_benchmark() {
+    constexpr std::size_t count = 100000, frames = 1000, rounds = 20;
+    shinkou::ecs::EntityStore store;
+    std::vector<shinkou::Entity> entities(count);
+    store.create_batch(store.archetype<Position, Active>(), entities.data(), count);
+    auto &query = store.query<Position, Active>();
+    const auto dirtyRows = store.locate(entities.front()).chunk->count;
+    if (query.entity_count() != count)
+        return 1;
+
+    // Only one row contributes to the sum. Both paths must observe every write,
+    // but the filtered path should visit exactly one chunk per frame.
+    for (bool filtered : {false, true}) {
+        double checksum = 0;
+        std::size_t visits = 0;
+        const auto sum = [&](shinkou::Entity, const Position &p) {
+            checksum += p.x;
+            ++visits;
+        };
+        const auto elapsed = ms([&] {
+            for (std::size_t frame = 1; frame <= frames; ++frame) {
+                const auto since = store.change_version();
+                store.get<Position>(entities.front()).x = static_cast<float>(frame);
+                if (filtered)
+                    query.each_changed<const Position>(since, sum);
+                else
+                    query.each<const Position>(sum);
+            }
+        });
+        std::printf("entities=%zu frames=%zu scan=%s us/frame=%.3f visits=%zu checksum=%.0f\n",
+                    count, frames, filtered ? "changed" : "full", elapsed * 1000 / frames, visits,
+                    checksum);
+        const auto expectedVisits = frames * (filtered ? dirtyRows : count);
+        if (visits != expectedVisits || checksum != frames * (frames + 1) / 2)
+            return 1;
+    }
+
+    for (bool bitmap : {true, false}) {
+        const auto version = store.structure_version();
+        const auto toggle = [&](bool enabled) {
+            for (auto entity : entities) {
+                if (bitmap)
+                    store.set_enabled<Active>(entity, enabled);
+                else if (enabled)
+                    store.emplace<Active>(entity);
+                else
+                    store.remove<Active>(entity);
+            }
+        };
+        toggle(false);
+        if (query.entity_count() != 0)
+            return 1;
+        toggle(true);
+        const auto elapsed = ms([&] {
+            for (std::size_t round = 0; round < rounds; ++round) {
+                toggle(false);
+                toggle(true);
+            }
+        });
+        std::printf("entities=%zu rounds=%zu toggle=%s ms/round=%.3f\n", count, rounds,
+                    bitmap ? "bitmap" : "remove_add", elapsed / rounds);
+        const auto &first = store.get<Position>(entities.front());
+        if (query.entity_count() != count || first.x != frames ||
+            (bitmap && store.structure_version() != version))
+            return 1;
+    }
+    return 0;
+}
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--filters")
+        return filter_benchmark();
     constexpr int count = 100000, rounds = 20;
     shinkou::ecs::EntityStore store;
     store.reserve(count);

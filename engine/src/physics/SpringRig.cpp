@@ -1,11 +1,21 @@
 #include "shinkou/physics/SpringRig.h"
+#include "PhysicsCommon.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace shinkou::physics {
 using namespace math;
 namespace {
+
+bool finite(Vec3 v) {
+    return IsFinite(v.x) && IsFinite(v.y) && IsFinite(v.z);
+}
+
+bool finite(Quat q) {
+    return IsFinite(q.x) && IsFinite(q.y) && IsFinite(q.z) && IsFinite(q.w);
+}
 
 Vec3 capped(Vec3 v, float limit) {
     const float d = LengthSquared(v);
@@ -26,11 +36,31 @@ void rotate_by(Quat &q, Vec3 delta) {
 Vec3 separation(Vec3 p, Vec3 u, Vec3 q, Vec3 v) {
     const Vec3 r = p-q;
     const float a = Dot(u,u), b = Dot(u,v), c = Dot(v,v), d = Dot(u,r), e = Dot(v,r);
-    const float det = a*c-b*b;
-    float s = det > 1.e-9f ? std::clamp((b*e-c*d)/det,-1.f,1.f) : 0.f;
-    float t = c > 1.e-9f ? std::clamp((b*s+e)/c,-1.f,1.f) : 0.f;
-    if (a > 1.e-9f) s = std::clamp((b*t-d)/a,-1.f,1.f);
+    // The determinant has units of length^4. Form it as |u x v|^2 so
+    // neither a fixed length cutoff nor cancellation erases short/skew axes.
+    const auto normal = Cross(u,v);
+    const float det = Dot(normal,normal);
+    float s = det > Epsilon*Epsilon*a*c ? std::clamp(Dot(Cross(v,r),normal)/det,-1.f,1.f) : 0.f;
+    const float t = c > 0.f ? std::clamp((b*s+e)/c,-1.f,1.f) : 0.f;
+    if (a > 0.f) s = std::clamp((b*t-d)/a,-1.f,1.f);
     return r + u*s - v*t;
+}
+
+// At an axis intersection the closest points coincide. A fixed X kick can
+// slide a capsule along its axis indefinitely. Separate across both axes,
+// preserving the side the bodies approached from when it is known.
+Vec3 crossing_normal(Vec3 u, Vec3 v, Vec3 previous) {
+    auto n = Cross(u,v);
+    if (LengthSquared(n) <= Epsilon*Epsilon*LengthSquared(u)*LengthSquared(v)) {
+        const auto axis = LengthSquared(u) > LengthSquared(v) ? u : v;
+        const float a = LengthSquared(axis);
+        n = a > 0.f ? previous-axis*(Dot(previous,axis)/a) : previous;
+        if (LengthSquared(n) <= Epsilon*Epsilon*LengthSquared(previous))
+            n = Cross(axis, std::abs(axis.x) > std::abs(axis.y) ? Vec3{0,1,0} : Vec3{1,0,0});
+    }
+    const float d2 = LengthSquared(n);
+    if (d2 == 0.f) return {1,0,0};
+    return n*((Dot(n,previous) < 0.f ? -1.f : 1.f)/std::sqrt(d2));
 }
 } // namespace
 
@@ -66,13 +96,18 @@ SpringRig::SpringRig(Vec3 gravity) {
 }
 
 bool SpringRig::add_body(BodyDesc body) {
-    if (body.shapes.size()!=1 || !body.enabled) return false;
+    if (body.shapes.size()!=1 || !body.enabled ||
+        particles_.size() >= std::numeric_limits<BodyId>::max()) return false;
     auto &s = body.shapes.front();
+    if (s.localPosition.x != 0 || s.localPosition.y != 0 || s.localPosition.z != 0)
+        return false; // The joint and inertia model assumes a centered primitive.
     Particle p;
-    p.linearDrag = std::exp(-std::max(body.linearDamping,0.f)*stepSeconds);
-    p.angularDrag = std::exp(-std::max(body.angularDamping,0.f)*stepSeconds);
-    p.filter = body.filter;
-    p.material = s.material;
+    auto drag = [](float d) { return std::exp(-(IsFinite(d) && d >= 0.f ? d : .05f)*stepSeconds); };
+    p.linearDrag = drag(body.linearDamping);
+    p.angularDrag = drag(body.angularDamping);
+    const auto filter = detail::combined_filter(body.filter, s.filter);
+    const bool collidable = s.simulationEnabled && filter.layer && filter.mask;
+    p.material = s.material.valid() ? s.material : PhysicsMaterialDesc{};
     p.axis = {0,1,0};
     if (s.type == ShapeType::Box) {
         // Inscribed rounded rod for narrow fabric panels, oriented on the long axis.
@@ -87,15 +122,25 @@ bool SpringRig::add_body(BodyDesc body) {
         p.radius = s.radius;
         p.length = s.type == ShapeType::Capsule ? s.halfHeight : 0.f;
     } else return false;
+    p.axis = Rotate(Normalize(s.localRotation),p.axis);
     p.bound = p.radius + p.length;
-    p.weight = body.dynamic && !body.kinematic ? 1.f/std::max(.001f,body.mass) : 0.f;
+    if (!IsFinite(p.bound)) return false;
+    if (body.dynamic && !body.kinematic) {
+        if (!IsFinite(body.mass) || body.mass < 0.f) return false;
+        // Match the world's zero-mass fallback, then apply the rig's mass
+        // floor to both integration and projection so drive gains agree.
+        body.mass = body.mass <= Epsilon ? 1.f : std::max(.001f,body.mass);
+        p.weight = 1.f/body.mass;
+    }
     p.inertia = p.weight / std::max(.01f,.4f*p.radius*p.radius + p.length*p.length/3.f);
-    // The world integrates rigid motion. Project contacts together with joints
-    // here, so its default axis-aligned box and ground solver must stay off.
+    // Only use world_ for integration. Contacts are solved with the joints
+    // here and the private world is never queried by gameplay.
     s.simulationEnabled = false;
+    s.queryEnabled = false;
     p.id = world_.create_body(body);
     if (!p.id) return false;
-    sweep_.push_back({particles_.size(), 0, p.filter});
+    if (collidable)
+        sweep_.push_back({static_cast<std::uint32_t>(particles_.size()), 0, filter, p.bound, body.position});
     particles_.push_back(p);
     states_.emplace_back();
     world_.get_body_state(p.id,states_.back());
@@ -104,21 +149,26 @@ bool SpringRig::add_body(BodyDesc body) {
 
 bool SpringRig::add_joint(const SpringJoint &j) {
     if (j.a>=states_.size() || j.b>=states_.size() || j.a==j.b) return false;
+    if (!finite(j.position) || !finite(j.rotation) || !finite(j.linearMin) || !finite(j.linearMax) ||
+        !finite(j.angularMin) || !finite(j.angularMax) || !finite(j.linearSpring) ||
+        !finite(j.angularSpring)) return false;
     const auto &a = states_[j.a], &b = states_[j.b];
     if (!particles_[j.a].weight && !particles_[j.b].weight) return false;
     const auto qa = Conjugate(a.rotation), qb = Conjugate(b.rotation);
     const auto &pa = particles_[j.a], &pb = particles_[j.b];
+    const auto rotation = Normalize(j.rotation);
+    schedule_.clear();
     constraints_.push_back({j.a, j.b,
                             {j.linearMin,j.linearMax,j.linearSpring,(pa.weight+pb.weight)/5},
                             {j.angularMin,j.angularMax,j.angularSpring,(pa.inertia+pb.inertia)/5},
                             Rotate(qa,j.position-a.position),Rotate(qb,j.position-b.position),
-                            qa*j.rotation,qb*j.rotation});
+                            qa*rotation,qb*rotation});
     return true;
 }
 
 void SpringRig::teleport(std::size_t i, Vec3 position, Quat rotation) {
     auto &s = states_.at(i);
-    world_.set_body_transform(s.body,position,rotation);
+    if (!world_.set_body_transform(s.body,position,rotation)) return;
     if (particles_[i].weight) {
         world_.set_linear_velocity(s.body,{});
         world_.set_angular_velocity(s.body,{});
@@ -130,7 +180,8 @@ void SpringRig::drive(std::size_t i, Vec3 position, Quat rotation,
                       float linearFrequency, float angularFrequency) {
     const auto &s = states_.at(i);
     const auto weight = particles_[i].weight;
-    if (!weight) return;
+    if (!weight || !finite(position) || !finite(rotation) ||
+        !IsFinite(linearFrequency) || !IsFinite(angularFrequency)) return;
     // Stable implicit spring against the animated frame. A moving target
     // pulls progressively on the chain without teleporting its free end.
     auto acceleration = [&](Vec3 delta, Vec3 velocity, float hz) {
@@ -143,8 +194,11 @@ void SpringRig::drive(std::size_t i, Vec3 position, Quat rotation,
     auto error = Normalize(rotation*Conjugate(s.rotation));
     if (error.w<0) error = -error;
     const Vec3 turn{2*error.x,2*error.y,2*error.z};
-    world_.add_force(s.body,acceleration(position-s.position,s.linearVelocity,linearFrequency)/weight);
-    world_.add_torque(s.body,acceleration(turn,s.angularVelocity,angularFrequency)/weight);
+    // Even a very small inverse mass is nonzero here. Vec3::operator/
+    // treats small divisors as zero, which would disable heavy-body drives.
+    auto force = [weight](Vec3 a) { return Vec3{a.x/weight, a.y/weight, a.z/weight}; };
+    world_.add_force(s.body,force(acceleration(position-s.position,s.linearVelocity,linearFrequency)));
+    world_.add_torque(s.body,force(acceleration(turn,s.angularVelocity,angularFrequency)));
 }
 
 void SpringRig::project(const Constraint &c) {
@@ -187,38 +241,76 @@ void SpringRig::project(const Constraint &c) {
 }
 
 void SpringRig::collide() {
-    for (std::size_t i=0; i<particles_.size(); ++i) {
-        auto &p = particles_[i];
-        p.segment = Rotate(states_[i].rotation,p.axis)*p.length;
+    if (sweep_.size() < 2) return;
+    // Keep the usual Y sweep on upright rigs. For wide or flat layouts
+    // switch to the longer horizontal axis when it spans twice as far.
+    Vec3 lo = states_[sweep_.front().index].position, hi = lo;
+    for (auto &entry : sweep_) {
+        const auto &state = states_[entry.index];
+        auto &p = particles_[entry.index];
+        p.segment = Rotate(state.rotation,p.axis)*p.length;
+        entry.center = state.position;
+        for (int k=0; k<3; ++k) {
+            lo[k] = std::min(lo[k],entry.center[k]);
+            hi[k] = std::max(hi[k],entry.center[k]);
+        }
     }
-    // Keep the sweep's rejection data contiguous. Contact projection changes
-    // positions in-place, so refresh both bounds after each correction.
+    const auto span = hi-lo;
+    int axis = span.x >= span.z ? 0 : 2;
+    if (span[axis] <= 2.f*span.y) axis = 1;
     for (auto &entry : sweep_)
-        entry.lower = states_[entry.index].position.y - particles_[entry.index].bound;
-    std::sort(sweep_.begin(),sweep_.end(),[](const auto &i,const auto &j) {
-        return i.lower < j.lower;
-    });
+        entry.lower = entry.center[axis]-entry.bound;
+    auto less = [](const auto &i,const auto &j) {
+        return i.lower == j.lower ? i.index < j.index : i.lower < j.lower;
+    };
+    // Adjacent sweeps are usually almost ordered. Limit insertion work on
+    // teleports and axis changes so sorting remains O(n log n) worst case.
+    auto budget = sweep_.size();
+    for (auto i=sweep_.begin()+1; i!=sweep_.end(); ++i) {
+        if (!less(*i,*(i-1))) continue;
+        const auto value = *i;
+        auto j = i;
+        do {
+            *j = *(j-1);
+            --j;
+        } while (j!=sweep_.begin() && less(value,*(j-1)));
+        *j = value;
+        const auto moved = static_cast<std::size_t>(i-j);
+        if (moved >= budget) {
+            std::sort(sweep_.begin(),sweep_.end(),less);
+            break;
+        }
+        budget -= moved;
+    }
+    auto lastMoved = sweep_.begin();
     for (auto first=sweep_.begin(); first!=sweep_.end(); ++first) {
         auto &a = states_[first->index];
         const auto &pa = particles_[first->index];
-        if (!pa.filter.mask || !pa.filter.layer) continue;
-        float upper = a.position.y+pa.bound;
+        float upper = a.position[axis]+pa.bound;
         for (auto next=first+1; next!=sweep_.end(); ++next) {
-            if (next->lower > upper) break;
-            if (!(pa.filter.mask & next->filter.layer) || !(next->filter.mask & pa.filter.layer))
+            // Contact projection can move entries past their neighbours.
+            // Only the untouched suffix still permits an early exit.
+            if (next->lower > upper) {
+                if (next > lastMoved) break;
                 continue;
+            }
+            if (!(first->filter.mask & next->filter.layer) || !(next->filter.mask & first->filter.layer))
+                continue;
+            const float range = pa.bound+next->bound;
+            if (LengthSquared(next->center-a.position) >= range*range) continue;
             const auto &pb = particles_[next->index];
             const float mass = pa.weight+pb.weight;
             if (!mass) continue;
             auto &b = states_[next->index];
-            float range = pa.bound+pb.bound;
-            if (LengthSquared(b.position-a.position) >= range*range) continue;
             auto delta = separation(b.position,pb.segment,a.position,pa.segment);
             const float d2 = LengthSquared(delta), radius = pa.radius+pb.radius;
             if (d2 >= radius*radius) continue;
             ++contacts_;
             const float d = std::sqrt(d2);
-            auto n = d > 1.e-6f ? delta/d : Vec3{1,0,0};
+            // Vec3::operator/ uses an absolute epsilon, but tiny capsules can
+            // have a meaningful separation below that threshold.
+            const auto n = d <= Epsilon*range ? crossing_normal(pb.segment,pa.segment,pb.before-pa.before)
+                                              : Vec3{delta.x/d,delta.y/d,delta.z/d};
             const auto relative = (b.position-pb.before)-(a.position-pa.before);
             const float closing = Dot(relative,n);
             const auto friction = std::clamp(std::min(pa.material.dynamicFriction,
@@ -228,13 +320,20 @@ void SpringRig::collide() {
                                     capped(relative-n*closing,friction*(radius-d));
             a.position -= correction*(pa.weight/mass);
             b.position += correction*(pb.weight/mass);
-            next->lower = b.position.y-pb.bound;
-            upper = a.position.y+pa.bound;
+            // Only later entries are read from the sweep again. The outer
+            // body's exact position is always read directly from its state.
+            next->center = b.position;
+            const float lower = b.position[axis]-pb.bound;
+            if (lower != next->lower && next > lastMoved) lastMoved = next;
+            next->lower = lower;
+            upper = a.position[axis]+pa.bound;
         }
     }
 }
 
 void SpringRig::step() {
+    if (schedule_.empty() && constraints_.size() >= 4)
+        prepare_batches();
     contacts_ = 0;
     for (std::size_t i=0; i<particles_.size(); ++i) {
         particles_[i].before = states_[i].position;
@@ -244,7 +343,7 @@ void SpringRig::step() {
     world_.get_body_states(states_);
     for (int pass=0; pass<5; ++pass) {
         if (pass==1 || pass==4) collide();
-        for (const auto &c : constraints_) project(c);
+        project_joints();
     }
     for (std::size_t i=0; i<particles_.size(); ++i) {
         auto &s = states_[i];

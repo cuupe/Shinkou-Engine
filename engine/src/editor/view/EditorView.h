@@ -5,6 +5,7 @@
 #include "EditorWindowInput.h"
 #include "RigWorkspace.h"
 #include "shinkou/World.h"
+#include "shinkou/components/GameUiComponents.h"
 #include "shinkou/editor/EditorHierarchy.h"
 #include "shinkou/editor/EditorLayer.h"
 #include "shinkou/editor/EditorLocalization.h"
@@ -14,6 +15,7 @@
 #include <unordered_set>
 
 namespace shinkou::editor {
+class EditorGameUiImages;
 class EditorView final {
     using Box = ui::Rect;
     using Color = ui::ThemeColor;
@@ -79,6 +81,9 @@ class EditorView final {
     void timeline_pointer();
     float toolElapsed{1};
     Box timeline{}, gameDebugRect{};
+    components::GameUiRuntime gameUi;
+    std::shared_ptr<EditorGameUiImages> gameUiImages;
+    bool gameUiVisible{};
     bool debugCollapsed{};
     render::ResourceHandle previewTarget{};
     std::shared_ptr<const ui::UiImageSnapshot> animationImage;
@@ -140,6 +145,7 @@ class EditorView final {
     std::optional<RangeEdit> activeRange;
     std::string componentFilter;
     std::string choiceField;
+    bool colorPalette{};
     std::size_t choiceIndex{};
     std::shared_ptr<const std::vector<EditorInspectorChoice>> choiceList;
     void range_input();

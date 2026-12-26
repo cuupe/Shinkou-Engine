@@ -1,4 +1,5 @@
 #include "shinkou/World.h"
+#include "shinkou/components/GameComponents.h"
 #include "shinkou/components/CameraComponent.h"
 #include "shinkou/components/PrimitiveMeshComponent.h"
 #include "shinkou/components/GameUi.h"
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <unordered_set>
 
 namespace shinkou {
 GameObject::GameObject(World &world, ObjectId id, std::string name, ObjectStorage storage)
@@ -38,9 +40,11 @@ World::World() {
     register_component_type<components::TagComponent>("Tag");
     register_component_type<components::LifetimeComponent>("Lifetime");
     register_component_type<components::AudioSourceComponent>("AudioSource");
+    register_component_type<components::AudioListenerComponent>("AudioListener");
     register_component_type<components::PrimitiveMeshComponent>("PrimitiveMesh");
     register_component_type<components::CameraComponent>("Camera");
     components::register_game_ui(*this);
+    components::register_game_components(*this);
 }
 
 void EcsSystem::attach(World &world) noexcept {
@@ -89,7 +93,8 @@ const GameObject &Component::game_object() const noexcept {
 }
 
 void Component::set_enabled(bool enabled) noexcept {
-    if (enabled_ == enabled)
+    if (enabled_ == enabled || state_ == LifecycleState::DestroyRequested ||
+        state_ == LifecycleState::Destroyed)
         return;
     enabled_ = enabled;
     if (!owner_ || !owner_->active_in_hierarchy())
@@ -130,6 +135,8 @@ void Component::notify_destroy_requested() noexcept {
         return;
     state_ = LifecycleState::DestroyRequested;
     on_destroy_requested();
+    if (enabled_ && owner_ && owner_->active_in_hierarchy())
+        on_disable();
 }
 
 void Component::notify_destroyed() noexcept {
@@ -162,30 +169,42 @@ bool valid_local(const math::Transform &value) {
            math::IsFinite(math::LengthSquared(value.rotation)) &&
            math::LengthSquared(value.rotation) > math::Epsilon * math::Epsilon;
 }
+bool same_local(const math::Transform &a, const math::Transform &b) noexcept {
+    const auto same = [](math::Vec3 x, math::Vec3 y) {
+        return x.x == y.x && x.y == y.y && x.z == y.z;
+    };
+    return same(a.position, b.position) && same(a.scale, b.scale) &&
+           a.rotation.x == b.rotation.x && a.rotation.y == b.rotation.y &&
+           a.rotation.z == b.rotation.z && a.rotation.w == b.rotation.w;
+}
 } // namespace
 
 bool components::TransformComponent::needs_world_update(
     const math::Mat4 &parentWorld) const noexcept {
-    const auto changed = [](math::Vec3 a, math::Vec3 b) {
-        return a.x != b.x || a.y != b.y || a.z != b.z;
-    };
-    const auto &rotation = local.rotation;
-    const auto &evaluated = evaluatedLocal_.rotation;
-    if (dirty_ || changed(local.position, evaluatedLocal_.position) ||
-        changed(local.scale, evaluatedLocal_.scale) || rotation.x != evaluated.x ||
-        rotation.y != evaluated.y || rotation.z != evaluated.z || rotation.w != evaluated.w) {
-        return true;
-    }
-    return !std::equal(parentWorld.m, parentWorld.m + 16, parentWorld_.m);
+    return dirty_ || !same_local(local, evaluatedLocal_) ||
+           !std::equal(parentWorld.m, parentWorld.m + 16, parentWorld_.m);
+}
+
+bool components::TransformComponent::import_local(const math::Transform &pose) noexcept {
+    // A conservative chunk write also visits untouched rows. Keep a legacy
+    // direct edit to local when the ECS row still holds the evaluated value.
+    if (same_local(pose, local) || (!dirty_ && same_local(pose, evaluatedLocal_)))
+        return false;
+    local = pose;
+    mark_dirty();
+    return true;
 }
 
 void components::TransformComponent::update_world(const math::Mat4 &parentWorld) noexcept {
-    if (!needs_world_update(parentWorld))
-        return;
+    if (needs_world_update(parentWorld))
+        evaluate_world(parentWorld, local);
+}
+
+void components::TransformComponent::evaluate_world(const math::Mat4 &parentWorld,
+                                                     const math::Transform &pose) noexcept {
     // Direct writes to `local` bypass the setters, so validate here instead of
     // queueing another transform update (which set_local_transform would do).
-    if (!valid_local(local))
-        local = evaluatedLocal_;
+    local = valid_local(pose) ? pose : evaluatedLocal_;
     local.rotation = math::Normalize(local.rotation);
     worldMatrix_ = math::Multiply(parentWorld, math::TransformMatrix(local));
     parentWorld_ = parentWorld;
@@ -263,6 +282,31 @@ bool components::TagComponent::has(std::string_view tag) const noexcept {
     return std::find(tags_.begin(), tags_.end(), tag) != tags_.end();
 }
 
+void components::TagComponent::define_properties(PropertyBuilder &builder) {
+    builder.add_custom("tags", PropertyType::Array, [this] {
+        PropertyArray result;
+        result.values.reserve(tags_.size());
+        for (const auto &tag : tags_)
+            result.values.emplace_back(tag);
+        return PropertyValue{std::move(result)};
+    }, [this](const PropertyValue &value) {
+        const auto *list = std::get_if<PropertyArray>(&value);
+        if (!list || list->values.size() > MaxPropertyArraySize)
+            return false;
+        std::unordered_set<std::string_view> seen;
+        std::vector<std::string> next;
+        next.reserve(list->values.size());
+        for (const auto &item : list->values) {
+            const auto *tag = std::get_if<std::string>(&item);
+            if (!tag || !seen.insert(*tag).second)
+                return false;
+            next.push_back(*tag);
+        }
+        tags_ = std::move(next);
+        return true;
+    });
+}
+
 void components::TagComponent::add(std::string tag) {
     if (!has(tag))
         tags_.push_back(std::move(tag));
@@ -284,13 +328,39 @@ void components::LifetimeComponent::on_update(Seconds dt) {
         game_object().destroy();
 }
 
+namespace {
+// Attachment ids increase monotonically. Normal dispatch walks the vector once.
+// Only re-entrant removal of the current or an earlier component needs a search.
+template <class Fn>
+void visit_attached(const std::vector<std::unique_ptr<Component>> &items, Fn visit) {
+    if (items.empty())
+        return;
+    const auto last = items.back()->id();
+    for (std::size_t i = 0; i < items.size();) {
+        const auto id = items[i]->id();
+        if (id > last || !visit(*items[i]))
+            break;
+        if (i < items.size() && items[i]->id() == id) {
+            ++i;
+        } else {
+            auto next = std::upper_bound(items.begin(), items.end(), id,
+                [](ComponentId key, const auto &item) { return key < item->id(); });
+            i = static_cast<std::size_t>(next - items.begin());
+        }
+    }
+}
+} // namespace
+
 void GameObject::refresh_active_state(bool parentActive) noexcept {
     const bool next = parentActive && activeSelf_ && !destroyRequested_;
     if (next != activeInHierarchy_) {
         activeInHierarchy_ = next;
-        for (auto &component : components_)
-            if (component)
-                component->notify_active_state(next);
+        if (!destroyRequested_)
+            state_ = next ? LifecycleState::Alive : LifecycleState::Inactive;
+        visit_attached(components_, [&](Component &component) {
+            component.notify_active_state(next);
+            return next == activeInHierarchy_;
+        });
     }
     for (auto &child : children_)
         child->refresh_active_state(activeInHierarchy_);
@@ -309,17 +379,25 @@ void GameObject::set_active(bool active) noexcept {
     activeSelf_ = active;
     ++world_->hierarchyRevision_;
     refresh_active_state(parent_ ? parent_->activeInHierarchy_ : true);
-    if (active && world_->ecs_object_count() > 0u)
+    if (active && (world_->updating_ || world_->ecs_object_count() > 0u))
         world_->queue_transform_update(*this);
 }
 
 void GameObject::notify_transform_changed() noexcept {
     if (!world_)
         return;
+    // Publish immediately so a kernel can read or further edit the authored
+    // pose before the next hierarchy refresh.
+    if (ecsEntity_ && transform_) {
+        if (auto *pose = world_->ecs().try_get<ecs::LocalTransform>(ecsEntity_)) {
+            *pose = transform_->local;
+            transform_->mark_dirty();
+        }
+    }
     // Regular objects are covered by the recursive walk until the world gains
     // its first ECS-stored object; after that everything goes through the dirty
     // list so mixed hierarchies stay consistent.
-    if (ecsEntity_ || world_->ecs_object_count() > 0u)
+    if (world_->updating_ || ecsEntity_ || world_->ecs_object_count() > 0u)
         world_->queue_transform_update(*this);
 }
 
@@ -356,17 +434,15 @@ void GameObject::update_regular_components(Seconds dt) {
     // case for render-only entities.
     if (components_.size() == 1u && components_[0].get() == transform_)
         return;
-    // Components may request removal or add another component while running.
-    // Index-based traversal remains valid under deferred destruction and does
-    // not allocate a snapshot on the frame hot path.
-    for (std::size_t index = 0; index < components_.size();) {
-        auto *component = components_[index].get();
-        if (component && component->enabled_ &&
-            component->state_ != LifecycleState::DestroyRequested)
-            component->on_update(dt);
-        if (index < components_.size() && components_[index].get() == component)
-            ++index;
-    }
+    // Storage may change inside on_update, moving this object to the later lane.
+    if (lastComponentFrame_ == world_->updateCount_)
+        return;
+    lastComponentFrame_ = world_->updateCount_;
+    visit_attached(components_, [&](Component &component) {
+        if (component.enabled_ && component.state_ == LifecycleState::Alive)
+            component.on_update(dt);
+        return activeInHierarchy_ && !destroyRequested_;
+    });
 }
 
 void GameObject::request_destroy_recursive() noexcept {
@@ -404,6 +480,7 @@ void GameObject::set_parent(GameObject *parent) {
 }
 
 void GameObject::dispose() noexcept {
+    destroyRequested_ = true;
     if (activeInHierarchy_) {
         activeInHierarchy_ = false;
         for (auto &component : components_)
@@ -420,6 +497,7 @@ void GameObject::dispose() noexcept {
         if (transform_ == component.get())
             transform_ = nullptr;
     }
+    componentLookup_.clear();
     components_.clear();
     state_ = LifecycleState::Destroyed;
     if (lifecycleCallbacks_.destroyed)
@@ -432,7 +510,7 @@ void GameObject::initialize() noexcept {
         lifecycleCallbacks_.created(*this);
 }
 
-void GameObject::attach_component(Component &component, std::string_view registeredTypeName) {
+bool GameObject::attach_component(Component &component, std::string_view registeredTypeName) {
     component.owner_ = this;
     component.id_ = world_->nextComponentId_++;
     component.registeredName_ = registeredTypeName.empty() ? std::string(component.type_name())
@@ -443,28 +521,61 @@ void GameObject::attach_component(Component &component, std::string_view registe
     if (typeid(component) == typeid(components::TransformComponent))
         transform_ = static_cast<components::TransformComponent *>(&component);
     world_->register_component(component, component.registeredName_);
+    const auto id = component.id_;
+    const auto index = components_.size() - 1;
+    const auto attached = [&] {
+        return (index < components_.size() && components_[index]->id() == id) ||
+               world_->find_component(id) != nullptr;
+    };
     component.on_attach();
+    if (!attached())
+        return false;
     component.notify_created();
-    if (activeInHierarchy_ && component.enabled_)
+    if (!attached())
+        return false;
+    if (activeInHierarchy_ && !destroyRequested_)
         component.notify_active_state(true);
+    else if (!destroyRequested_)
+        component.state_ = LifecycleState::Inactive;
+    return attached();
 }
 
-void GameObject::remove_component(Component &component) noexcept {
+bool GameObject::remove_component(ComponentId id) noexcept {
+    auto *component = world_->find_component(id);
+    return component && remove_component(*component);
+}
+
+bool GameObject::remove_component(Component &component) noexcept {
+    if (destroyRequested_ || component.owner_ != this || transform_ == &component)
+        return false;
     const auto it = std::find_if(components_.begin(), components_.end(),
                                  [&](const auto &item) { return item.get() == &component; });
     if (it == components_.end())
-        return;
-    if (activeInHierarchy_ && component.enabled_)
+        return false;
+    const auto group = componentLookup_.find(typeid(component));
+    auto &instances = group->second;
+    Component *previous = nullptr;
+    for (auto *c = instances.first; c != &component; c = c->nextOfType_)
+        previous = c;
+    if (previous)
+        previous->nextOfType_ = component.nextOfType_;
+    else
+        instances.first = component.nextOfType_;
+    if (instances.last == &component)
+        instances.last = previous;
+    if (!instances.first)
+        componentLookup_.erase(group);
+    // Callbacks can attach or remove other instances and invalidate iterators.
+    auto owning = std::move(*it);
+    components_.erase(it);
+    if (component.state_ == LifecycleState::Alive && component.enabled_)
         component.notify_active_state(false);
     component.on_detach();
     component.notify_destroyed();
     world_->unregister_component(component);
     component.owner_ = nullptr;
     component.state_ = LifecycleState::Destroyed;
-    componentLookup_.erase(std::type_index(typeid(component)));
-    if (transform_ == &component)
-        transform_ = nullptr;
-    components_.erase(it);
+    return true;
 }
 
 bool GameObject::set_storage(ObjectStorage storage) {
@@ -473,21 +584,8 @@ bool GameObject::set_storage(ObjectStorage storage) {
 
 Component *GameObject::add_component(std::string_view registeredTypeName) {
     const auto it = world_->componentTypes_.find(std::string(registeredTypeName));
-    if (it == world_->componentTypes_.end() || !it->second.create)
-        return nullptr;
-    if (it->second.createInObject)
-        return it->second.createInObject(*this);
-    auto component = it->second.create();
-    if (!component)
-        return nullptr;
-    const auto key = std::type_index(typeid(*component));
-    if (componentLookup_.find(key) != componentLookup_.end())
-        return nullptr;
-    auto *result = component.get();
-    components_.push_back(std::move(component));
-    componentLookup_[key] = result;
-    attach_component(*result, registeredTypeName);
-    return result;
+    return it != world_->componentTypes_.end() && it->second.createInObject
+               ? it->second.createInObject(*this) : nullptr;
 }
 
 Component *GameObject::component_at(std::size_t index) noexcept {
@@ -589,11 +687,19 @@ void World::unregister_storage_object(GameObject &object, ObjectStorage storage)
 void World::register_component(Component &component, std::string_view) noexcept {
     ++compositionRevision_;
     componentLookup_[component.id_] = &component;
+    auto &group = componentsByType_[typeid(component)];
+    component.typeIndex_ = group.size();
+    group.push_back(&component);
 }
 
 void World::unregister_component(Component &component) noexcept {
     ++compositionRevision_;
     componentLookup_.erase(component.id_);
+    auto &group = componentsByType_.at(typeid(component));
+    auto *moved = group.back();
+    group[component.typeIndex_] = moved;
+    moved->typeIndex_ = component.typeIndex_;
+    group.pop_back();
 }
 
 void World::release_tree(GameObject &object) noexcept {
@@ -628,7 +734,7 @@ GameObject &World::create_object(std::string name, GameObject *parent, ObjectSto
     register_object(result);
     result.refresh_active_state(parent ? parent->activeInHierarchy_ : true);
     result.initialize();
-    if (result.ecsEntity_ || ecsObjectCount_ > 0u)
+    if (updating_ || result.ecsEntity_ || ecsObjectCount_ > 0u)
         queue_transform_update(result);
     return result;
 }
@@ -659,7 +765,7 @@ void World::reparent_object(GameObject &object, GameObject *parent) {
         gameObjects_.push_back(std::move(ownership));
     ++hierarchyRevision_;
     object.refresh_active_state(parent ? parent->activeInHierarchy_ : true);
-    if (ecsObjectCount_ > 0u)
+    if (updating_ || ecsObjectCount_ > 0u)
         queue_transform_update(object);
 }
 
@@ -758,6 +864,11 @@ const Component *World::find_component(ComponentId id) const noexcept {
     return it == componentLookup_.end() ? nullptr : it->second;
 }
 
+bool World::allows_multiple(std::string_view registeredName) const {
+    const auto type = componentTypes_.find(std::string(registeredName));
+    return type != componentTypes_.end() && type->second.allowMultiple;
+}
+
 std::vector<std::string> World::component_types() const {
     std::vector<std::string> result;
     result.reserve(componentTypes_.size());
@@ -781,11 +892,14 @@ Entity World::enable_ecs(GameObject &object) {
         unregister_storage_object(object, oldStorage);
     if (!object.ecsEntity_) {
         const bool firstEcsObject = ecsObjectCount_ == 0u;
-        object.ecsEntity_ = registry_.create();
+        if (!transformArchetype_)
+            transformArchetype_ = &registry_.store().archetype<ecs::LocalTransform, ecs::LocalToWorld>();
+        object.ecsEntity_ = registry_.create(*transformArchetype_);
         bind_entity_object(object.ecsEntity_, &object);
-        // Every ECS-backed object owns a runtime world matrix in chunk memory;
-        // World::update_transform_pipeline refreshes it in parallel by depth.
-        registry_.emplace<ecs::LocalToWorld>(object.ecsEntity_);
+        if (object.transform_) {
+            registry_.get<ecs::LocalTransform>(object.ecsEntity_) = object.transform_->local;
+            registry_.get<ecs::LocalToWorld>(object.ecsEntity_).matrix = object.transform_->world_matrix();
+        }
         if (firstEcsObject) {
             // Switching to the dirty-list pipeline: seed it with the existing
             // authoring roots so their matrices are not stale on the first frame.
@@ -795,8 +909,12 @@ Entity World::enable_ecs(GameObject &object) {
         }
     }
     object.storage_ = ObjectStorage::Ecs;
-    if (registered && oldStorage != ObjectStorage::Ecs)
+    for (auto &component : object.components_)
+        component->storage_ = object.storage_;
+    if (registered && oldStorage != ObjectStorage::Ecs) {
+        ++compositionRevision_;
         register_storage_object(object);
+    }
     queue_transform_update(object);
     return object.ecsEntity_;
 }
@@ -811,16 +929,26 @@ void World::disable_ecs(GameObject &object) noexcept {
     }();
     if (registered && object.storage_ == ObjectStorage::Ecs)
         unregister_storage_object(object, ObjectStorage::Ecs);
+    if (!object.destroyRequested_ && object.transform_) {
+        // Preserve a native edit even if demotion precedes the next refresh.
+        const auto *pose = std::as_const(registry_).try_get<ecs::LocalTransform>(entity);
+        if (pose && valid_local(*pose) && object.transform_->import_local(*pose))
+            queue_transform_update(object);
+    }
     // Unbind first so the destroy observer does not see this object.
     unbind_entity_object(entity);
     object.ecsEntity_ = {};
     object.storage_ = ObjectStorage::Regular;
+    for (auto &component : object.components_)
+        component->storage_ = object.storage_;
     registry_.destroy(entity);
     // Objects that remain alive need to re-enter the regular lane.  During
     // destruction release_tree() calls this function and unregisters the
     // object immediately afterwards, so it must not be reinserted there.
-    if (registered && !object.destroyRequested_)
+    if (registered && !object.destroyRequested_) {
+        ++compositionRevision_;
         register_storage_object(object);
+    }
 }
 
 void World::on_ecs_entity_destroyed(Entity entity) noexcept {
@@ -834,6 +962,8 @@ void World::on_ecs_entity_destroyed(Entity entity) noexcept {
     unbind_entity_object(entity);
     object->ecsEntity_ = {};
     object->storage_ = ObjectStorage::Regular;
+    for (auto &component : object->components_)
+        component->storage_ = object->storage_;
     unregister_storage_object(*object, ObjectStorage::Ecs);
     object->request_destroy_recursive();
     if (!updating_)
@@ -862,12 +992,13 @@ void World::remove_destroyed(GameObject &object) noexcept {
 }
 
 void World::clear_objects() noexcept {
-    for (auto it = gameObjects_.begin(); it != gameObjects_.end();) {
-        auto &object = **it;
+    for (auto &root : gameObjects_) {
+        auto &object = *root;
         object.request_destroy_recursive();
         release_tree(object);
-        it = gameObjects_.erase(it);
     }
+    gameObjects_.clear();
+    pendingTransformUpdates_.clear();
     objectOrder_.clear();
     regularObjectOrder_.clear();
     ecsObjectOrder_.clear();
@@ -916,6 +1047,7 @@ void World::update_transform_pipeline() noexcept {
     // Pure authoring worlds keep the recursive walk: it touches only the
     // objects that need a rebuild and needs no level storage.
     if (ecsObjectCount_ == 0u) {
+        import_local_transforms(); // native entities without a GameObject
         if (!jobSystem_ || gameObjects_.size() < 256u) {
             for (std::size_t index = 0; index < gameObjects_.size(); ++index)
                 if (gameObjects_[index])
@@ -931,14 +1063,67 @@ void World::update_transform_pipeline() noexcept {
         return;
     }
 
-    // Drain authoring edits into per-depth work lists.  A static scene has no
-    // pending edits and stops here.
-    for (const auto id : pendingTransformUpdates_) {
-        if (auto *object = find_object(id)) {
-            object->transformQueued_ = false;
-            mark_transform_subtree(*object);
+    flush_transform_edits();
+}
+
+bool World::import_local_transforms() noexcept {
+    auto &store = registry_.store();
+    if (!store.alive_count() || localTransformVersion_ == store.change_version())
+        return false;
+
+    bool queued = false;
+    const auto sync = [&](ecs::Chunk &chunk, const ecs::LocalTransform *poses,
+                          const ecs::LocalToWorld *worlds) {
+        const auto *entities = chunk.entities();
+        ecs::LocalToWorld *output = nullptr;
+        for (std::uint32_t i = 0; i < chunk.count; ++i) {
+            const auto entity = entities[i];
+            auto *object = entity.id < entityObjects_.size() ? entityObjects_[entity.id] : nullptr;
+            const auto &pose = poses[i];
+            if (object && object->ecsEntity_ == entity) {
+                auto *transform = object->transform_;
+                if (!transform || object->destroyRequested_)
+                    continue;
+                if (!valid_local(pose)) {
+                    chunk.data<ecs::LocalTransform>()[i] = transform->evaluatedLocal_;
+                    continue;
+                }
+                if (transform->import_local(pose)) {
+                    mark_transform_subtree(*object);
+                    queued = true;
+                }
+                continue;
+            }
+            // A native entity has no authoring hierarchy, so its local pose
+            // maps directly to world space.
+            if (!valid_local(pose))
+                chunk.data<ecs::LocalTransform>()[i] = ecs::LocalTransform{};
+            const auto matrix = math::TransformMatrix(pose);
+            if (!std::equal(matrix.m, matrix.m + 16, worlds[i].matrix.m)) {
+                if (!output)
+                    output = chunk.data<ecs::LocalToWorld>();
+                output[i].matrix = matrix;
+            }
         }
-    }
+    };
+    auto &query = store.query<ecs::LocalTransform, ecs::LocalToWorld>();
+    query.each_chunk<const ecs::LocalTransform, const ecs::LocalToWorld>(
+        ecs::changed<ecs::LocalTransform>(localTransformVersion_), sync);
+    localTransformVersion_ = store.change_version();
+    return queued;
+}
+
+void World::flush_transform_edits() noexcept {
+    // Clear the queue flags before walking subtrees. A parent and any
+    // number of its descendants may have been edited in the same frame.
+    for (const auto id : pendingTransformUpdates_)
+        if (auto *object = find_object(id))
+            object->transformQueued_ = false;
+    if (!import_local_transforms() && pendingTransformUpdates_.empty())
+        return;
+    for (const auto id : pendingTransformUpdates_)
+        if (auto *object = find_object(id))
+            mark_transform_subtree(*object);
     pendingTransformUpdates_.clear();
 
     update_level_transforms();
@@ -952,16 +1137,13 @@ void World::queue_transform_update(GameObject &object) noexcept {
 }
 
 void World::mark_transform_subtree(GameObject &object) noexcept {
-    if (!object.activeInHierarchy_ || object.destroyRequested_)
+    if (object.transformQueued_ || !object.activeInHierarchy_ || object.destroyRequested_)
         return;
-    if (!object.transformQueued_) {
-        object.transformQueued_ = true;
-        const auto depth = object.hierarchyDepth_;
-        if (dirtyTransformLevels_.size() <= depth)
-            dirtyTransformLevels_.resize(static_cast<std::size_t>(depth) + 1u);
-        dirtyTransformLevels_[depth].push_back(&object);
-    }
-    // Descendants inherit the change even when the node itself is already queued.
+    object.transformQueued_ = true;
+    const auto depth = object.hierarchyDepth_;
+    if (dirtyTransformLevels_.size() <= depth)
+        dirtyTransformLevels_.resize(static_cast<std::size_t>(depth) + 1u);
+    dirtyTransformLevels_[depth].push_back(&object);
     for (auto &child : object.children_)
         if (child)
             mark_transform_subtree(*child);
@@ -986,14 +1168,11 @@ void World::update_level_transforms() noexcept {
             return;
         }
 
-        auto *localToWorld = store.try_get<ecs::LocalToWorld>(object.ecs_entity());
-        if (!localToWorld)
-            return;
         math::Mat4 parentWorld = math::Mat4::Identity();
         if (const auto *parent = object.parent()) {
             if (parent->storage() == ObjectStorage::Ecs) {
                 if (const auto *parentMatrix =
-                        store.try_get<ecs::LocalToWorld>(parent->ecs_entity()))
+                        std::as_const(store).try_get<ecs::LocalToWorld>(parent->ecs_entity()))
                     parentWorld = parentMatrix->matrix;
             } else if (const auto *parentTransform = parent->transform_component()) {
                 parentWorld = parentTransform->world_matrix();
@@ -1001,11 +1180,20 @@ void World::update_level_transforms() noexcept {
         }
         if (!transform->needs_world_update(parentWorld))
             return;
-        // update_world stores the parent matrix it used, so the next frame can
-        // skip this object until either its local or its parent changes.
-        transform->update_world(parentWorld);
+        const auto entity = object.ecs_entity();
+        const math::Transform *pose = std::as_const(store).try_get<ecs::LocalTransform>(entity);
+        // A legacy assignment to the public local field bypasses the setter.
+        // Pick it up when this object is already scheduled for evaluation.
+        const bool directEdit = !transform->dirty_ &&
+                                !same_local(transform->local, transform->evaluatedLocal_);
+        transform->evaluate_world(parentWorld, pose && !directEdit ? *pose : transform->local);
+        // Validation, quaternion normalization or an initial direct authoring
+        // edit may have adjusted the pose. Keep read-only rows unmarked.
+        if (pose && !same_local(*pose, transform->local))
+            store.get<ecs::LocalTransform>(entity) = transform->local;
         // The chunk copy is the runtime source for rendering.
-        localToWorld->matrix = transform->world_matrix();
+        if (auto *localToWorld = store.try_get<ecs::LocalToWorld>(entity))
+            localToWorld->matrix = transform->world_matrix();
     };
 
     for (auto &level : dirtyTransformLevels_) {
@@ -1022,6 +1210,7 @@ void World::update_level_transforms() noexcept {
             object->transformQueued_ = false;
         level.clear();
     }
+    localTransformVersion_ = store.change_version();
 }
 
 void World::update_regular_pipeline(Seconds dt) {
@@ -1049,12 +1238,6 @@ void World::update_ecs_pipeline(Seconds dt) {
         if (index < ecsObjectOrder_.size() && ecsObjectOrder_[index] == object)
             ++index;
     }
-
-    const auto ecsSystemCount = ecsSystems_.size();
-    for (std::size_t index = 0; index < ecsSystemCount && index < ecsSystems_.size(); ++index)
-        if (ecsSystems_[index])
-            ecsSystems_[index]->update(dt);
-    chunkPipeline_.run(jobSystem_);
 }
 
 void World::update(Seconds dt) {
@@ -1067,8 +1250,38 @@ void World::update(Seconds dt) {
     // Both object kinds see the same transform snapshot and frame boundary,
     // then run through independent hot paths.
     update_transform_pipeline();
+    const auto composition = compositionRevision_;
+    const auto population = objectOrder_.size();
     update_regular_pipeline(dt);
     update_ecs_pipeline(dt);
+    // A callback can move another object to an already visited lane or
+    // swap the tail into a previously visited slot. Only a structural edit
+    // needs this catch-up walk. The frame stamp prevents duplicate ticks.
+    if (composition != compositionRevision_) {
+        for (std::size_t i = 0; i < population && i < objectOrder_.size(); ++i)
+            objectOrder_[i]->update_regular_components(dt);
+    }
+    components::update_billboards(*this, dt);
+    // Publish authored poses for this frame. Native ECS systems retain their
+    // own refresh policy (e.g. deferred AnimationEcsSystem attachments).
+    flush_transform_edits();
+    const auto ecsSystemCount = ecsSystems_.size();
+    for (std::size_t i = 0; i < ecsSystemCount && i < ecsSystems_.size(); ++i)
+        if (ecsSystems_[i])
+            ecsSystems_[i]->update(dt);
+    chunkPipeline_.run(jobSystem_);
+    // Native writes must reach same-frame consumers. Authoring-only edits
+    // queued by a deferred animation system keep their explicit flush policy.
+    // A queued object can also have a later native edit. Don't let its
+    // deferred flag suppress the native subtree walk or its descendants.
+    for (const auto id : pendingTransformUpdates_)
+        if (auto *object = find_object(id))
+            object->transformQueued_ = false;
+    if (import_local_transforms())
+        update_level_transforms();
+    for (const auto id : pendingTransformUpdates_)
+        if (auto *object = find_object(id))
+            object->transformQueued_ = true;
     const auto systemCount = systems_.size();
     for (std::size_t index = 0; index < systemCount && index < systems_.size(); ++index)
         if (systems_[index])
@@ -1086,6 +1299,7 @@ void World::update(Seconds dt) {
     updating_ = false;
     collect_destroyed();
     registry_.flush_destroyed();
+    components::sync_render_components(*this);
     if (automaticOptimization_) {
         if (objectOrder_.capacity() < objectOrder_.size() + 16u)
             objectOrder_.reserve(objectOrder_.size() * 2u + 16u);

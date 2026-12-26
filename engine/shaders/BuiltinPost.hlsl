@@ -4,6 +4,9 @@
 #define SLOT(n)
 #endif
 
+#ifdef SHINKOU_RAY_COMPOSITE_BUFFER
+#define SHINKOU_RAY_COMPOSITE 1
+#endif
 #ifdef SHINKOU_EXPOSURE_HISTOGRAM_TEMPORAL
 #define SHINKOU_EXPOSURE_TEMPORAL 1
 #define SHINKOU_EXPOSURE_HISTOGRAM 1
@@ -27,13 +30,15 @@ SLOT(1) SamplerState LinearClamp : register(s1);
 #ifdef SHINKOU_EXPOSURE_HISTOGRAM
 SLOT(9) StructuredBuffer<uint> LuminanceHistogram:register(t9);
 #endif
-#if defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_RAY_COMPOSITE) || defined(SHINKOU_SSR) || defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
+#if defined(SHINKOU_FILM) || defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_RAY_COMPOSITE) || defined(SHINKOU_SSR) || defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
 SLOT(2) Texture2D Depth : register(t2);
 #endif
 #if defined(SHINKOU_TAA) || defined(SHINKOU_EXPOSURE_TEMPORAL)
 SLOT(3) Texture2D History : register(t3);
 #endif
-#if defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_BLOOM_UP) || defined(SHINKOU_RAY_COMPOSITE)
+#ifdef SHINKOU_RAY_COMPOSITE_BUFFER
+SLOT(3) StructuredBuffer<uint2> Secondary : register(t3);
+#elif defined(SHINKOU_FILM) || defined(SHINKOU_OIT_RESOLVE) || defined(SHINKOU_FOG_RESOLVE) || defined(SHINKOU_BLOOM_UP) || defined(SHINKOU_RAY_COMPOSITE)
 SLOT(3) Texture2D Secondary : register(t3);
 #endif
 #if defined(SHINKOU_TAA) || defined(SHINKOU_MOTION_BLUR)
@@ -59,6 +64,32 @@ float3 view_position(float2 uv, float depth) {
     float4 viewPoint = mul(inverseProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
     return viewPoint.xyz / max(abs(viewPoint.w),1e-6) * sign(viewPoint.w);
 }
+#ifdef SHINKOU_FILM
+void lens_tap(uint i,float2 uv,float z,float radius,inout float2 axis,
+              inout float3 sum,inout float total) {
+    float2 at=uv+axis*(sqrt((i+.5)/settings.w)*radius)*viewport.xy;
+    float other=abs(view_position(at,Depth.SampleLevel(LinearClamp,at,0).r).z);
+    // Avoid dragging a sharp foreground over a defocused background.
+    float weight=saturate(1-(z-other)/max(.001,.06*z));
+    sum+=Source.SampleLevel(LinearClamp,at,0).rgb*weight;
+    total+=weight;
+    axis=float2(-.73736888*axis.x-.67549029*axis.y,
+                 .67549029*axis.x-.73736888*axis.y);
+}
+#endif
+#endif
+
+#ifdef SHINKOU_RAY_COMPOSITE
+#ifdef SHINKOU_RAY_COMPOSITE_BUFFER
+float4 ray_sample(int2 pixel) {
+    // Match Texture2D.Load's zero border. Row padding and counters are not pixels.
+    if (any(uint2(pixel) >= uint2(settings.xy))) return 0;
+    uint2 hit = Secondary[pixel.y * uint(viewport.x) + pixel.x];
+    return f16tof32(uint4(hit.x & 65535, hit.x >> 16, hit.y & 65535, hit.y >> 16));
+}
+#else
+#define ray_sample(pixel) Secondary.Load(int3(pixel,0))
+#endif
 #endif
 
 #if defined(SHINKOU_EXPOSURE)
@@ -164,7 +195,58 @@ TemporalOutput main(FullscreenVertex input) {
 }
 #else
 float4 main(FullscreenVertex input) : SV_Target {
-#if defined(SHINKOU_FOG_RESOLVE)
+#if defined(SHINKOU_POST_COPY)
+    if (settings.x<.5) return 0;
+    return Source.SampleLevel(LinearClamp,input.uv,0);
+#elif defined(SHINKOU_OIT_RESOLVE)
+    float4 src=Source.SampleLevel(LinearClamp,input.uv,0);
+    float4 accum=Secondary.Load(int3(int2(input.position.xy),0));
+    float tau=max(accum.a,0);
+    return float4(lerp(src.rgb,accum.rgb/max(tau,1e-5),1-exp2(-tau)),src.a);
+#elif defined(SHINKOU_FILM)
+    float2 uv=input.uv, radial=uv*2-1;
+    float r2=dot(radial,radial);
+    float4 center=Source.SampleLevel(LinearClamp,uv,0);
+    float3 c=center.rgb;
+    if (settings.z>0) {
+        float z=abs(view_position(uv,Depth.SampleLevel(LinearClamp,uv,0).r).z);
+        float coc=saturate((abs(z-settings.x)-settings.y)*tuning.w/max(z,.001));
+        float radius=coc*settings.z;
+        [branch] if (radius>.5) {
+            float3 sum=c;
+            float total=1;
+            float2 axis=float2(1,0);
+            // Issue four pairs of depth/color reads per iteration. Preserve
+            // the original spiral, accumulation order and arbitrary tap count.
+            uint taps=(uint)settings.w;
+            uint grouped=taps&~3u;
+            [loop] for (uint base=0;base<grouped;base+=4) {
+                [unroll] for (uint j=0;j<4;++j)
+                    lens_tap(base+j,uv,z,radius,axis,sum,total);
+            }
+            [loop] for (uint i=grouped;i<taps;++i)
+                lens_tap(i,uv,z,radius,axis,sum,total);
+            c=sum/total;
+        }
+    }
+    if (tuning.y>0) {
+        float2 off=radial*r2*tuning.y*viewport.xy;
+        c.r+=Source.SampleLevel(LinearClamp,uv+off,0).r-center.r;
+        c.b+=Source.SampleLevel(LinearClamp,uv-off,0).b-center.b;
+    }
+    c=max(0,c)*(1-tuning.x*smoothstep(.15,1.6,r2));
+    if (tuning.z>0) {
+        // Linear RGB LUT. Red runs inside a slice, green down rows, blue across slices.
+        float n=metering.x;
+        float3 cell=saturate(c/metering.y)*(n-1);
+        float plane=floor(cell.b);
+        float2 st=(cell.rg+.5)/float2(n*n,n);
+        float3 a=Secondary.SampleLevel(LinearClamp,st+float2(plane/n,0),0).rgb;
+        float3 b=Secondary.SampleLevel(LinearClamp,st+float2(min(n-1,plane+1)/n,0),0).rgb;
+        c=lerp(c,lerp(a,b,frac(cell.b))*metering.y+max(c-metering.y,0),tuning.z);
+    }
+    return float4(c,center.a);
+#elif defined(SHINKOU_FOG_RESOLVE)
     int2 pixel=int2(input.position.xy);
     float4 color=Source.Load(int3(pixel,0));
     float z=Depth.Load(int3(pixel,0)).r;
@@ -199,7 +281,7 @@ float4 main(FullscreenVertex input) : SV_Target {
     // fragment. Avoid a 16-tap cubic upscale and preserve thin highlights.
     [branch] if (settings.w>.5) {
         int2 p=int2(input.position.xy);
-        float4 hit=Secondary.Load(int3(p,0));
+        float4 hit=ray_sample(p);
         float threshold=max(.001,.025*distance);
         if(hit.w<=0 || abs(distance-hit.w)>threshold) return color;
         float3 light=hit.rgb;
@@ -208,7 +290,7 @@ float4 main(FullscreenVertex input) : SV_Target {
             float weight=8;
             const int2 axis[4]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
             [unroll] for(int i=0;i<4;++i) {
-                float4 other=Secondary.Load(int3(p+axis[i],0));
+                float4 other=ray_sample(p+axis[i]);
                 float w=saturate(1-abs(hit.w-other.w)/threshold);
                 weighted+=w*other.rgb;
                 weight+=w;
@@ -229,7 +311,7 @@ float4 main(FullscreenVertex input) : SV_Target {
     int pad=settings.z>.5 ? 1 : 0;
     [loop] for(int y=-pad;y<2+pad;y++) [loop] for(int x=-pad;x<2+pad;x++){
         int2 pixel=clamp(base+int2(x,y),int2(0,0),int2(settings.xy)-1);
-        float4 sampleValue=Secondary.Load(int3(pixel,0));
+        float4 sampleValue=ray_sample(pixel);
         float weight=(x?f.x:1-f.x)*(y?f.y:1-f.y);
         if(pad>0) {
             float2 d=abs(float2(x,y)-f);
@@ -368,7 +450,18 @@ float4 main(FullscreenVertex input) : SV_Target {
         color = saturate((color*(2.51*color+0.03))/(color*(2.43*color+0.59)+0.14));
     else if (settings.y < 1.5)
         color = color/(1+color);
-    else
+    else if (settings.y > 2.5) {
+        // PBR Neutral in linear Rec.709. Preserve hue until the shoulder,
+        // then converge to display white. The common sRGB OETF runs once.
+        float dark = min(color.r,min(color.g,color.b));
+        color -= dark < .08 ? dark - 6.25*dark*dark : .04;
+        float peak = max(color.r,max(color.g,color.b));
+        if (peak >= .76) {
+            float mapped = 1-.0576/(peak-.52);
+            float desaturation = 1-rcp(1+.15*(peak-mapped));
+            color = lerp(color*(mapped/peak),mapped.xxx,desaturation);
+        }
+    } else
         color = saturate(color);
     color = lerp(color*12.92,1.055*pow(max(color,0),1.0/2.4)-0.055,step(0.0031308.xxx,color));
     return float4(color,1);

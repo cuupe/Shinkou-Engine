@@ -25,7 +25,16 @@ enum class TextureFormat {
     BC5RGUnorm,
     BC6HUFloat,
     BC7RGBAUnorm,
-    RG16Float
+    RG16Float,
+    BC2RGBAUnorm,
+    BC4RUnorm,
+    BC4RSnorm,
+    BC5RGSnorm,
+    BC6HSFloat,
+    BC1RGBASrgb,
+    BC2RGBASrgb,
+    BC3RGBASrgb,
+    BC7RGBASrgb
 };
 enum class TextureResolveMode { None, Source, Destination };
 enum class RenderQueue { Graphics, Compute, Copy };
@@ -175,11 +184,14 @@ struct DescriptorBinding {
     std::vector<ResourceHandle> resources{};
 };
 
+enum class SurfaceBlend { Opaque, Alpha, Additive, WeightedOIT };
+
 struct MaterialDesc {
     std::string name;
     ResourceHandle pipeline{};
     std::vector<DescriptorBinding> bindings;
     bool bindless{false};
+    SurfaceBlend blend{SurfaceBlend::Opaque};
 };
 
 struct PipelineDesc {

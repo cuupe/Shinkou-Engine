@@ -106,6 +106,8 @@ class InputSystem final {
     bool has_action(std::string_view action) const;
     ActionState action(std::string_view name) const;
     float action_value(std::string_view name) const;
+    // Pre-resolved action keys avoid string temporaries for each player slot.
+    bool read_action(const std::string &key, float &value, ActionState &state) const noexcept;
     bool is_down(std::string_view name) const;
     bool is_pressed(std::string_view name) const;
     bool is_released(std::string_view name) const;
